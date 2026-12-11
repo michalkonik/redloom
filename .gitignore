@@ -1,0 +1,34 @@
+# Python & environments
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Operator targets, mission state, logs, and loot (never commit)
+.runtime/
+targets/
+missions/
+artifacts/
+*.log
+mission.db
+mission.db-wal
+mission.db-shm
+playbook_memory.db
+playbook_memory.db-wal
+playbook_memory.db-shm
+tries.jsonl
+audit.jsonl
+*.pcap
+*.pcapng
+*.hc22000
+*.sarif
+SHA256SUMS
+.env
+.env.*
