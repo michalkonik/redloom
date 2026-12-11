@@ -110,11 +110,34 @@ class LlamaSwapRouter:
             raise ValueError("model_id must not be empty")
         self._role_map[role] = model_id.strip()
 
+    def is_exclusive_model(self, model_id: str) -> bool:
+        """Return True if llama-swap metadata indicates this model unloads all other models."""
+        for m in self._discovered_models:
+            if m.id == model_id or model_id in m.aliases:
+                desc = (m.description or "").lower()
+                if "unloads everything else" in desc or "unloads all" in desc:
+                    return True
+        return False
+
     def get_model_for_role(self, role: str) -> str:
         if role not in VALID_ROLES:
             raise ValueError(f"Unknown role '{role}'. Must be one of {VALID_ROLES}")
-        if self._single_model_mode and role == "utility_compactor":
-            return self.config.fallback_uncensored_model
+        if role == "utility_compactor":
+            if self._single_model_mode:
+                return self.config.fallback_uncensored_model
+            assigned = self._role_map[role]
+            orch_model = self._role_map.get("orchestrator", self.config.fallback_uncensored_model)
+            if assigned != orch_model and self.is_exclusive_model(assigned):
+                if self._event_logger:
+                    self._event_logger.warning(
+                        EventCategory.LLM,
+                        "LLM_EVICTING_MODEL_AVOIDED",
+                        f"Utility model '{assigned}' evicts other loaded models; routing to '{orch_model}' to prevent RAM thrashing.",
+                        component="llm_router",
+                        details={"assigned_utility": assigned, "routed_to": orch_model},
+                        remediation_hint="Set llm.roles.utility_compactor to a co-grouped pool model (e.g. gemma-4-26b-a4b-pool) or match orchestrator.",
+                    )
+                return orch_model
         return self._role_map[role]
 
     def _get_client(self) -> tuple[httpx.AsyncClient, bool]:
@@ -249,6 +272,7 @@ class LlamaSwapRouter:
         json_schema: dict[str, Any] | None = None,
         temperature: float = 0.2,
         max_tokens: int = 1200,
+        disable_thinking: bool = False,
     ) -> dict[str, Any]:
         body: dict[str, Any] = {
             "model": model,
@@ -256,6 +280,8 @@ class LlamaSwapRouter:
             "temperature": temperature,
             "max_tokens": max_tokens,
         }
+        if disable_thinking:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
         if json_schema is not None:
             body["response_format"] = {
                 "type": "json_schema",
@@ -330,16 +356,22 @@ class LlamaSwapRouter:
         temperature: float = 0.2,
         max_tokens: int = 1200,
     ) -> LLMResponse:
-        """Route a chat completion to the role's model with automatic refusal fallback."""
+        """Route a chat completion to the role's model with refusal fallback & reasoning-model JSON handling."""
         requested_model = self.get_model_for_role(role)
+        # Reasoning models (Qwen3/Gemma4) can exhaust small max_tokens inside reasoning_content
+        # leaving content="" unless we disable thinking for strict JSON turns or give headroom.
+        effective_max_tokens = max(max_tokens, 1024) if json_schema is not None else max_tokens
+        disable_thinking = json_schema is not None
+
         data = await self._raw_chat(
             model=requested_model,
             messages=messages,
             json_schema=json_schema,
             temperature=temperature,
-            max_tokens=max_tokens,
+            max_tokens=effective_max_tokens,
+            disable_thinking=disable_thinking,
         )
-        content = self._extract_content(data)
+        content, reasoning, finish_reason = self._extract_message_parts(data)
         usage = data.get("usage") or {}
         used_model = requested_model
         fell_back = False
@@ -368,21 +400,45 @@ class LlamaSwapRouter:
                 messages=messages,
                 json_schema=json_schema,
                 temperature=temperature,
-                max_tokens=max_tokens,
+                max_tokens=effective_max_tokens,
+                disable_thinking=disable_thinking,
             )
-            content = self._extract_content(data)
+            content, reasoning, finish_reason = self._extract_message_parts(data)
             usage = data.get("usage") or {}
             used_model = fallback_model
             fell_back = True
 
         parsed = self.extract_json(content) if json_schema is not None else None
+        if json_schema is not None and parsed is None and reasoning:
+            parsed = self.extract_json(reasoning)
+
+        # If thinking tokens consumed max_tokens (empty content + finish_reason == length), retry once with higher budget
+        if json_schema is not None and parsed is None and not content.strip() and finish_reason == "length":
+            data = await self._raw_chat(
+                model=used_model,
+                messages=messages,
+                json_schema=None,  # fall back to plain JSON prompt without strict grammar stall
+                temperature=0.1,
+                max_tokens=max(effective_max_tokens * 2, 2048),
+                disable_thinking=True,
+            )
+            content, reasoning, finish_reason = self._extract_message_parts(data)
+            usage = data.get("usage") or {}
+            parsed = self.extract_json(content) or (self.extract_json(reasoning) if reasoning else None)
+
         if json_schema is not None and parsed is None and self._event_logger:
             self._event_logger.warning(
                 EventCategory.LLM,
                 "LLM_MALFORMED_JSON",
-                f"Model '{used_model}' returned non-JSON output for structured role '{role}'",
+                f"Model '{used_model}' returned non-JSON output for structured role '{role}' (finish_reason={finish_reason}, reasoning_len={len(reasoning)})",
                 component="llm_router",
-                details={"role": role, "model": used_model, "snippet": content[:200]},
+                details={
+                    "role": role,
+                    "model": used_model,
+                    "finish_reason": finish_reason,
+                    "reasoning_len": len(reasoning),
+                    "snippet": (content or reasoning)[:200],
+                },
             )
         return LLMResponse(
             content=content,
@@ -396,9 +452,18 @@ class LlamaSwapRouter:
         )
 
     @staticmethod
-    def _extract_content(data: dict[str, Any]) -> str:
+    def _extract_message_parts(data: dict[str, Any]) -> tuple[str, str, str]:
         choices = data.get("choices") or []
         if not choices:
-            return ""
-        msg = choices[0].get("message") or {}
-        return str(msg.get("content") or "")
+            return "", "", ""
+        choice = choices[0]
+        msg = choice.get("message") or {}
+        content = str(msg.get("content") or "")
+        reasoning = str(msg.get("reasoning_content") or msg.get("reasoning") or "")
+        finish_reason = str(choice.get("finish_reason") or "")
+        return content, reasoning, finish_reason
+
+    @staticmethod
+    def _extract_content(data: dict[str, Any]) -> str:
+        content, _, _ = LlamaSwapRouter._extract_message_parts(data)
+        return content

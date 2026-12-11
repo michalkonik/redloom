@@ -131,8 +131,16 @@ class HostDoctor:
         self.tools_root = Path(tools_root).expanduser()
 
     @staticmethod
-    def _cmd_version(binary: str, flag: str = "--version") -> tuple[bool, str]:
-        path = shutil.which(binary)
+    def _augmented_path() -> str:
+        home = Path.home()
+        extra = [str(home / ".local/go/bin"), str(home / ".local/bin"), str(home / ".tools/bin")]
+        cur = os.environ.get("PATH", "")
+        parts = [p for p in extra if p not in cur.split(os.pathsep)]
+        return os.pathsep.join(parts + ([cur] if cur else []))
+
+    @classmethod
+    def _cmd_version(cls, binary: str, flag: str = "--version") -> tuple[bool, str]:
+        path = shutil.which(binary, path=cls._augmented_path())
         if not path:
             return False, ""
         try:
@@ -205,8 +213,25 @@ class HostDoctor:
                 resp = httpx.get(f"{base_url}/models", timeout=2.0)
                 if resp.status_code == 200:
                     payload = resp.json()
-                    models = [str(m.get("id", "")) for m in payload.get("data", []) if m.get("id")]
-                    detected.append({"provider": label, "base_url": base_url, "models": models, "reachable": True})
+                    raw_models = payload.get("data", [])
+                    models = [str(m.get("id", "")) for m in raw_models if m.get("id")]
+                    model_details = [
+                        {
+                            "id": str(m.get("id", "")),
+                            "description": str(m.get("description", "")),
+                        }
+                        for m in raw_models
+                        if m.get("id")
+                    ]
+                    detected.append(
+                        {
+                            "provider": label,
+                            "base_url": base_url,
+                            "models": models,
+                            "model_details": model_details,
+                            "reachable": True,
+                        }
+                    )
             except Exception:
                 continue
         return detected
@@ -255,12 +280,34 @@ class HostDoctor:
         if detected_llms:
             base_url = detected_llms[0]["base_url"]
             models = detected_llms[0]["models"]
+            details_by_id = {
+                d["id"]: d.get("description", "").lower()
+                for d in (detected_llms[0].get("model_details") or [])
+            }
             if models:
                 # Prefer uncensored / flagship model if present, else first discovered model
                 uncensored = [m for m in models if "uncensored" in m.lower() or "qwen3.8" in m.lower()]
                 primary_model = uncensored[0] if uncensored else models[0]
-                gemma = [m for m in models if "gemma" in m.lower()]
-                utility_model = gemma[0] if (gemma and ram_total_gb >= 48.0) else primary_model
+
+                # CRITICAL: Never pick an exclusive model ("unloads everything else") as utility_model,
+                # because alternating with primary_model causes 30 GB RAM model-swap thrashing!
+                def _is_exclusive(mid: str) -> bool:
+                    desc = details_by_id.get(mid, "")
+                    return "unloads everything else" in desc or "unloads all" in desc
+
+                co_grouped = [
+                    m
+                    for m in models
+                    if m != primary_model
+                    and not _is_exclusive(m)
+                    and ("pool" in m.lower() or "group" in details_by_id.get(m, ""))
+                    and "gemma" in m.lower()
+                ]
+                if co_grouped and ram_total_gb >= 48.0:
+                    utility_model = co_grouped[0]
+                else:
+                    # Safe default: single-model mode on primary_model (zero eviction thrashing)
+                    utility_model = primary_model
 
         return {
             "llm": {

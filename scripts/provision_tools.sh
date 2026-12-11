@@ -72,7 +72,15 @@ step_go_tools() {
   install_go_tool nuclei     "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest"
   install_go_tool ffuf       "github.com/ffuf/ffuf/v2@latest"
   install_go_tool dalfox     "github.com/hahwul/dalfox/v2@latest"
-  install_go_tool gitleaks   "github.com/gitleaks/gitleaks/v8@latest"
+  if [ ! -x "$TOOLS/bin/gitleaks" ]; then
+    install_go_tool gitleaks "github.com/zricethezav/gitleaks/v8@latest" || {
+      note "falling back to official gitleaks release tarball"
+      gl_url=$(curl -sfL https://api.github.com/repos/gitleaks/gitleaks/releases/latest \
+        | grep -oE '"browser_download_url": *"[^"]*linux_x64\.tar\.gz"' | head -1 | cut -d'"' -f4)
+      [ -n "$gl_url" ] && curl -sfL "$gl_url" | tar -xz -C "$TOOLS/bin" gitleaks && chmod +x "$TOOLS/bin/gitleaks" \
+        && note "installed gitleaks from release tarball" || note "FAILED gitleaks tarball fallback"
+    }
+  fi
   if [ -x "$TOOLS/bin/nuclei" ]; then
     note "updating nuclei templates"
     "$TOOLS/bin/nuclei" -ut >>"$LOG" 2>&1 || note "WARN: nuclei template update failed"

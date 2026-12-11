@@ -1,0 +1,169 @@
+"""Regression tests for real-world stability fixes (RAM thrashing, reasoning JSON, CLI flags, diagnostics)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import httpx
+import pytest
+
+from harness.adapters.web import HttpProbeAdapter, NucleiAdapter, SqlmapAdapter
+from harness.config import HarnessConfig, LLMConfig, ResourceGuardConfig
+from harness.core.event_log import EventCategory, EventLogger
+from harness.core.host_doctor import HostDoctor
+from harness.core.resource_guard import ResourceGuard
+from harness.core.startup_diagnostics import StartupDiagnosticsAnalyzer
+from harness.llm.router import LlamaSwapRouter
+
+
+def test_host_doctor_never_picks_evicting_gemma_model() -> None:
+    detected = [
+        {
+            "provider": "llama-swap",
+            "base_url": "http://127.0.0.1:8080/v1",
+            "models": [
+                "bielik-11b",
+                "gemma-4-26b-a4b",
+                "gemma-4-26b-a4b-pool",
+                "qwen3.8-flash-next-uncensored",
+            ],
+            "model_details": [
+                {"id": "bielik-11b", "description": "Polish model. Unloads everything else."},
+                {"id": "gemma-4-26b-a4b", "description": "Starts in ~20 s. Unloads everything else."},
+                {"id": "gemma-4-26b-a4b-pool", "description": "Group pedro with flash-unc on 0+1."},
+                {"id": "qwen3.8-flash-next-uncensored", "description": "Flagship uncensored model. Group pedro."},
+            ],
+            "reachable": True,
+        }
+    ]
+    rec = HostDoctor.calibrate_config_for_host(60.5, detected)
+    assert rec["llm"]["primary_model"] == "qwen3.8-flash-next-uncensored"
+    assert rec["llm"]["utility_model"] == "gemma-4-26b-a4b-pool"
+
+    # When NO pool model exists, must fall back to primary_model instead of evicting gemma-4-26b-a4b!
+    detected_no_pool = [
+        {
+            "provider": "llama-swap",
+            "base_url": "http://127.0.0.1:8080/v1",
+            "models": ["gemma-4-26b-a4b", "qwen3.8-flash-next-uncensored"],
+            "model_details": [
+                {"id": "gemma-4-26b-a4b", "description": "Unloads everything else."},
+                {"id": "qwen3.8-flash-next-uncensored", "description": "Flagship uncensored model."},
+            ],
+            "reachable": True,
+        }
+    ]
+    rec2 = HostDoctor.calibrate_config_for_host(60.5, detected_no_pool)
+    assert rec2["llm"]["utility_model"] == "qwen3.8-flash-next-uncensored"
+
+
+@pytest.mark.asyncio
+async def test_router_avoids_evicting_utility_model_and_handles_reasoning_content(tmp_path: Path) -> None:
+    ev = EventLogger(tmp_path / "events.jsonl")
+    seen_bodies: list[dict] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(
+                200,
+                json={
+                    "data": [
+                        {"id": "gemma-4-26b-a4b", "description": "Unloads everything else."},
+                        {"id": "qwen3.8-flash-next-uncensored", "description": "Flagship uncensored."},
+                    ]
+                },
+            )
+        body = json.loads(request.content.decode("utf-8"))
+        seen_bodies.append(body)
+        # First call simulates reasoning model exhausting max_tokens inside reasoning_content!
+        if len(seen_bodies) == 1:
+            return httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "finish_reason": "length",
+                            "message": {
+                                "content": "",
+                                "reasoning_content": "Thinking about security assessment steps...",
+                            },
+                        }
+                    ]
+                },
+            )
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {"content": '{"tool": "nuclei", "args": ["-tags", "kev"]}'},
+                    }
+                ]
+            },
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler), base_url="http://127.0.0.1:8080/v1") as client:
+        cfg = LLMConfig()
+        cfg.roles.utility_compactor = "gemma-4-26b-a4b"
+        router = LlamaSwapRouter(cfg, http_client=client, event_logger=ev)
+        await router.discover_models()
+
+        # Must avoid evicting gemma-4-26b-a4b and route to orchestrator instead
+        assert router.get_model_for_role("utility_compactor") == "qwen3.8-flash-next-uncensored"
+        assert any(e["event_code"] == "LLM_EVICTING_MODEL_AVOIDED" for e in ev.read_events())
+
+        # Structured JSON call recovers from empty content + finish_reason=length
+        resp = await router.chat(
+            role="orchestrator",
+            messages=[{"role": "user", "content": "plan next step"}],
+            json_schema={"type": "object", "title": "Plan"},
+            max_tokens=450,
+        )
+        assert seen_bodies[0].get("chat_template_kwargs") == {"enable_thinking": False}
+        assert seen_bodies[0]["max_tokens"] >= 1024
+        assert resp.parsed_json == {"tool": "nuclei", "args": ["-tags", "kev"]}
+
+
+@pytest.mark.asyncio
+async def test_resource_guard_hysteresis_prevents_immediate_single_model_flip_flop() -> None:
+    mem = {"val": (60.5, 4.0, 93.4)}  # RED
+    single_flags: list[bool] = []
+    guard = ResourceGuard(
+        ResourceGuardConfig(recovery_cooldown_s=120.0, recovery_hysteresis_gb=4.0),
+        memory_reader=lambda: mem["val"],
+        on_single_model_mode=lambda enabled: single_flags.append(enabled),
+    )
+
+    await guard.check_and_enforce()
+    assert single_flags[-1] is True
+
+    # Brief recovery to 14 GB (GREEN, but below 12+4=16 GB hysteresis & inside 120s cooldown)
+    mem["val"] = (60.5, 14.0, 76.8)
+    await guard.check_and_enforce()
+    # Must NOT have disabled single_model_mode!
+    assert single_flags[-1] is True
+
+
+def test_tool_adapters_pass_required_target_flags() -> None:
+    nuc_cmd, _ = NucleiAdapter().build_command("https://example.local", ["-tags", "kev", "-jsonl"])
+    assert "-u" in nuc_cmd and "https://example.local" in nuc_cmd
+
+    probe_cmd, _ = HttpProbeAdapter().build_command("https://example.local", ["--mode", "recon"])
+    assert "-m" in probe_cmd and "harness.tools.http_probe" in probe_cmd
+
+    sql_cmd, _ = SqlmapAdapter().build_command("https://example.local/?id=1", ["--level=1"])
+    assert "-u" in sql_cmd and "--batch" in sql_cmd
+
+
+def test_startup_diagnostics_ignores_cli_oneshot_runs_for_unclean_shutdown(tmp_path: Path) -> None:
+    ev_file = tmp_path / "events.jsonl"
+    cli_run = EventLogger(ev_file, run_id="run-cli-oneshot")
+    cli_run.info(EventCategory.STARTUP, "SETUP_COMPLETE", "Setup finished")
+    # Note: one-shot CLI never emitted RUN_STARTED
+
+    next_run = EventLogger(ev_file, run_id="run-server-next")
+    report = StartupDiagnosticsAnalyzer(next_run, HarnessConfig()).analyze_previous_run()
+    assert report.previous_run_clean_shutdown is True
+    assert report.critical_count == 0

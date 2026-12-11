@@ -32,3 +32,5 @@ audit.jsonl
 SHA256SUMS
 .env
 .env.*
+config.yaml.bak.*
+
