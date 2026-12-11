@@ -487,6 +487,7 @@ def create_app(
         return {
             "mission": orch.store.get_mission(mission_id),
             "status": orch.status.value,
+            "activity": orch.get_activity_snapshot(),
             "autonomy_mode": orch.gate.mode.value,
             "step_num": orch.step_num,
             "context_tokens": orch.context_compiler.last_compiled_tokens,

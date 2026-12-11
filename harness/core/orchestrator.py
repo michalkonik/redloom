@@ -133,6 +133,16 @@ class MissionOrchestrator:
         self._stop_requested = False
         self._steering_hints: list[str] = []
         self.last_report_paths: dict[str, Path] = {}
+        self._activity_started_mono: float = time.monotonic()
+        self.current_activity: dict[str, Any] = {
+            "phase": "INTAKE",
+            "detail": "Mission initialized and waiting to start.",
+            "tool": "",
+            "hypothesis_id": None,
+            "model": "",
+            "last_error": "",
+            "updated_at": "",
+        }
 
         # Initialize mission record if new, or resume from DB
         existing = self.store.get_mission(mission_id)
@@ -194,6 +204,42 @@ class MissionOrchestrator:
             )
         await self._emit_ui("status_change", {"status": self.status.value, "message": msg})
 
+    async def _set_activity(
+        self,
+        phase: str,
+        detail: str,
+        *,
+        tool: str = "",
+        hypothesis_id: int | None = None,
+        model: str = "",
+        last_error: str | None = None,
+    ) -> None:
+        self._activity_started_mono = time.monotonic()
+        self.current_activity = {
+            "phase": phase,
+            "detail": detail,
+            "tool": tool,
+            "hypothesis_id": hypothesis_id,
+            "model": model,
+            "last_error": last_error if last_error is not None else self.current_activity.get("last_error", ""),
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        }
+        await self._emit_ui("activity_update", self.get_activity_snapshot())
+
+    def get_activity_snapshot(self) -> dict[str, Any]:
+        mission_elapsed = (
+            round(max(0.0, time.monotonic() - self.started_monotonic), 1)
+            if self.started_monotonic > 0
+            else 0.0
+        )
+        return {
+            **self.current_activity,
+            "status": self.status.value,
+            "step_num": self.step_num,
+            "phase_elapsed_s": round(max(0.0, time.monotonic() - self._activity_started_mono), 1),
+            "mission_elapsed_s": mission_elapsed,
+        }
+
     # --- Live Operator Controls ---
     def steer(self, operator_message: str) -> None:
         self._steering_hints.append(operator_message)
@@ -204,6 +250,14 @@ class MissionOrchestrator:
         self.status = MissionStatus.PAUSED
         self.store.update_mission(self.mission_id, status=self.status.value)
         self.context_compiler.compact(self.store, self.mission_id, self.step_num)
+        self._activity_started_mono = time.monotonic()
+        self.current_activity.update(
+            {
+                "phase": "PAUSED",
+                "detail": "Mission paused by operator. Click Resume to continue from checkpoint.",
+                "tool": "",
+            }
+        )
 
     def resume(self) -> None:
         ckpt = self.store.get_latest_checkpoint(self.mission_id)
@@ -212,10 +266,24 @@ class MissionOrchestrator:
             self.context_compiler.rolling_brief = str(ckpt["rolling_summary"])
         self.status = MissionStatus.RUNNING
         self.store.update_mission(self.mission_id, status=self.status.value)
+        self._activity_started_mono = time.monotonic()
+        self.current_activity.update(
+            {
+                "phase": "RUNNING",
+                "detail": "Resuming mission from latest checkpoint...",
+            }
+        )
         self._pause_event.set()
 
     def stop(self) -> None:
         self._stop_requested = True
+        self._activity_started_mono = time.monotonic()
+        self.current_activity.update(
+            {
+                "phase": "STOPPING",
+                "detail": "Stopping mission and finalizing report...",
+            }
+        )
         self._pause_event.set()
 
     def set_autonomy_mode(self, mode: AutonomyMode) -> None:
@@ -245,9 +313,38 @@ class MissionOrchestrator:
                 component="orchestrator",
             )
         await self._emit_ui("status_change", {"status": self.status.value, "mode": self.gate.mode.value})
+        await self._set_activity("SELECTING_HYPOTHESIS", f"Starting campaign on {self.target} ({self.gate.mode.value} mode)...")
 
         steps_executed = 0
         max_seconds = self.max_hours * 3600.0
+
+        try:
+            return await self._run_loop(max_steps=max_steps, max_seconds=max_seconds)
+        except asyncio.CancelledError:
+            self.status = MissionStatus.STOPPED
+            self.store.update_mission(self.mission_id, status=self.status.value)
+            await self._set_activity("STOPPED", "Mission task cancelled.")
+            raise
+        except Exception as exc:
+            self.status = MissionStatus.FAILED
+            self.store.update_mission(self.mission_id, status=self.status.value)
+            err_msg = f"Mission failed with unhandled error: {exc}"
+            self.store.add_chat_message(self.mission_id, "system", err_msg)
+            if self.event_logger:
+                self.event_logger.critical(
+                    EventCategory.ORCHESTRATOR,
+                    "MISSION_ERROR",
+                    err_msg,
+                    mission_id=self.mission_id,
+                    component="orchestrator",
+                    details={"error": str(exc)},
+                )
+            await self._set_activity("FAILED", err_msg, last_error=str(exc))
+            await self._emit_ui("mission_error", {"status": "FAILED", "error": str(exc)})
+            return {"mission_id": self.mission_id, "status": "FAILED", "error": str(exc)}
+
+    async def _run_loop(self, *, max_steps: int | None, max_seconds: float) -> dict[str, Any]:
+        steps_executed = 0
 
         while not self._stop_requested:
             # Wait if paused (operator pause or PAUSED_LOW_RAM)
@@ -301,6 +398,13 @@ class MissionOrchestrator:
             )
 
             # 3. PLAN NEXT TRY
+            plan_model = self.router.get_model_for_role("orchestrator") if self.router else "deterministic"
+            await self._set_activity(
+                "PLANNING_LLM",
+                f"Planning next try for Hypothesis #{hid} ({hyp['component']}) using {plan_model}...",
+                hypothesis_id=hid,
+                model=plan_model,
+            )
             action = await self.planner.plan_next_action(
                 mission_id=self.mission_id,
                 hypothesis=hyp,
@@ -314,6 +418,13 @@ class MissionOrchestrator:
                 h["id"] != hid and h["status"] in ("PENDING", "ACTIVE")
                 for h in self.store.list_hypotheses(self.mission_id)
             )
+            if self.gate.requires_approval(action):
+                await self._set_activity(
+                    "AWAITING_APPROVAL",
+                    f"Waiting for operator approval to run '{action.tool}' on {action.target} ({action.risk_level.value})",
+                    tool=action.tool,
+                    hypothesis_id=hid,
+                )
             gate_res = await self.gate.check_or_request(action, has_other_safe_hypotheses=other_safe)
             if gate_res.parked_non_blocking:
                 await self._emit_ui("chat", {"role": "agent", "content": f"Parked intrusive hypothesis #{hid} awaiting approval; continuing safe hypotheses."})
@@ -328,6 +439,12 @@ class MissionOrchestrator:
             # 5. EXECUTE (Inner Recovery Loop)
             self.step_num += 1
             steps_executed += 1
+            await self._set_activity(
+                "EXECUTING_TOOL",
+                f"Running {action.tool} {' '.join(action.args)} against {action.target}...",
+                tool=action.tool,
+                hypothesis_id=hid,
+            )
             result, cmd_hash, special = await self.runner.execute(self.mission_id, self.step_num, action)
 
             if special == "SCOPE_BLOCKED":
@@ -367,6 +484,12 @@ class MissionOrchestrator:
                 continue
 
             # 6. DETERMINISTIC VERIFY + EVALUATE, LOG & LEARN (The Ratchet)
+            await self._set_activity(
+                "EVALUATING",
+                f"Evaluating {action.tool} output ({result.duration_s:.1f}s) and distilling lesson...",
+                tool=action.tool,
+                hypothesis_id=hid,
+            )
             verified = self.verifier.verify_result(result, hypothesis_id=hid)
             eval_rep = await self.learner.evaluate_and_commit(
                 mission_id=self.mission_id,
@@ -406,6 +529,12 @@ class MissionOrchestrator:
                     "hypothesis_id": hid,
                     "component": action.component,
                     "tool": action.tool,
+                    "args": result.args,
+                    "duration_s": round(result.duration_s, 2),
+                    "exit_code": result.exit_code,
+                    "error_kind": result.error_kind,
+                    "summary_text": result.summary_text,
+                    "artifact_filename": Path(result.artifact_path).name if result.artifact_path else "",
                     "outcome_class": eval_rep.outcome_class.value,
                     "info_gain_score": eval_rep.info_gain_score,
                     "ratchet_decision": eval_rep.ratchet_decision.value,
@@ -447,6 +576,7 @@ class MissionOrchestrator:
         # REPORTING & CROSS-MISSION PLAYBOOK PROMOTION
         self.status = MissionStatus.REPORTING
         self.store.update_mission(self.mission_id, status=self.status.value)
+        await self._set_activity("REPORTING", "Promoting anonymized priors and exporting Markdown/SARIF/JSON reports...")
         self.learner.promote_mission_priors(self.mission_id)
 
         mission_row = self.store.get_mission(self.mission_id) or {}
@@ -470,6 +600,7 @@ class MissionOrchestrator:
             f"Assessment {self.status.value}: {len(findings_rows)} verified finding(s) "
             f"across {len(tries_rows)} tries. Report exported to {self.last_report_paths['markdown']}."
         )
+        await self._set_activity(self.status.value, summary_msg)
         self.store.add_chat_message(self.mission_id, "agent", summary_msg)
         if self.event_logger:
             self.event_logger.info(

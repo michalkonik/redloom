@@ -167,3 +167,12 @@ def test_startup_diagnostics_ignores_cli_oneshot_runs_for_unclean_shutdown(tmp_p
     report = StartupDiagnosticsAnalyzer(next_run, HarnessConfig()).analyze_previous_run()
     assert report.previous_run_clean_shutdown is True
     assert report.critical_count == 0
+
+
+def test_ui_html_exposes_live_activity_bar_and_artifact_viewer() -> None:
+    html = (Path(__file__).resolve().parent.parent / "harness/server/static/index.html").read_text(encoding="utf-8")
+    assert 'id="activity-bar"' in html
+    assert 'id="activity-phase"' in html
+    assert 'id="ws-badge"' in html
+    assert 'id="artifact-modal"' in html
+

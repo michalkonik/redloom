@@ -1,6 +1,38 @@
 let currentMissionId = null;
 let currentMode = "semi-autonomous";
 let availableModels = [];
+let renderedTryIds = new Set();
+let renderedApprovalIds = new Set();
+let approvalSummaries = {};
+let liveActivity = {
+  phase: "IDLE",
+  status: "IDLE",
+  detail: "Ready. Enter target and objective below to start a security assessment.",
+  step_num: 0,
+  phase_elapsed_s: 0,
+  mission_elapsed_s: 0,
+  synced_at_ms: Date.now(),
+};
+
+function fmtClock(seconds) {
+  const s = Math.max(0, Math.floor(seconds || 0));
+  const hrs = Math.floor(s / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  const secs = s % 60;
+  const pad = (n) => String(n).padStart(2, "0");
+  return hrs > 0 ? `${pad(hrs)}:${pad(mins)}:${pad(secs)}` : `${pad(mins)}:${pad(secs)}`;
+}
+
+function nowTimeStr() {
+  return new Date().toTimeString().slice(0, 8);
+}
+
+function escapeHtml(s) {
+  return String(s ?? "")
+    .replaceAll("&", "&amp;")
+    .replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;");
+}
 
 function selectTab(name) {
   document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
@@ -25,23 +57,123 @@ async function setMode(mode) {
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ autonomy_mode: mode }),
     });
+    appendChat("system", `Autonomy mode switched live to ${mode}.`);
   }
+}
+
+function updateActivityBar(act) {
+  if (!act) return;
+  liveActivity = { ...liveActivity, ...act, synced_at_ms: Date.now() };
+  const phase = String(liveActivity.phase || liveActivity.status || "IDLE").toUpperCase();
+  const status = String(liveActivity.status || phase).toUpperCase();
+  const bar = document.getElementById("activity-bar");
+  const dot = document.getElementById("activity-dot");
+  const pill = document.getElementById("activity-phase");
+  const detail = document.getElementById("activity-detail");
+
+  let visual = "idle";
+  let badgeClass = "badge-muted";
+  if (["PLANNING_LLM", "EXECUTING_TOOL", "EVALUATING", "SELECTING_HYPOTHESIS", "REPORTING", "RUNNING", "STOPPING"].includes(phase)) {
+    visual = "working";
+    badgeClass = "badge-GREEN";
+  } else if (phase === "AWAITING_APPROVAL") {
+    visual = "waiting";
+    badgeClass = "badge-YELLOW";
+  } else if (phase === "PAUSED") {
+    visual = "paused";
+    badgeClass = "badge-info";
+  } else if (["PAUSED_LOW_RAM", "FAILED"].includes(phase) || status === "FAILED") {
+    visual = "error";
+    badgeClass = "badge-RED";
+  } else if (phase === "COMPLETE") {
+    visual = "idle";
+    badgeClass = "badge-GREEN";
+  }
+
+  bar.className = `activity-bar state-${visual}`;
+  dot.className = `status-dot ${visual}`;
+  pill.className = `badge ${badgeClass}`;
+  pill.textContent = phase.replaceAll("_", " ");
+  detail.textContent = liveActivity.detail || status;
+  detail.title = liveActivity.detail || "";
+  document.getElementById("activity-step").textContent = `Step ${liveActivity.step_num || 0}`;
+
+  // Update Pause / Resume / Stop button states clearly
+  const isRunning = status === "RUNNING" || visual === "working" || visual === "waiting";
+  const isPaused = status === "PAUSED" || status === "PAUSED_LOW_RAM";
+  const isActive = Boolean(currentMissionId) && !["COMPLETE", "STOPPED", "FAILED", "IDLE"].includes(status);
+  document.getElementById("btn-pause").disabled = !isActive || isPaused;
+  document.getElementById("btn-resume").disabled = !isActive || !isPaused;
+  document.getElementById("btn-stop").disabled = !isActive;
+  document.getElementById("btn-send").textContent = isActive ? "Send Hint" : "Send / Start";
+}
+
+function tickActivityTimers() {
+  const phase = String(liveActivity.phase || "IDLE").toUpperCase();
+  const activeTick = ["PLANNING_LLM", "EXECUTING_TOOL", "EVALUATING", "SELECTING_HYPOTHESIS", "AWAITING_APPROVAL", "REPORTING", "RUNNING"].includes(phase);
+  const delta = activeTick ? (Date.now() - liveActivity.synced_at_ms) / 1000 : 0;
+  document.getElementById("activity-phase-timer").textContent = `Phase: ${fmtClock((liveActivity.phase_elapsed_s || 0) + delta)}`;
+  document.getElementById("activity-mission-timer").textContent = `Total: ${fmtClock((liveActivity.mission_elapsed_s || 0) + delta)}`;
 }
 
 function appendChat(role, text, extraHtml = "") {
   const stream = document.getElementById("chat-stream");
   const div = document.createElement("div");
   div.className = "msg " + role;
-  div.innerHTML = `<div class="msg-meta">${role.toUpperCase()}</div><div>${escapeHtml(text)}</div>${extraHtml}`;
+  div.innerHTML = `<div class="msg-meta"><span>${role.toUpperCase()}</span><span>${nowTimeStr()}</span></div><div>${escapeHtml(text)}</div>${extraHtml}`;
   stream.appendChild(div);
   stream.scrollTop = stream.scrollHeight;
 }
 
-function escapeHtml(s) {
-  return String(s ?? "")
-    .replaceAll("&", "&amp;")
-    .replaceAll("<", "&lt;")
-    .replaceAll(">", "&gt;");
+function renderTryCard(t) {
+  const tid = t.try_id ?? t.id;
+  if (tid && renderedTryIds.has(tid)) return;
+  if (tid) renderedTryIds.add(tid);
+
+  const stream = document.getElementById("chat-stream");
+  const isKeep = t.ratchet_decision === "KEEP";
+  const isErr = ["SYNTAX_OR_ENV_ERR", "TIMEOUT", "SCOPE_BLOCKED"].includes(t.outcome_class);
+  const cls = isErr ? "err" : (isKeep ? "keep" : "discard");
+  const toolName = t.tool || t.tool_name || "tool";
+  const artFile = t.artifact_filename || (t.artifact_path ? String(t.artifact_path).split("/").pop() : "");
+  const dur = t.duration_s != null ? `${Number(t.duration_s).toFixed(1)}s` : "";
+
+  const div = document.createElement("div");
+  div.className = `try-card ${cls}`;
+  div.innerHTML = `
+    <div class="row" style="justify-content:space-between;">
+      <div class="row">
+        <strong class="mono">Try #${escapeHtml(tid)} — ${escapeHtml(toolName)}</strong>
+        <span class="badge ${isErr ? "badge-RED" : isKeep ? "badge-GREEN" : "badge-ORANGE"}">${escapeHtml(t.outcome_class)}</span>
+        <span class="badge ${isKeep ? "badge-GREEN" : "badge-muted"}">${escapeHtml(t.ratchet_decision)}</span>
+        ${dur ? `<span class="mono" style="color:var(--muted);">${escapeHtml(dur)}</span>` : ""}
+      </div>
+      ${artFile && currentMissionId ? `<button class="small" onclick="openArtifact('${escapeHtml(artFile)}')">View Raw Log</button>` : ""}
+    </div>
+    ${t.summary_text ? `<div class="mono" style="color:var(--muted);">${escapeHtml(t.summary_text)}</div>` : ""}
+    <div><strong>Lesson:</strong> ${escapeHtml(t.lesson_learned || "")}</div>
+  `;
+  stream.appendChild(div);
+  stream.scrollTop = stream.scrollHeight;
+}
+
+async function openArtifact(filename) {
+  if (!currentMissionId) return;
+  const resp = await fetch(`/api/missions/${currentMissionId}/artifacts/${encodeURIComponent(filename)}`);
+  const text = resp.ok ? await resp.text() : `Failed to load artifact (${resp.status})`;
+  document.getElementById("artifact-title").textContent = filename;
+  document.getElementById("artifact-body").textContent = text;
+  document.getElementById("artifact-modal").classList.add("open");
+}
+
+function resetForNewMission() {
+  currentMissionId = null;
+  renderedTryIds.clear();
+  renderedApprovalIds.clear();
+  approvalSummaries = {};
+  document.getElementById("chat-stream").innerHTML =
+    `<div class="msg system"><div class="msg-meta"><span>SYSTEM</span><span>${nowTimeStr()}</span></div><div>Ready for a new mission. Enter target, allowlist, and objective below.</div></div>`;
+  updateActivityBar({ phase: "IDLE", status: "IDLE", detail: "Ready for new mission.", step_num: 0, phase_elapsed_s: 0, mission_elapsed_s: 0 });
 }
 
 async function sendPromptOrSteer() {
@@ -50,7 +182,10 @@ async function sendPromptOrSteer() {
   if (!text) return;
   input.value = "";
 
-  if (!currentMissionId) {
+  const status = String(liveActivity.status || "IDLE").toUpperCase();
+  const isActive = Boolean(currentMissionId) && !["COMPLETE", "STOPPED", "FAILED", "IDLE"].includes(status);
+
+  if (!isActive) {
     const target = document.getElementById("target-input").value.trim();
     if (!target) {
       appendChat("system", "Please enter a target in the Target box first.");
@@ -60,7 +195,11 @@ async function sendPromptOrSteer() {
     const parts = rawAllow ? rawAllow.split(",").map((x) => x.trim()).filter(Boolean) : [];
     const cidrs = parts.filter((x) => x.includes("/"));
     const hosts = parts.filter((x) => !x.includes("/"));
+    renderedTryIds.clear();
+    renderedApprovalIds.clear();
     appendChat("operator", text);
+    updateActivityBar({ phase: "PLANNING_LLM", status: "RUNNING", detail: `Launching mission against ${target}...`, step_num: 0, phase_elapsed_s: 0, mission_elapsed_s: 0 });
+
     const resp = await fetch("/api/missions", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
@@ -74,11 +213,13 @@ async function sendPromptOrSteer() {
     });
     const data = await resp.json();
     if (!resp.ok) {
-      appendChat("system", "Failed to start mission: " + (data.detail || resp.status));
+      appendChat("error", "Failed to start mission: " + (data.detail || resp.status));
+      updateActivityBar({ phase: "FAILED", status: "FAILED", detail: data.detail || "Mission start failed" });
       return;
     }
     currentMissionId = data.mission_id;
     appendChat("system", `Mission ${currentMissionId} started in ${data.autonomy_mode} mode.`);
+    selectTab("tries");
     refreshMission();
   } else {
     appendChat("operator", "[STEER] " + text);
@@ -94,56 +235,88 @@ async function controlMission(action) {
   if (!currentMissionId) return;
   const resp = await fetch(`/api/missions/${currentMissionId}/${action}`, { method: "POST" });
   const data = await resp.json();
-  appendChat("system", `Mission ${action}: ${data.status || "ok"}`);
+  appendChat("system", `Operator clicked ${action.toUpperCase()} -> mission status: ${data.status || "ok"}`);
+  refreshMission();
 }
 
 function renderApprovalCard(card) {
+  const aid = card.approval_id ?? card.id;
+  if (renderedApprovalIds.has(aid)) return;
+  renderedApprovalIds.add(aid);
+  approvalSummaries[aid] = card.action_summary || "";
+
   const stream = document.getElementById("chat-stream");
   const div = document.createElement("div");
   div.className = "approval-card";
-  div.id = `approval-${card.approval_id}`;
+  div.id = `approval-${aid}`;
   div.innerHTML = `
-    <div><strong>Approval Required (#${card.approval_id}) — ${escapeHtml(card.risk_level)}</strong></div>
+    <div class="row" style="justify-content:space-between;">
+      <strong>Approval Required (#${aid}) — ${escapeHtml(card.risk_level)}</strong>
+      <span class="badge badge-YELLOW">AWAITING DECISION</span>
+    </div>
     <div class="mono">${escapeHtml(card.action_summary)}</div>
     <div class="row">
-      <button class="good" onclick="resolveApproval(${card.approval_id}, 'APPROVED')">Approve</button>
-      <button onclick="resolveApproval(${card.approval_id}, 'SKIPPED')">Skip</button>
+      <button class="good" onclick="resolveApproval(${aid}, 'APPROVED')">Approve & Run</button>
+      <button onclick="resolveApproval(${aid}, 'SKIPPED')">Skip</button>
     </div>
   `;
   stream.appendChild(div);
   stream.scrollTop = stream.scrollHeight;
 }
 
+function markApprovalResolvedUI(approvalId, decision) {
+  const el = document.getElementById(`approval-${approvalId}`);
+  if (!el) return;
+  const summary = approvalSummaries[approvalId] || "";
+  el.className = "approval-card resolved";
+  el.innerHTML = `
+    <div class="row" style="justify-content:space-between;">
+      <strong>Approval #${approvalId}</strong>
+      <span class="badge ${decision === "APPROVED" ? "badge-GREEN" : "badge-muted"}">${escapeHtml(decision)}</span>
+    </div>
+    ${summary ? `<div class="mono" style="color:var(--muted);">${escapeHtml(summary)}</div>` : ""}
+  `;
+}
+
 async function resolveApproval(approvalId, decision) {
   if (!currentMissionId) return;
+  markApprovalResolvedUI(approvalId, decision);
+  if (decision === "APPROVED") {
+    updateActivityBar({ phase: "EXECUTING_TOOL", status: "RUNNING", detail: `Approved #${approvalId} — starting tool execution...` });
+  }
   await fetch(`/api/missions/${currentMissionId}/approvals/${approvalId}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ decision }),
   });
-  const el = document.getElementById(`approval-${approvalId}`);
-  if (el) el.innerHTML = `<div><strong>Approval #${approvalId}: ${decision}</strong></div>`;
 }
 
 async function loadModels(refresh = false) {
   const resp = await fetch(`/api/models?refresh=${refresh ? "true" : "false"}`);
   const data = await resp.json();
   availableModels = data.models || [];
+  const descById = Object.fromEntries(availableModels.map((m) => [m.id, (m.description || "").toLowerCase()]));
   const container = document.getElementById("model-roles-list");
   container.innerHTML = "";
   for (const role of data.valid_roles || []) {
     const cur = (data.roles || {})[role] || "";
     const options = availableModels.length
-      ? availableModels.map((m) => `<option value="${escapeHtml(m.id)}" ${m.id === cur ? "selected" : ""}>${escapeHtml(m.id)} (${escapeHtml(m.status)})</option>`).join("")
+      ? availableModels.map((m) => {
+          const excl = (m.description || "").toLowerCase().includes("unloads everything else") ? " [exclusive]" : "";
+          return `<option value="${escapeHtml(m.id)}" ${m.id === cur ? "selected" : ""}>${escapeHtml(m.id)} (${escapeHtml(m.status)})${excl}</option>`;
+        }).join("")
       : `<option value="${escapeHtml(cur)}" selected>${escapeHtml(cur)}</option>`;
-    const row = document.createElement("div");
-    row.className = "row";
-    row.style.marginBottom = "8px";
-    row.innerHTML = `
-      <label class="mono" style="width:140px;">${escapeHtml(role)}</label>
-      <select style="flex:1;" onchange="assignRoleModel('${role}', this.value)">${options}</select>
+    const isExclusiveUtil = role === "utility_compactor" && (descById[cur] || "").includes("unloads everything else");
+    const wrapper = document.createElement("div");
+    wrapper.style.marginBottom = "10px";
+    wrapper.innerHTML = `
+      <div class="row">
+        <label class="mono" style="width:140px;">${escapeHtml(role)}</label>
+        <select style="flex:1;" onchange="assignRoleModel('${role}', this.value)">${options}</select>
+      </div>
+      ${isExclusiveUtil ? `<div class="model-warn">Warning: '${escapeHtml(cur)}' unloads other models in llama-swap. Prefer a co-grouped pool model (e.g. gemma-4-26b-a4b-pool) or match orchestrator.</div>` : ""}
     `;
-    container.appendChild(row);
+    container.appendChild(wrapper);
   }
 }
 
@@ -153,20 +326,25 @@ async function assignRoleModel(role, modelId) {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ role, model_id: modelId }),
   });
+  loadModels(false);
 }
 
 async function loadHealth() {
-  const resp = await fetch("/api/health");
-  const data = await resp.json();
-  const mem = data.memory || {};
-  const st = mem.state || "GREEN";
-  const badge = document.getElementById("rg-badge");
-  badge.className = `badge badge-${st}`;
-  badge.textContent = `RAM: ${st}`;
-  document.getElementById("ram-free").textContent = `${mem.available_gb ?? "--"} / ${mem.total_gb ?? "--"} GB`;
-  if (data.is_first_run && !window._promptedFirstRun) {
-    window._promptedFirstRun = true;
-    openOnboardingModal();
+  try {
+    const resp = await fetch("/api/health");
+    const data = await resp.json();
+    const mem = data.memory || {};
+    const st = mem.state || "GREEN";
+    const badge = document.getElementById("rg-badge");
+    badge.className = `badge badge-${st}`;
+    badge.textContent = `RAM: ${st}`;
+    document.getElementById("ram-free").textContent = `${mem.available_gb ?? "--"} / ${mem.total_gb ?? "--"} GB`;
+    if (data.is_first_run && !window._promptedFirstRun) {
+      window._promptedFirstRun = true;
+      openOnboardingModal();
+    }
+  } catch (_err) {
+    // Server temporarily unreachable
   }
 }
 
@@ -218,9 +396,15 @@ async function loadEvents() {
   const qs = sev ? `?min_severity=${encodeURIComponent(sev)}` : "";
   const resp = await fetch("/api/events" + qs);
   const data = await resp.json();
+  const events = data.events || [];
+  const errCount = events.filter((e) => e.severity === "ERROR" || e.severity === "CRITICAL").length;
+  const cntEl = document.getElementById("cnt-events");
+  cntEl.textContent = String(events.length);
+  cntEl.classList.toggle("alert", errCount > 0);
+
   const tbody = document.getElementById("events-body");
   tbody.innerHTML = "";
-  for (const ev of (data.events || []).slice().reverse()) {
+  for (const ev of events.slice().reverse()) {
     const tr = document.createElement("tr");
     tr.innerHTML = `
       <td class="mono">${escapeHtml((ev.timestamp || "").slice(11, 19))}</td>
@@ -232,41 +416,79 @@ async function loadEvents() {
   }
 }
 
+async function attachLatestMissionIfAny() {
+  if (currentMissionId) return;
+  try {
+    const resp = await fetch("/api/missions");
+    const data = await resp.json();
+    const list = data.missions || [];
+    if (list.length > 0) {
+      const latest = list[list.length - 1];
+      currentMissionId = latest.mission_id;
+      document.getElementById("target-input").value = latest.target || "";
+      setMode(latest.autonomy_mode || "semi-autonomous");
+      await refreshMission();
+    }
+  } catch (_err) {
+    // ignore
+  }
+}
+
 async function refreshMission() {
   if (!currentMissionId) return;
   const resp = await fetch(`/api/missions/${currentMissionId}`);
   if (!resp.ok) return;
   const data = await resp.json();
 
+  if (data.activity) updateActivityBar(data.activity);
+
   const ctxPct = data.context_window ? Math.round((data.context_tokens / data.context_window) * 100) : 0;
   document.getElementById("ctx-ram").textContent = `${ctxPct}%`;
   document.getElementById("compacts").textContent = String(data.compaction_count || 0);
 
+  const hyps = data.hypotheses || [];
+  const tries = data.tries || [];
+  const findings = data.findings || [];
+  const approvals = data.approvals || [];
+
+  document.getElementById("cnt-hypotheses").textContent = String(hyps.length);
+  document.getElementById("cnt-tries").textContent = String(tries.length);
+  const fCnt = document.getElementById("cnt-findings");
+  fCnt.textContent = String(findings.length);
+  fCnt.classList.toggle("alert", findings.length > 0);
+
+  // Sync any tries or pending approvals missed across page reload
+  for (const t of tries) renderTryCard(t);
+  for (const a of approvals) {
+    if (a.status === "PENDING") renderApprovalCard({ ...a, approval_id: a.id });
+  }
+
   const hb = document.getElementById("hypotheses-body");
-  hb.innerHTML = (data.hypotheses || []).map((h) => `
+  hb.innerHTML = hyps.map((h) => `
     <tr>
       <td class="mono">#${h.id}</td>
-      <td class="mono">${escapeHtml(h.status)}</td>
+      <td class="mono"><span class="badge ${h.status === "PROVEN" ? "badge-GREEN" : h.status === "ACTIVE" ? "badge-info" : h.status === "BLOCKED_APPROVAL" ? "badge-YELLOW" : "badge-muted"}">${escapeHtml(h.status)}</span></td>
+      <td class="mono">${h.attempts}/${h.max_attempts}</td>
       <td class="mono">${h.priority}</td>
       <td>${escapeHtml(h.title)}</td>
     </tr>
   `).join("");
 
   const tb = document.getElementById("tries-body");
-  tb.innerHTML = (data.tries || []).map((t) => `
+  tb.innerHTML = tries.map((t) => `
     <tr>
       <td class="mono">#${t.id}</td>
       <td class="mono">${escapeHtml(t.tool_name)}</td>
       <td class="mono">${escapeHtml(t.outcome_class)}</td>
-      <td class="mono">${t.info_gain_score}</td>
+      <td class="mono">${Number(t.duration_s || 0).toFixed(1)}s</td>
       <td><span class="badge ${t.ratchet_decision === "KEEP" ? "badge-GREEN" : "badge-ORANGE"}">${escapeHtml(t.ratchet_decision)}</span></td>
       <td>${escapeHtml(t.lesson_learned)}</td>
     </tr>
   `).join("");
 
   const fl = document.getElementById("findings-list");
-  if ((data.findings || []).length) {
-    fl.innerHTML = data.findings.map((f) => `
+  if (findings.length) {
+    fl.innerHTML = findings.map((f) => `
       <div class="step-card" style="margin-bottom:8px;">
         <div><span class="badge badge-RED">${escapeHtml(f.tier)} / ${escapeHtml(f.severity)}</span> <strong>${escapeHtml(f.title)}</strong></div>
         <div class="mono">Asset: ${escapeHtml(f.affected_asset)} | Verifier: ${escapeHtml(f.verifier_type)} | ${escapeHtml(f.cve_cwe)}</div>
@@ -375,22 +597,59 @@ async function completeOnboarding() {
 
 // --- WebSocket live updates ---
 function connectWS() {
+  const wsBadge = document.getElementById("ws-badge");
   const proto = location.protocol === "https:" ? "wss:" : "ws:";
   const ws = new WebSocket(`${proto}//${location.host}/ws`);
+  ws.onopen = () => {
+    wsBadge.className = "badge badge-GREEN";
+    wsBadge.textContent = "WS: LIVE";
+  };
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
-    if (msg.type === "approval_requested") renderApprovalCard(msg.payload);
-    if (msg.type === "finding_verified") appendChat("agent", `PROVEN [${msg.payload.tier}/${msg.payload.severity}] ${msg.payload.title} on ${msg.payload.affected_asset}`);
-    if (msg.type === "resource_alert") appendChat("system", `[RAM ${msg.payload.level}] ${msg.payload.message}`);
-    if (msg.type === "mission_complete") appendChat("agent", `Mission ${msg.payload.status}: ${msg.payload.findings_count} verified finding(s) across ${msg.payload.tries_count} tries.`);
-    if (msg.type === "try_recorded" || msg.type === "finding_verified" || msg.type === "mission_complete") refreshMission();
+    const p = msg.payload || {};
+    if (msg.type === "activity_update") updateActivityBar(p);
+    if (msg.type === "tool_heartbeat") {
+      updateActivityBar({ phase: "EXECUTING_TOOL", status: "RUNNING", detail: `Running ${p.tool} against ${p.target} (${p.elapsed_s}s elapsed)...` });
+    }
+    if (msg.type === "approval_requested") renderApprovalCard(p);
+    if (msg.type === "approval_resolved") markApprovalResolvedUI(p.approval_id, p.decision);
+    if (msg.type === "try_recorded") {
+      renderTryCard(p);
+      refreshMission();
+    }
+    if (msg.type === "finding_verified") {
+      appendChat("agent", `PROVEN [${p.tier}/${p.severity}] ${p.title} on ${p.affected_asset}`);
+      refreshMission();
+    }
+    if (msg.type === "resource_alert") {
+      appendChat(p.level === "RED" || p.level === "ORANGE" ? "error" : "system", `[RAM ${p.level}] ${p.message}`);
+    }
+    if (msg.type === "mission_error") {
+      appendChat("error", `Mission failed: ${p.error}`);
+      updateActivityBar({ phase: "FAILED", status: "FAILED", detail: p.error });
+    }
+    if (msg.type === "mission_complete") {
+      appendChat("agent", `Mission ${p.status}: ${p.findings_count} verified finding(s) across ${p.tries_count} tries.`);
+      refreshMission();
+    }
+    if (msg.type === "event_log" && (p.severity === "ERROR" || p.severity === "CRITICAL")) {
+      appendChat("error", `[${p.severity} ${p.event_code}] ${p.message}`);
+      loadEvents();
+    }
   };
-  ws.onclose = () => setTimeout(connectWS, 3000);
+  ws.onclose = () => {
+    wsBadge.className = "badge badge-ORANGE";
+    wsBadge.textContent = "WS: RECONNECTING";
+    setTimeout(connectWS, 3000);
+  };
 }
 
 loadHealth();
 loadModels();
 loadStartupDiagnostics();
+loadEvents();
+attachLatestMissionIfAny();
 connectWS();
 setInterval(loadHealth, 5000);
 setInterval(refreshMission, 4000);
+setInterval(tickActivityTimers, 1000);
