@@ -95,6 +95,9 @@ class ResourceGuard:
         self._running = False
         self._single_model_locked_until: float = 0.0
         self._single_model_active: bool = False
+        self._last_alert_state: ResourceState | None = None
+        self._last_alert_mono: float = 0.0
+        self._alert_cooldown_s: float = 120.0
 
     @property
     def last_snapshot(self) -> MemorySnapshot:
@@ -226,11 +229,20 @@ class ResourceGuard:
                 pass
         return terminated
 
+    def _should_emit_alert(self, state: ResourceState, *, force: bool = False) -> bool:
+        now = time.monotonic()
+        if force or state != self._last_alert_state or (now - self._last_alert_mono) >= self._alert_cooldown_s:
+            self._last_alert_state = state
+            self._last_alert_mono = now
+            return True
+        return False
+
     async def check_and_enforce(self) -> MemorySnapshot:
         """Sample host RAM and execute watermark-appropriate protection actions."""
         snap = self.sample_memory()
 
         if snap.state == ResourceState.GREEN:
+            self._last_alert_state = ResourceState.GREEN
             # Hysteresis + cooldown: prevent rapid single-model flip-flop after ORANGE/RED pressure
             recovery_floor = self.config.green_min_available_gb + self.config.recovery_hysteresis_gb
             if self._single_model_active:
@@ -249,7 +261,8 @@ class ResourceGuard:
             self._actions_taken.append(
                 {"state": "YELLOW", "action": "proactive_compact_and_throttle", "available_gb": snap.available_gb}
             )
-            if self._event_logger:
+            emit = self._should_emit_alert(ResourceState.YELLOW)
+            if emit and self._event_logger:
                 self._event_logger.warning(
                     EventCategory.RAM,
                     "RAM_YELLOW_PRESSURE",
@@ -258,18 +271,20 @@ class ResourceGuard:
                     details=snap.to_dict(),
                 )
             await self._maybe_await(self._on_compact_session, 0.30)
-            await self._maybe_await(
-                self._on_alert,
-                "YELLOW",
-                {"message": "Soft RAM pressure: compacted session to <=30% window and throttled concurrency to 1.", "memory": snap.to_dict()},
-            )
+            if emit:
+                await self._maybe_await(
+                    self._on_alert,
+                    "YELLOW",
+                    {"message": "Soft RAM pressure: compacted session to <=30% window and throttled concurrency to 1.", "memory": snap.to_dict()},
+                )
             return snap
 
         if snap.state == ResourceState.ORANGE:
             self._actions_taken.append(
                 {"state": "ORANGE", "action": "full_compact_gc_single_model", "available_gb": snap.available_gb}
             )
-            if self._event_logger:
+            emit = self._should_emit_alert(ResourceState.ORANGE)
+            if emit and self._event_logger:
                 self._event_logger.error(
                     EventCategory.RAM,
                     "RAM_ORANGE_PRESSURE",
@@ -284,14 +299,15 @@ class ResourceGuard:
             self._single_model_locked_until = time.monotonic() + self.config.recovery_cooldown_s
             if self._on_single_model_mode:
                 self._on_single_model_mode(True)
-            await self._maybe_await(
-                self._on_alert,
-                "ORANGE",
-                {
-                    "message": "High RAM pressure: switched to single-model mode (primary uncensored), paused heavy sub-harnesses, ran GC.",
-                    "memory": snap.to_dict(),
-                },
-            )
+            if emit:
+                await self._maybe_await(
+                    self._on_alert,
+                    "ORANGE",
+                    {
+                        "message": "High RAM pressure: switched to single-model mode (primary uncensored), paused heavy sub-harnesses, ran GC.",
+                        "memory": snap.to_dict(),
+                    },
+                )
             return snap
 
         # RED — Emergency OOM Guard
@@ -317,34 +333,52 @@ class ResourceGuard:
                     details={"killed_child": killed_info, **snap.to_dict()},
                 )
 
-        if self._event_logger:
-            self._event_logger.critical(
-                EventCategory.RAM,
-                "RAM_RED_OOM_PAUSE",
-                f"Emergency OOM guard triggered ({snap.available_gb:.1f} GB free, {snap.used_pct:.1f}% used); pausing mission cleanly",
-                component="resource_guard",
-                details={"killed_child": killed_info, **snap.to_dict()},
-                remediation_hint="Raise resource_guard watermarks, reduce docker_mem_limit, or disable parallel gemma model.",
-            )
+        has_active_work = killed_info != "none" or self._on_emergency_pause is not None
+        emit = self._should_emit_alert(ResourceState.RED, force=(killed_info != "none"))
+
+        if emit and self._event_logger:
+            if has_active_work:
+                self._event_logger.critical(
+                    EventCategory.RAM,
+                    "RAM_RED_OOM_PAUSE",
+                    f"Emergency OOM guard triggered ({snap.available_gb:.1f} GB free, {snap.used_pct:.1f}% used); pausing mission cleanly",
+                    component="resource_guard",
+                    details={"killed_child": killed_info, **snap.to_dict()},
+                    remediation_hint="Raise resource_guard watermarks, reduce docker_mem_limit, or disable parallel gemma model.",
+                )
+            else:
+                self._event_logger.warning(
+                    EventCategory.RAM,
+                    "RAM_RED_EXTERNAL_PRESSURE",
+                    f"Host RAM temporarily low ({snap.available_gb:.1f} GB free, {snap.used_pct:.1f}% used) from external workload; new tool launches paused until RAM recovers",
+                    component="resource_guard",
+                    details={"killed_child": killed_info, **snap.to_dict()},
+                )
 
         self._actions_taken.append(
             {
                 "state": "RED",
-                "action": "emergency_checkpoint_kill_heaviest_pause",
+                "action": "emergency_checkpoint_kill_heaviest_pause" if has_active_work else "external_pressure_defer_tools",
                 "killed_child": killed_info,
                 "available_gb": snap.available_gb,
             }
         )
-        await self._maybe_await(self._on_emergency_pause, snap, killed_info)
-        await self._maybe_await(
-            self._on_alert,
-            "RED",
-            {
-                "message": f"Emergency OOM guard triggered ({snap.available_gb:.1f} GB free). Terminated child: {killed_info}. Mission paused (PAUSED_LOW_RAM).",
-                "memory": snap.to_dict(),
-                "killed_child": killed_info,
-            },
-        )
+        if has_active_work:
+            await self._maybe_await(self._on_emergency_pause, snap, killed_info)
+        if emit:
+            await self._maybe_await(
+                self._on_alert,
+                "RED",
+                {
+                    "message": (
+                        f"Emergency OOM guard triggered ({snap.available_gb:.1f} GB free). Terminated child: {killed_info}. Mission paused (PAUSED_LOW_RAM)."
+                        if has_active_work
+                        else f"Host RAM temporarily low ({snap.available_gb:.1f} GB free); deferring new tool launches until RAM recovers."
+                    ),
+                    "memory": snap.to_dict(),
+                    "killed_child": killed_info,
+                },
+            )
         return snap
 
     async def start_background_loop(self) -> None:

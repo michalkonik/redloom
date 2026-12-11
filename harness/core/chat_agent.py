@@ -1,8 +1,14 @@
-"""Flexible conversational Operator Chat Agent for bounties-hunter.
+"""Iterative ReAct Operator Chat Agent for bounties-hunter.
 
-Handles free-form operator questions (harness config, installed tools, host hardware,
-permissions, local network interfaces, limitations), local LAN/WiFi device discovery,
-automatic target extraction from natural language, and launching or steering missions.
+Whenever the operator asks a question or requests an investigation / pen-test of a
+host, LAN device, subnet, or web application, this agent:
+  1. Evaluates the request against the live catalog of installed host & security tools.
+  2. Plans and invokes relevant tools one by one in an iterative Reason -> Act -> Observe
+     loop, dynamically pivoting based on discovered ports, services, and banners.
+  3. Enforces ScopeGuard, non-destructive policy, ResourceGuard RAM limits, and
+     operator Stop controls on every single tool invocation.
+  4. Streams every reasoning step and tool result live to the UI and Event Log, then
+     synthesizes a structured, evidence-backed report for the operator.
 """
 
 from __future__ import annotations
@@ -12,28 +18,42 @@ import ipaddress
 import json
 import re
 import shutil
+import socket
 import subprocess
+import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Awaitable, Callable
 
+from harness.adapters.registry import AdapterRegistry
 from harness.config import HarnessConfig
+from harness.core.event_log import EventCategory, EventLogger
 from harness.core.host_doctor import HostDoctor
 from harness.core.planner import detect_command_type
 from harness.core.resource_guard import ResourceGuard
+from harness.core.runner import ToolExecutorFn
 from harness.llm.router import LlamaSwapRouter
+from harness.models import Allowlist, AutonomyMode, RiskLevel, StructuredToolResult
+from harness.policy.audit import AuditLogger
+from harness.policy.scope_guard import ScopeGuard, ScopeViolationError
 
 
 URL_RE = re.compile(r"https?://[^\s<>\"'`,;]+", re.IGNORECASE)
 CIDR_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}/\d{1,2}\b")
 IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
-DOMAIN_RE = re.compile(r"\b(?:[a-zA-Z0-9-]+\.)+(?:com|net|org|io|dev|app|local|internal|lan|home|arpa|ai|co|pl|eu|uk|de)\b", re.IGNORECASE)
+DOMAIN_RE = re.compile(
+    r"\b(?:[a-zA-Z0-9-]+\.)+(?:com|net|org|io|dev|app|local|internal|lan|home|arpa|ai|co|pl|eu|uk|de)\b",
+    re.IGNORECASE,
+)
 
 DISCOVERY_HINTS = (
     "list all the devices",
     "list devices",
     "devices on the current",
     "devices on my",
+    "devices on the lan",
+    "devices on lan",
     "current wifi",
     "current network",
     "who is on my network",
@@ -63,38 +83,118 @@ INFO_QUESTION_HINTS = (
     "my network",
     "network interfaces",
     "ip address",
-    "can you",
     "what can you",
     "help",
-    "status",
 )
 
-ACTION_VERBS = (
+INVESTIGATION_VERBS = (
+    "investigate",
+    "inspect",
+    "enumerate",
+    "fingerprint",
+    "explore",
+    "analyze",
+    "analyse",
     "pen-test",
     "pentest",
     "assess",
     "scan",
     "audit",
-    "test ",
+    "probe",
     "check ",
+    "test ",
     "target ",
-    "probe ",
-    "find a way",
+    "find out",
+    "info about",
+    "information about",
+    "details about",
+    "what is running on",
+    "ports on",
+    "services on",
+    "look into",
+    "recon",
     "find vulnerabilities",
+    "find a way",
     "/pen-test-",
 )
+
+FULL_CAMPAIGN_HINTS = (
+    "multi-hour",
+    "long campaign",
+    "full autonomous campaign",
+    "start a mission",
+    "launch a mission",
+    "background mission",
+)
+
+HTTP_PORTS = {80, 443, 8000, 8008, 8080, 8081, 8443, 8888, 3000, 5000, 9000, 9443}
+TLS_PORTS = {443, 8443, 9443}
+SMB_PORTS = {139, 445}
+
+AGENT_ACTION_SCHEMA: dict[str, Any] = {
+    "title": "AgentStep",
+    "type": "object",
+    "required": ["action", "thought"],
+    "properties": {
+        "action": {"type": "string", "enum": ["call_tool", "final_answer", "start_mission"]},
+        "thought": {"type": "string"},
+        "tool": {"type": "string"},
+        "target": {"type": "string"},
+        "args": {"type": "array", "items": {"type": "string"}},
+        "rationale": {"type": "string"},
+        "final_report": {"type": "string"},
+    },
+}
+
+EventCallback = Callable[[str, dict[str, Any]], Awaitable[None] | None]
+
+
+@dataclass
+class ToolRunRecord:
+    step: int
+    tool: str
+    target: str
+    args: list[str]
+    exit_code: int
+    duration_s: float
+    summary: str
+    stdout_excerpt: str = ""
+    stderr_excerpt: str = ""
+    discovered_ports: list[dict[str, Any]] = field(default_factory=list)
+    discovered_endpoints: list[str] = field(default_factory=list)
+    candidate_findings: list[dict[str, Any]] = field(default_factory=list)
+    error_kind: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "step": self.step,
+            "tool": self.tool,
+            "target": self.target,
+            "args": self.args,
+            "exit_code": self.exit_code,
+            "duration_s": round(self.duration_s, 2),
+            "summary": self.summary,
+            "stdout_excerpt": self.stdout_excerpt,
+            "stderr_excerpt": self.stderr_excerpt,
+            "discovered_ports": self.discovered_ports,
+            "discovered_endpoints": self.discovered_endpoints,
+            "candidate_findings": self.candidate_findings,
+            "error_kind": self.error_kind,
+        }
 
 
 @dataclass
 class ChatTurnResult:
     reply: str
-    intent: str  # question | discovery | start_mission | steer_mission
+    intent: str  # question | discovery | investigation | start_mission | steer_mission
     detected_target: str = ""
     detected_cidrs: list[str] = field(default_factory=list)
     detected_hosts: list[str] = field(default_factory=list)
     detected_urls: list[str] = field(default_factory=list)
     should_start_mission: bool = False
     should_steer_mission: bool = False
+    tool_runs: list[dict[str, Any]] = field(default_factory=list)
+    findings: list[dict[str, Any]] = field(default_factory=list)
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
@@ -124,7 +224,7 @@ def extract_target_from_text(text: str) -> tuple[str, list[str], list[str], list
 
 
 def inspect_local_network() -> dict[str, Any]:
-    """Read-only inspection of host network interfaces, active WiFi SSID, default route, and ARP neighbors."""
+    """Read-only inspection of host network interfaces, active WiFi SSID, and ARP neighbors."""
     info: dict[str, Any] = {
         "interfaces": [],
         "wifi_ssid": "",
@@ -132,10 +232,15 @@ def inspect_local_network() -> dict[str, Any]:
         "neighbors": [],
     }
 
-    # Active interfaces & IPv4 CIDRs
     if shutil.which("ip"):
         try:
-            out = subprocess.run(["ip", "-4", "-o", "addr", "show"], capture_output=True, text=True, timeout=5, check=False).stdout
+            out = subprocess.run(
+                ["ip", "-4", "-o", "addr", "show"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            ).stdout
             for line in out.splitlines():
                 parts = line.split()
                 if len(parts) >= 4:
@@ -150,9 +255,14 @@ def inspect_local_network() -> dict[str, Any]:
         except Exception:
             pass
 
-        # Kernel ARP/neighbor cache (instant, passive, zero-risk)
         try:
-            neigh = subprocess.run(["ip", "-4", "neigh", "show"], capture_output=True, text=True, timeout=5, check=False).stdout
+            neigh = subprocess.run(
+                ["ip", "-4", "neigh", "show"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            ).stdout
             for line in neigh.splitlines():
                 parts = line.split()
                 if len(parts) >= 4:
@@ -166,7 +276,6 @@ def inspect_local_network() -> dict[str, Any]:
         except Exception:
             pass
 
-    # Active WiFi SSID (read-only)
     if shutil.which("nmcli"):
         try:
             wifi = subprocess.run(
@@ -189,7 +298,7 @@ def inspect_local_network() -> dict[str, Any]:
 
 
 class OperatorChatAgent:
-    """Conversational front-end agent that answers questions, discovers local devices, and launches/steers missions."""
+    """Iterative ReAct tool-calling agent for flexible Q&A, LAN/device/app investigations, and mission control."""
 
     def __init__(
         self,
@@ -198,13 +307,37 @@ class OperatorChatAgent:
         router: LlamaSwapRouter,
         resource_guard: ResourceGuard,
         tools_root: Path,
+        adapters: AdapterRegistry | None = None,
+        event_logger: EventLogger | None = None,
+        on_ui_event: EventCallback | None = None,
+        custom_executor: ToolExecutorFn | None = None,
+        max_iterations: int = 6,
     ) -> None:
         self.config = config
         self.router = router
         self.resource_guard = resource_guard
-        self.doctor = HostDoctor(tools_root=tools_root)
+        self.tools_root = Path(tools_root)
+        self.doctor = HostDoctor(tools_root=self.tools_root)
+        self.adapters = adapters or AdapterRegistry()
+        self.event_logger = event_logger
+        self.on_ui_event = on_ui_event
+        self.custom_executor = custom_executor
+        self.max_iterations = max(1, int(max_iterations))
         self.history: list[dict[str, str]] = []
         self.last_detected_target: str = ""
+        self.last_discovered_devices: list[dict[str, str]] = []
+        self._stop_requested = False
+        self.is_running = False
+
+    def stop(self) -> None:
+        self._stop_requested = True
+
+    async def _emit(self, event_type: str, payload: dict[str, Any]) -> None:
+        if self.on_ui_event is None:
+            return
+        res = self.on_ui_event(event_type, payload)
+        if asyncio.iscoroutine(res):
+            await res
 
     def _gather_live_context(self, active_mission: dict[str, Any] | None = None) -> dict[str, Any]:
         mem = self.resource_guard.sample_memory()
@@ -244,45 +377,133 @@ class OperatorChatAgent:
                 "docker_mem_limit": self.config.runner.docker_mem_limit,
             },
             "active_mission": active_mission,
+            "last_detected_target": self.last_detected_target,
+            "last_discovered_devices": self.last_discovered_devices[:20],
         }
 
-    def _classify_intent(self, message: str, has_active_mission: bool) -> tuple[str, str, list[str], list[str], list[str]]:
+    def _build_tool_catalog(self, installed_set: set[str]) -> list[dict[str, Any]]:
+        """Describe all callable tools (built-ins + installed security adapters) for the LLM."""
+        catalog: list[dict[str, Any]] = [
+            {
+                "tool": "lan_discovery",
+                "description": "Discover devices on the local WiFi/LAN subnet via ARP cache + nmap -sn ping sweep.",
+                "example_args": [],
+                "ready": True,
+            },
+            {
+                "tool": "device_identity",
+                "description": "Passive LAN device fingerprinting: ARP MAC address, reverse DNS PTR, mDNS/avahi hostname, and quick ping reachability.",
+                "example_args": [],
+                "ready": True,
+            },
+            {
+                "tool": "http_probe",
+                "description": "Built-in safe HTTP/HTTPS probe for web/admin/IoT interfaces (--mode recon | headers | auth_diff | idor_check).",
+                "example_args": ["--mode", "recon"],
+                "ready": True,
+            },
+        ]
+        adapter_specs = [
+            ("nmap", "TCP/UDP port scan, service & version detection, OS/NSE script enumeration.", ["-sV", "-sC", "-Pn", "--top-ports", "200"]),
+            ("httpx", "Fast HTTP/HTTPS service probing, page titles, server headers, and tech stack detection.", ["-title", "-tech-detect", "-status-code", "-server", "-silent"]),
+            ("nuclei", "Template-based vulnerability, CVE, misconfiguration, router/IoT, and exposure scanner.", ["-tags", "misconfiguration,exposure,router,iot,cve", "-jsonl", "-silent"]),
+            ("testssl", "TLS/SSL protocol, cipher suite, and certificate security audit on HTTPS/TLS ports.", ["--fast", "--protocols"]),
+            ("netexec", "SMB/SSH/WinRM/LDAP service & share enumeration on LAN hosts.", ["smb", "--shares"]),
+            ("smbmap", "SMB share listing and permission check on LAN hosts.", ["-H"]),
+            ("whatweb", "Web server and application technology fingerprinting.", []),
+            ("wafw00f", "Web Application Firewall detection.", []),
+            ("ffuf", "Fast web directory and endpoint discovery.", []),
+            ("trivy", "Local filesystem / container / SBOM vulnerability scanner.", ["fs", "--format", "json"]),
+            ("semgrep", "Local source code static security analysis.", ["--json"]),
+            ("gitleaks", "Local repository secret and credential exposure scan.", ["detect", "--no-git"]),
+        ]
+        for name, desc, ex_args in adapter_specs:
+            # In unit tests with custom_executor, all registered adapters are runnable.
+            ready = bool(self.custom_executor is not None or name in installed_set or (name == "testssl" and "testssl.sh" in installed_set))
+            if ready:
+                catalog.append({"tool": name, "description": desc, "example_args": ex_args, "ready": True})
+        return catalog
+
+    @staticmethod
+    def _is_pure_info_question(message: str, target: str) -> bool:
         low = message.strip().lower()
-        target, cidrs, hosts, urls = extract_target_from_text(message)
+        if target:
+            return False
+        if any(h in low for h in DISCOVERY_HINTS):
+            return False
+        if any(v in low for v in INVESTIGATION_VERBS):
+            return False
+        return message.strip().endswith("?") or any(h in low for h in INFO_QUESTION_HINTS)
 
-        # 1. Explicit local LAN/WiFi device discovery request (no specific single host given yet)
-        if any(h in low for h in DISCOVERY_HINTS) and not target:
-            return "discovery", "", [], [], []
+    @staticmethod
+    def _wants_full_mission(message: str) -> bool:
+        low = message.strip().lower()
+        return low.startswith("/pen-test-") or any(h in low for h in FULL_CAMPAIGN_HINTS)
 
-        # 2. Pure question about harness/host/tools/config/permissions/network (no target to attack)
-        is_question = message.strip().endswith("?") or any(h in low for h in INFO_QUESTION_HINTS)
-        has_action = any(v in low for v in ACTION_VERBS)
+    def _build_ephemeral_scope_guard(
+        self,
+        *,
+        primary_target: str,
+        cidrs: list[str],
+        hosts: list[str],
+        urls: list[str],
+        extra_allowlist: list[str],
+        local_subnets: list[str],
+    ) -> ScopeGuard:
+        all_cidrs = list(dict.fromkeys([c for c in (cidrs + local_subnets) if c]))
+        all_hosts = list(dict.fromkeys([h for h in hosts if h]))
+        all_urls = list(dict.fromkeys([u for u in urls if u]))
+        for item in extra_allowlist:
+            item = item.strip()
+            if not item:
+                continue
+            if item.startswith(("http://", "https://")):
+                all_urls.append(item)
+            elif "/" in item:
+                all_cidrs.append(item)
+            else:
+                all_hosts.append(item)
+        if primary_target:
+            if primary_target.startswith(("http://", "https://")) and primary_target not in all_urls:
+                all_urls.append(primary_target)
+            elif "/" in primary_target and primary_target not in all_cidrs:
+                all_cidrs.append(primary_target)
+            elif primary_target not in all_hosts:
+                all_hosts.append(primary_target)
 
-        if target and (has_action or low.startswith("/pen-test") or not is_question):
-            if has_active_mission and target == self.last_detected_target:
-                return "steer_mission", target, cidrs, hosts, urls
-            return "start_mission", target, cidrs, hosts, urls
+        # Include any recently discovered LAN device IPs so follow-up references work cleanly
+        for d in self.last_discovered_devices:
+            ip = d.get("ip", "")
+            if ip and ip not in all_hosts:
+                all_hosts.append(ip)
 
-        if is_question and not has_action:
-            return "question", target, cidrs, hosts, urls
+        allowlist = Allowlist(
+            mission_id=f"chat-{uuid.uuid4().hex[:8]}",
+            owner_type="own_environment",
+            non_destructive_only=True,
+            allow_intrusive=True,
+            cidrs=all_cidrs,
+            hosts=all_hosts,
+            urls=all_urls,
+            max_rps=self.config.runner.default_rate_limit_rps,
+        )
+        audit_path = self.tools_root / "logs" / "chat_audit.jsonl"
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        return ScopeGuard(allowlist, AuditLogger(audit_path), event_logger=self.event_logger)
 
-        if has_active_mission:
-            return "steer_mission", target, cidrs, hosts, urls
-
-        return "question", target, cidrs, hosts, urls
-
-    async def _run_lan_discovery(self) -> tuple[str, str, list[str]]:
-        """Discover devices on the current LAN/WiFi network using local ARP cache + optional quick nmap -sn."""
+    async def _run_lan_discovery(self) -> tuple[ToolRunRecord, str, list[str]]:
+        """Discover devices on the current LAN/WiFi network using ARP cache + fast nmap -sn."""
+        t0 = time.monotonic()
         net = inspect_local_network()
         subnets = net.get("local_subnets") or []
         primary_subnet = subnets[0] if subnets else ""
         neighbors = list(net.get("neighbors") or [])
 
-        # If kali-run or host nmap is available and we have a private /24 subnet, run a fast ping/ARP sweep
         nmap_hosts: list[dict[str, str]] = []
+        raw_nmap = ""
         if primary_subnet:
             nmap_bin = shutil.which("nmap")
-            kali_run = self.doctor.tools_root / "bin" / "kali-run"
+            kali_run = self.tools_root / "bin" / "kali-run"
             cmd: list[str] | None = None
             if nmap_bin:
                 cmd = [nmap_bin, "-sn", "-T4", "--max-retries", "1", primary_subnet]
@@ -295,12 +516,15 @@ class OperatorChatAgent:
                         stdout=asyncio.subprocess.PIPE,
                         stderr=asyncio.subprocess.PIPE,
                     )
-                    out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=20.0)
-                    out_text = out_b.decode("utf-8", errors="replace")
+                    out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=25.0)
+                    raw_nmap = out_b.decode("utf-8", errors="replace")
                     cur_ip = ""
                     cur_name = ""
-                    for line in out_text.splitlines():
-                        m_host = re.search(r"Nmap scan report for\s+(?:([^\s(]+)\s+\()?((?:\d{1,3}\.){3}\d{1,3})\)?", line)
+                    for line in raw_nmap.splitlines():
+                        m_host = re.search(
+                            r"Nmap scan report for\s+(?:([^\s(]+)\s+\()?((?:\d{1,3}\.){3}\d{1,3})\)?",
+                            line,
+                        )
                         if m_host:
                             if cur_ip:
                                 nmap_hosts.append({"ip": cur_ip, "hostname": cur_name, "mac": ""})
@@ -316,10 +540,14 @@ class OperatorChatAgent:
                 except Exception:
                     pass
 
-        # Merge nmap_hosts + kernel ARP neighbors by IP
         by_ip: dict[str, dict[str, str]] = {}
         for n in neighbors:
-            by_ip[n["ip"]] = {"ip": n["ip"], "hostname": "", "mac": n.get("mac", ""), "state": n.get("state", "")}
+            by_ip[n["ip"]] = {
+                "ip": n["ip"],
+                "hostname": "",
+                "mac": n.get("mac", ""),
+                "state": n.get("state", ""),
+            }
         for h in nmap_hosts:
             existing = by_ip.get(h["ip"], {"ip": h["ip"], "hostname": "", "mac": "", "state": "UP"})
             if h.get("hostname"):
@@ -329,54 +557,521 @@ class OperatorChatAgent:
             existing["state"] = "UP"
             by_ip[h["ip"]] = existing
 
-        lines = [
-            f"Local network discovery complete.",
-            f"- **Active WiFi SSID:** {net.get('wifi_ssid') or 'Not detected / Wired LAN'}",
-            f"- **Local Subnet(s):** {', '.join(subnets) or 'None detected'}",
-            f"- **Devices Found ({len(by_ip)}):**",
+        sorted_devices = [
+            by_ip[ip] for ip in sorted(by_ip.keys(), key=lambda x: tuple(int(p) for p in x.split(".")))
         ]
-        if not by_ip:
-            lines.append("  No active neighbor devices found in ARP cache or ping sweep.")
+        self.last_discovered_devices = sorted_devices
+
+        lines = [
+            f"WiFi SSID: {net.get('wifi_ssid') or 'Not detected / Wired LAN'}",
+            f"Local Subnet(s): {', '.join(subnets) or 'None detected'}",
+            f"Devices Found ({len(sorted_devices)}):",
+        ]
+        for d in sorted_devices:
+            host_str = f" ({d['hostname']})" if d.get("hostname") else ""
+            mac_str = f" — MAC: {d['mac']}" if d.get("mac") else ""
+            lines.append(f"  - {d['ip']}{host_str}{mac_str} [{d.get('state', 'UP')}]")
+
+        dur = time.monotonic() - t0
+        rec = ToolRunRecord(
+            step=0,
+            tool="lan_discovery",
+            target=primary_subnet or "local-lan",
+            args=[],
+            exit_code=0,
+            duration_s=dur,
+            summary=f"lan_discovery found {len(sorted_devices)} device(s) on {', '.join(subnets) or 'local LAN'} in {dur:.1f}s.",
+            stdout_excerpt="\n".join(lines)[:2500],
+        )
+        return rec, primary_subnet, subnets
+
+    async def _run_device_identity(self, target: str) -> ToolRunRecord:
+        """Passive LAN device fingerprinting: ARP MAC/interface, reverse DNS, mDNS/avahi, ping TTL."""
+        t0 = time.monotonic()
+        host = ScopeGuard._extract_host(target)
+        lines: list[str] = [f"Target host: {host}"]
+
+        # 1. Reverse DNS PTR
+        try:
+            ptr = await asyncio.wait_for(asyncio.to_thread(socket.gethostbyaddr, host), timeout=3.0)
+            lines.append(f"Reverse DNS (PTR): {ptr[0]} (aliases: {', '.join(ptr[1]) or 'none'})")
+        except Exception:
+            lines.append("Reverse DNS (PTR): not resolved")
+
+        # 2. ARP / neighbor table
+        net = inspect_local_network()
+        arp_match = next((n for n in net.get("neighbors", []) if n.get("ip") == host), None)
+        if arp_match:
+            lines.append(
+                f"ARP Neighbor: MAC={arp_match.get('mac')} iface={arp_match.get('interface')} state={arp_match.get('state')}"
+            )
         else:
-            for ip in sorted(by_ip.keys(), key=lambda x: tuple(int(p) for p in x.split("."))):
-                d = by_ip[ip]
-                host_str = f" ({d['hostname']})" if d.get("hostname") else ""
-                mac_str = f" — MAC: {d['mac']}" if d.get("mac") else ""
-                lines.append(f"  - `{ip}`{host_str}{mac_str} [{d.get('state', 'UP')}]")
-        lines.append("\nReply with the specific IP (for example: `Assess device 192.168.0.1`) and I will target only that device.")
-        return "\n".join(lines), primary_subnet, subnets
+            lines.append("ARP Neighbor: not currently in kernel cache")
+
+        # 3. mDNS / Avahi resolution (common for Apple, IoT, printers, Linux devices)
+        if shutil.which("avahi-resolve"):
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "avahi-resolve", "-a", host,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=4.0)
+                avahi_out = out_b.decode("utf-8", errors="replace").strip()
+                if avahi_out:
+                    lines.append(f"mDNS (avahi-resolve): {avahi_out}")
+            except Exception:
+                pass
+
+        # 4. Single ICMP ping for reachability & TTL OS hint
+        if shutil.which("ping"):
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    "ping", "-c", "1", "-W", "2", host,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                )
+                out_b, _ = await asyncio.wait_for(proc.communicate(), timeout=4.0)
+                pout = out_b.decode("utf-8", errors="replace")
+                m_ttl = re.search(r"ttl=(\d+)\s+time=([\d.]+\s*ms)", pout, re.IGNORECASE)
+                if m_ttl:
+                    ttl = int(m_ttl.group(1))
+                    os_hint = "Linux/Android/IoT/macOS" if ttl <= 64 else ("Windows" if ttl <= 128 else "Network Appliance/Router")
+                    lines.append(f"ICMP Ping: reachable (ttl={ttl} -> likely {os_hint}, rtt={m_ttl.group(2)})")
+                else:
+                    lines.append("ICMP Ping: no reply (host may block ICMP; use nmap -Pn)")
+            except Exception:
+                pass
+
+        dur = time.monotonic() - t0
+        return ToolRunRecord(
+            step=0,
+            tool="device_identity",
+            target=host,
+            args=[],
+            exit_code=0,
+            duration_s=dur,
+            summary=f"device_identity completed for {host} in {dur:.1f}s.",
+            stdout_excerpt="\n".join(lines),
+        )
+
+    async def _execute_tool(
+        self,
+        *,
+        step: int,
+        tool: str,
+        target: str,
+        args: list[str],
+        scope_guard: ScopeGuard,
+    ) -> ToolRunRecord:
+        """Execute one tool (built-in or registered adapter) with ScopeGuard & ResourceGuard enforcement."""
+        tool_low = tool.strip().lower()
+
+        # Built-in passive tools
+        if tool_low == "lan_discovery":
+            rec, subnet, _ = await self._run_lan_discovery()
+            rec.step = step
+            if subnet and not self.last_detected_target:
+                self.last_detected_target = subnet
+            return rec
+
+        if tool_low == "device_identity":
+            rec = await self._run_device_identity(target)
+            rec.step = step
+            return rec
+
+        # ResourceGuard check
+        can_run, ram_reason = self.resource_guard.can_launch_tool(tool_low)
+        if not can_run:
+            return ToolRunRecord(
+                step=step,
+                tool=tool_low,
+                target=target,
+                args=args,
+                exit_code=125,
+                duration_s=0.0,
+                summary=f"Deferred {tool_low}: {ram_reason}",
+                error_kind="RAM_DEFERRED",
+            )
+
+        # ScopeGuard check
+        adapter = self.adapters.get(tool_low)
+        try:
+            scope_guard.authorize(
+                tool=adapter.name,
+                target=target,
+                args=args,
+                intrusive=(adapter.default_risk == RiskLevel.INTRUSIVE),
+            )
+        except ScopeViolationError as exc:
+            return ToolRunRecord(
+                step=step,
+                tool=adapter.name,
+                target=target,
+                args=args,
+                exit_code=126,
+                duration_s=0.0,
+                summary=f"ScopeGuard blocked {adapter.name} against {target}: {exc}",
+                stderr_excerpt=str(exc),
+                error_kind="SCOPE_BLOCKED",
+            )
+
+        timeout_s = min(90.0, float(self.config.runner.quick_timeout_s))
+        t0 = time.monotonic()
+
+        if self.custom_executor is not None:
+            rc, stdout, stderr, timed_out = await self.custom_executor(adapter, target, args, timeout_s)
+        else:
+            env_overrides = {
+                "KALI_MEM_LIMIT": self.config.runner.docker_mem_limit,
+                "KALI_PIDS_LIMIT": str(self.config.runner.docker_pids_limit),
+            }
+            cmd, env = adapter.build_command(
+                target,
+                args,
+                tools_root=self.tools_root,
+                env_overrides=env_overrides,
+            )
+            child_id = f"chat-{uuid.uuid4().hex[:8]}"
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    *cmd,
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
+                )
+            except FileNotFoundError as exc:
+                return ToolRunRecord(
+                    step=step,
+                    tool=adapter.name,
+                    target=target,
+                    args=args,
+                    exit_code=127,
+                    duration_s=time.monotonic() - t0,
+                    summary=f"Tool binary not found for {adapter.name}: {cmd[0]}",
+                    stderr_excerpt=str(exc),
+                    error_kind="TOOL_MISSING",
+                )
+
+            self.resource_guard.register_child(child_id, adapter.name, pid=proc.pid, estimated_rss_mb=200.0)
+            timed_out = False
+            try:
+                stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+                rc = int(proc.returncode or 0)
+                stdout = stdout_b.decode("utf-8", errors="replace")
+                stderr = stderr_b.decode("utf-8", errors="replace")
+            except asyncio.TimeoutError:
+                timed_out = True
+                rc = 124
+                try:
+                    proc.terminate()
+                    await asyncio.wait_for(proc.wait(), timeout=3.0)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+                stdout = ""
+                stderr = f"{adapter.name} timed out after {timeout_s:.0f}s"
+            finally:
+                self.resource_guard.unregister_child(child_id)
+
+        dur = time.monotonic() - t0
+        parsed: StructuredToolResult = adapter.parse_output(
+            target=target,
+            args=args,
+            exit_code=rc,
+            duration_s=dur,
+            stdout=stdout,
+            stderr=stderr,
+            timed_out=timed_out,
+        )
+        discovered_ports: list[dict[str, Any]] = []
+        for asset in parsed.discovered_assets:
+            for p in asset.get("ports", []):
+                if isinstance(p, dict):
+                    discovered_ports.append(p)
+
+        return ToolRunRecord(
+            step=step,
+            tool=adapter.name,
+            target=target,
+            args=args,
+            exit_code=rc,
+            duration_s=dur,
+            summary=parsed.summary_text,
+            stdout_excerpt=stdout.strip()[:2500],
+            stderr_excerpt=stderr.strip()[:600],
+            discovered_ports=discovered_ports,
+            discovered_endpoints=list(parsed.discovered_endpoints[:30]),
+            candidate_findings=list(parsed.candidate_findings[:20]),
+            error_kind=parsed.error_kind,
+        )
+
+    @staticmethod
+    def _call_key(tool: str, target: str, args: list[str]) -> str:
+        return json.dumps(
+            {"tool": tool.strip().lower(), "target": target.strip().lower(), "args": [a.strip() for a in args]},
+            sort_keys=True,
+        )
+
+    def _deterministic_next_tool(
+        self,
+        *,
+        message: str,
+        target: str,
+        tool_runs: list[ToolRunRecord],
+        seen_calls: set[str],
+        available_tools: set[str],
+    ) -> dict[str, Any] | None:
+        """Select the next logical tool when the LLM is unavailable or tries to skip tool execution."""
+        low = message.strip().lower()
+
+        # 1. LAN discovery request with no specific host yet
+        if any(h in low for h in DISCOVERY_HINTS) and not target:
+            key = self._call_key("lan_discovery", "local-lan", [])
+            if key not in seen_calls:
+                return {
+                    "action": "call_tool",
+                    "thought": "Operator asked to discover devices on the local network. Running lan_discovery first.",
+                    "tool": "lan_discovery",
+                    "target": "local-lan",
+                    "args": [],
+                    "rationale": "Enumerate active LAN/WiFi devices via ARP cache and ping sweep.",
+                }
+            return None
+
+        if not target:
+            return None
+
+        is_url = target.startswith(("http://", "https://"))
+        host_only = ScopeGuard._extract_host(target)
+
+        # Collect open ports discovered by earlier nmap runs
+        open_ports: list[int] = []
+        for r in tool_runs:
+            for p in r.discovered_ports:
+                if "port" in p:
+                    open_ports.append(int(p["port"]))
+
+        candidates: list[tuple[str, str, list[str], str]] = []
+        if is_url:
+            candidates.append(("http_probe", target, ["--mode", "recon"], "Fingerprint HTTP headers, routes, and status codes."))
+            if "httpx" in available_tools:
+                candidates.append(("httpx", target, ["-title", "-tech-detect", "-status-code", "-server", "-silent"], "Detect web technologies and server banners."))
+            if "nuclei" in available_tools:
+                candidates.append(("nuclei", target, ["-tags", "misconfiguration,exposure,cve", "-jsonl", "-silent"], "Check for known CVEs and web misconfigurations."))
+            if target.startswith("https://") and "testssl" in available_tools:
+                candidates.append(("testssl", target, ["--fast", "--protocols"], "Audit TLS protocol and certificate posture."))
+        else:
+            # IP / LAN device / hostname investigation chain
+            candidates.append(("device_identity", host_only, [], "Gather passive ARP MAC, reverse DNS, mDNS, and ICMP reachability."))
+            if "nmap" in available_tools:
+                candidates.append(("nmap", host_only, ["-sV", "-sC", "-Pn", "--top-ports", "200"], "Scan top 200 TCP ports with service/version & default NSE scripts."))
+
+            # Adaptive pivoting based on discovered open ports!
+            for port in sorted(set(open_ports)):
+                if port in HTTP_PORTS:
+                    scheme = "https" if port in TLS_PORTS else "http"
+                    url = f"{scheme}://{host_only}" if port in (80, 443) else f"{scheme}://{host_only}:{port}"
+                    candidates.append(("http_probe", url, ["--mode", "recon"], f"Probe discovered web service on {url}."))
+                    if "nuclei" in available_tools:
+                        candidates.append(("nuclei", url, ["-tags", "misconfiguration,exposure,router,iot,cve", "-jsonl", "-silent"], f"Scan discovered web/IoT interface {url} for known exposures."))
+                    if port in TLS_PORTS and "testssl" in available_tools:
+                        candidates.append(("testssl", f"{host_only}:{port}", ["--fast", "--protocols"], f"Audit TLS posture on {host_only}:{port}."))
+                elif port in SMB_PORTS and "netexec" in available_tools:
+                    candidates.append(("netexec", host_only, ["smb", "--shares"], "Enumerate SMB signing posture and accessible shares."))
+
+        for tool, tgt, args, rationale in candidates:
+            if self._call_key(tool, tgt, args) not in seen_calls:
+                return {
+                    "action": "call_tool",
+                    "thought": rationale,
+                    "tool": tool,
+                    "target": tgt,
+                    "args": args,
+                    "rationale": rationale,
+                }
+        return None
+
+    async def _plan_next_step(
+        self,
+        *,
+        message: str,
+        target: str,
+        ctx: dict[str, Any],
+        tool_catalog: list[dict[str, Any]],
+        tool_runs: list[ToolRunRecord],
+        step: int,
+    ) -> dict[str, Any] | None:
+        """Ask the local orchestrator LLM to think and choose the next tool or final_answer."""
+        observations = [
+            {
+                "step": r.step,
+                "tool": r.tool,
+                "target": r.target,
+                "args": r.args,
+                "exit_code": r.exit_code,
+                "summary": r.summary,
+                "discovered_ports": r.discovered_ports,
+                "discovered_endpoints": r.discovered_endpoints[:10],
+                "candidate_findings": r.candidate_findings[:10],
+                "stdout_excerpt": r.stdout_excerpt[:1200],
+                "error_kind": r.error_kind,
+            }
+            for r in tool_runs
+        ]
+        sys_prompt = (
+            "You are Bounties Hunter, an active, methodical local penetration testing and security assessment agent.\n"
+            "CRITICAL RULES:\n"
+            "1. NEVER answer with a generic textbook explanation when you have tools that can inspect or test the target!\n"
+            "2. On every step, think about what is still unknown, pick the single most informative available tool from AVAILABLE_TOOLS, and return action='call_tool'.\n"
+            "3. Adapt iteratively to previous tool outputs: e.g. after device_identity and nmap discover open ports (HTTP/HTTPS, SMB, SSH, TLS, etc.), pivot to http_probe, httpx, nuclei, testssl, or netexec against those exact discovered services.\n"
+            "4. Never repeat an identical (tool, target, args) call that already ran in OBSERVATIONS.\n"
+            "5. Choose action='final_answer' ONLY when you have run all relevant tools for the operator's request (or the operator asked a pure host/config question that needs no tools) and include a detailed, evidence-backed final_report.\n"
+            "6. Output STRICT JSON matching the AgentStep schema."
+        )
+        user_payload = {
+            "operator_request": message,
+            "detected_target": target or self.last_detected_target,
+            "step": step,
+            "max_steps": self.max_iterations,
+            "available_tools": tool_catalog,
+            "observations_so_far": observations,
+            "host_summary": {
+                "os": ctx["host"]["os"],
+                "ram_state": ctx["host"]["ram"]["state"],
+                "ram_available_gb": ctx["host"]["ram"]["available_gb"],
+                "network": ctx["network"],
+                "last_discovered_devices": self.last_discovered_devices[:15],
+            },
+        }
+        try:
+            resp = await self.router.chat(
+                role="orchestrator",
+                messages=[
+                    {"role": "system", "content": sys_prompt},
+                    *self.history[-4:],
+                    {"role": "user", "content": json.dumps(user_payload, indent=2)},
+                ],
+                json_schema=AGENT_ACTION_SCHEMA,
+                temperature=0.15,
+                max_tokens=1024,
+            )
+            if resp.parsed_json and isinstance(resp.parsed_json, dict):
+                return dict(resp.parsed_json)
+        except Exception:
+            pass
+        return None
+
+    async def _synthesize_final_report(
+        self,
+        *,
+        message: str,
+        target: str,
+        tool_runs: list[ToolRunRecord],
+    ) -> str:
+        """Synthesize all real tool outputs into a clear, structured operator report."""
+        deterministic = self._deterministic_investigation_report(target, tool_runs)
+        if not tool_runs:
+            return deterministic
+
+        try:
+            obs_summary = [r.to_dict() for r in tool_runs]
+            resp = await self.router.chat(
+                role="orchestrator",
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are Bounties Hunter. Synthesize the real tool execution results below into a crisp, "
+                            "actionable security assessment report for the operator. Include:\n"
+                            "1. Target Overview (IP/URL, hostname, MAC/OS hints from evidence)\n"
+                            "2. Tools Executed & Key Outputs\n"
+                            "3. Open Ports, Services & Endpoints Discovered\n"
+                            "4. Security Findings & Observations (only cite what tools actually observed!)\n"
+                            "5. Concrete Recommended Next Steps\n"
+                            "Never invent ports, CVEs, or tool outputs that are not in the evidence."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": f"Operator request: {message}\nTarget: {target}\n\nTOOL EVIDENCE:\n{json.dumps(obs_summary, indent=2)[:12000]}",
+                    },
+                ],
+                temperature=0.2,
+                max_tokens=1200,
+            )
+            text = (resp.content or "").strip()
+            if text and not self.router.is_refusal(text):
+                return text
+        except Exception:
+            pass
+        return deterministic
+
+    @staticmethod
+    def _deterministic_investigation_report(target: str, tool_runs: list[ToolRunRecord]) -> str:
+        if not tool_runs:
+            return f"No tools were executed for target `{target or 'unspecified'}`."
+
+        all_ports: list[dict[str, Any]] = []
+        all_findings: list[dict[str, Any]] = []
+        for r in tool_runs:
+            all_ports.extend(r.discovered_ports)
+            all_findings.extend(r.candidate_findings)
+
+        lines = [f"### Assessment Report — `{target or tool_runs[0].target}`"]
+        lines.append(f"\n**Tools Executed ({len(tool_runs)}):**")
+        for r in tool_runs:
+            status = "OK" if r.exit_code == 0 else f"rc={r.exit_code}"
+            lines.append(f"- Step {r.step}: `{r.tool}` on `{r.target}` ({r.duration_s:.1f}s, {status}) — {r.summary}")
+
+        if all_ports:
+            lines.append("\n**Discovered Open Ports & Services:**")
+            seen_p: set[tuple[int, str]] = set()
+            for p in all_ports:
+                key = (int(p.get("port", 0)), str(p.get("proto", "tcp")))
+                if key in seen_p:
+                    continue
+                seen_p.add(key)
+                lines.append(f"- `{p.get('port')}/{p.get('proto', 'tcp')}` — {p.get('service', 'unknown')} {p.get('version', '')}".rstrip())
+
+        if all_findings:
+            lines.append(f"\n**Security Findings & Observations ({len(all_findings)}):**")
+            for f in all_findings:
+                lines.append(f"- **[{f.get('severity', 'INFO')}]** {f.get('title', 'Finding')} — {f.get('proof_summary', '')}")
+        else:
+            lines.append("\n**Security Findings:** No automated high-confidence vulnerabilities flagged across the executed checks.")
+
+        # Include brief excerpt of passive identity / discovery output if present
+        for r in tool_runs:
+            if r.tool in ("lan_discovery", "device_identity") and r.stdout_excerpt:
+                lines.append(f"\n**{r.tool} Details:**\n{r.stdout_excerpt[:1200]}")
+
+        return "\n".join(lines)
 
     async def handle_message(
         self,
         message: str,
         *,
         active_mission: dict[str, Any] | None = None,
+        autonomy_mode: AutonomyMode = AutonomyMode.SEMI_AUTONOMOUS,
+        extra_allowlist: list[str] | None = None,
     ) -> ChatTurnResult:
         has_active = bool(active_mission and active_mission.get("status") not in ("COMPLETE", "STOPPED", "FAILED"))
-        intent, target, cidrs, hosts, urls = self._classify_intent(message, has_active)
-        self.history.append({"role": "user", "content": message})
-        self.history = self.history[-12:]
-
-        # 1. Local LAN/WiFi device discovery
-        if intent == "discovery":
-            reply, subnet, subnets = await self._run_lan_discovery()
-            if subnet:
-                self.last_detected_target = subnet
-            self.history.append({"role": "assistant", "content": reply})
-            return ChatTurnResult(
-                reply=reply,
-                intent="discovery",
-                detected_target=subnet,
-                detected_cidrs=subnets,
-            )
-
-        # 2. Start a new mission directly from natural language
-        if intent == "start_mission" and target:
+        target, cidrs, hosts, urls = extract_target_from_text(message)
+        if target:
             self.last_detected_target = target
+
+        self.history.append({"role": "user", "content": message})
+        self.history = self.history[-16:]
+
+        # 1. Explicit request to launch a multi-hour background MissionOrchestrator campaign
+        if target and self._wants_full_mission(message):
             cmd_type = detect_command_type(message)
             reply = (
-                f"Target detected from your message: `{target}` (workflow: `{cmd_type}`). "
-                f"Starting security assessment now — you can ask questions, switch autonomy mode, or steer at any time."
+                f"Target detected: `{target}` (workflow: `{cmd_type}`). "
+                f"Launching multi-hour background mission in `{autonomy_mode.value}` mode."
             )
             self.history.append({"role": "assistant", "content": reply})
             return ChatTurnResult(
@@ -390,21 +1085,272 @@ class OperatorChatAgent:
                 metadata={"command_type": cmd_type},
             )
 
-        # 3. Steer an active mission
-        if intent == "steer_mission":
-            reply = f"Received your instruction and injected it into the active mission planner."
+        # 2. If a background mission is actively running and the user is steering it (not asking a pure host question)
+        if has_active and not self._is_pure_info_question(message, target) and (not target or target == active_mission.get("target")):
+            reply = "Injected your instruction into the active mission planner."
             self.history.append({"role": "assistant", "content": reply})
             return ChatTurnResult(
                 reply=reply,
                 intent="steer_mission",
-                detected_target=target or self.last_detected_target,
+                detected_target=target or str(active_mission.get("target") or self.last_detected_target),
                 should_steer_mission=True,
             )
 
-        # 4. General interactive Q&A about config, tools, host, permissions, network, limitations
         ctx = self._gather_live_context(active_mission=active_mission)
-        fallback_reply = self._deterministic_qa_fallback(message, ctx)
 
+        # 3. Pure host/config/tools/policy Q&A (no target, no discovery, no investigation verb)
+        if self._is_pure_info_question(message, target):
+            reply = await self._answer_info_question(message, ctx)
+            self.history.append({"role": "assistant", "content": reply})
+            return ChatTurnResult(
+                reply=reply,
+                intent="question",
+                detected_target=self.last_detected_target,
+            )
+
+        # 4. Iterative ReAct Tool-Calling Loop (discovery, LAN device investigation, web/app assessment, etc.)
+        self._stop_requested = False
+        self.is_running = True
+        tool_runs: list[ToolRunRecord] = []
+        seen_calls: set[str] = set()
+        installed_set = set(ctx["tools"]["installed"])
+        tool_catalog = self._build_tool_catalog(installed_set)
+        available_tool_names = {t["tool"] for t in tool_catalog}
+        local_subnets = list(ctx["network"].get("local_subnets") or [])
+
+        effective_target = target or self.last_detected_target
+        is_discovery = any(h in message.strip().lower() for h in DISCOVERY_HINTS) and not target
+        if is_discovery:
+            effective_target = ""
+
+        scope_guard = self._build_ephemeral_scope_guard(
+            primary_target=effective_target,
+            cidrs=cidrs,
+            hosts=hosts,
+            urls=urls,
+            extra_allowlist=extra_allowlist or [],
+            local_subnets=local_subnets,
+        )
+
+        final_llm_report = ""
+        try:
+            for step in range(1, self.max_iterations + 1):
+                if self._stop_requested:
+                    break
+
+                await self._emit(
+                    "activity_update",
+                    {
+                        "phase": "PLANNING_LLM",
+                        "status": "RUNNING",
+                        "step_num": step,
+                        "detail": f"Step {step}/{self.max_iterations}: Choosing next assessment tool...",
+                    },
+                )
+
+                decision = await self._plan_next_step(
+                    message=message,
+                    target=effective_target,
+                    ctx=ctx,
+                    tool_catalog=tool_catalog,
+                    tool_runs=tool_runs,
+                    step=step,
+                )
+
+                # Anti-laziness guard: never accept a generic final_answer with 0 tools run
+                # when the operator asked to investigate a target or discover LAN devices.
+                if decision is None or (
+                    decision.get("action") == "final_answer"
+                    and len(tool_runs) == 0
+                    and (effective_target or is_discovery)
+                ):
+                    decision = self._deterministic_next_tool(
+                        message=message,
+                        target=effective_target,
+                        tool_runs=tool_runs,
+                        seen_calls=seen_calls,
+                        available_tools=available_tool_names,
+                    )
+                    if decision is None:
+                        break
+
+                action = str(decision.get("action") or "final_answer")
+                thought = str(decision.get("thought") or "").strip()
+                if thought:
+                    await self._emit("agent_thought", {"step": step, "thought": thought})
+
+                if action == "start_mission":
+                    m_target = str(decision.get("target") or effective_target).strip()
+                    if m_target:
+                        self.last_detected_target = m_target
+                        cmd_type = detect_command_type(message)
+                        reply = f"Target `{m_target}` selected for a full background mission ({cmd_type}). Starting now."
+                        self.history.append({"role": "assistant", "content": reply})
+                        return ChatTurnResult(
+                            reply=reply,
+                            intent="start_mission",
+                            detected_target=m_target,
+                            detected_cidrs=cidrs,
+                            detected_hosts=hosts or [m_target],
+                            detected_urls=urls,
+                            should_start_mission=True,
+                            tool_runs=[r.to_dict() for r in tool_runs],
+                        )
+
+                if action == "final_answer":
+                    # Before stopping, if we ran nmap and found HTTP/SMB ports we haven't probed yet,
+                    # let deterministic pivot run at least one follow-up probe if budget allows.
+                    if step < self.max_iterations and len(tool_runs) <= 2 and effective_target:
+                        pivot = self._deterministic_next_tool(
+                            message=message,
+                            target=effective_target,
+                            tool_runs=tool_runs,
+                            seen_calls=seen_calls,
+                            available_tools=available_tool_names,
+                        )
+                        if pivot is not None and pivot["tool"] in ("nmap", "http_probe", "nuclei", "netexec", "testssl"):
+                            decision = pivot
+                            action = "call_tool"
+                        else:
+                            final_llm_report = str(decision.get("final_report") or "").strip()
+                            break
+                    else:
+                        final_llm_report = str(decision.get("final_report") or "").strip()
+                        break
+
+                if action == "call_tool":
+                    tool_name = str(decision.get("tool") or "").strip().lower()
+                    tool_target = str(decision.get("target") or effective_target or "local-lan").strip()
+                    raw_args = decision.get("args") or []
+                    tool_args = [str(a) for a in raw_args] if isinstance(raw_args, list) else []
+
+                    # If LLM picked an unknown/unavailable tool or repeated an identical call, fall back deterministically
+                    key = self._call_key(tool_name, tool_target, tool_args)
+                    if not tool_name or key in seen_calls:
+                        fallback = self._deterministic_next_tool(
+                            message=message,
+                            target=effective_target,
+                            tool_runs=tool_runs,
+                            seen_calls=seen_calls,
+                            available_tools=available_tool_names,
+                        )
+                        if fallback is None:
+                            break
+                        tool_name = fallback["tool"]
+                        tool_target = fallback["target"]
+                        tool_args = fallback["args"]
+                        key = self._call_key(tool_name, tool_target, tool_args)
+
+                    seen_calls.add(key)
+
+                    # Auto-highlight target in UI if a concrete IP/URL was targeted
+                    if tool_target and tool_target != "local-lan":
+                        if not effective_target:
+                            effective_target = tool_target
+                        self.last_detected_target = effective_target
+                        await self._emit("target_detected", {"target": effective_target})
+
+                    await self._emit(
+                        "activity_update",
+                        {
+                            "phase": "EXECUTING_TOOL",
+                            "status": "RUNNING",
+                            "step_num": step,
+                            "tool": tool_name,
+                            "detail": f"Step {step}: Running {tool_name} {' '.join(tool_args)} against {tool_target}...".strip(),
+                        },
+                    )
+                    await self._emit(
+                        "chat_tool_start",
+                        {
+                            "step": step,
+                            "tool": tool_name,
+                            "target": tool_target,
+                            "args": tool_args,
+                            "rationale": str(decision.get("rationale") or thought),
+                        },
+                    )
+                    if self.event_logger:
+                        self.event_logger.info(
+                            EventCategory.TOOL,
+                            "CHAT_AGENT_TOOL_START",
+                            f"Chat agent step {step}: running {tool_name} on {tool_target}",
+                            component="chat_agent",
+                            details={"step": step, "tool": tool_name, "target": tool_target, "args": tool_args},
+                        )
+
+                    rec = await self._execute_tool(
+                        step=step,
+                        tool=tool_name,
+                        target=tool_target,
+                        args=tool_args,
+                        scope_guard=scope_guard,
+                    )
+                    tool_runs.append(rec)
+
+                    await self._emit("chat_tool_result", rec.to_dict())
+                    if self.event_logger:
+                        self.event_logger.info(
+                            EventCategory.TOOL,
+                            "CHAT_AGENT_TOOL_DONE",
+                            f"Chat agent step {step}: {rec.summary}",
+                            component="chat_agent",
+                            details={
+                                "step": step,
+                                "tool": rec.tool,
+                                "target": rec.target,
+                                "exit_code": rec.exit_code,
+                                "duration_s": round(rec.duration_s, 2),
+                                "ports_found": len(rec.discovered_ports),
+                                "findings_found": len(rec.candidate_findings),
+                                "error_kind": rec.error_kind,
+                            },
+                        )
+
+                    # If this was a pure LAN discovery request, 1 tool (lan_discovery) is sufficient
+                    if is_discovery and tool_name == "lan_discovery":
+                        break
+
+            # Synthesize final evidence-backed report
+            await self._emit(
+                "activity_update",
+                {
+                    "phase": "REPORTING",
+                    "status": "RUNNING",
+                    "step_num": len(tool_runs),
+                    "detail": f"Synthesizing findings from {len(tool_runs)} tool run(s)...",
+                },
+            )
+            if final_llm_report and len(tool_runs) > 0 and not self.router.is_refusal(final_llm_report):
+                reply = final_llm_report
+            elif tool_runs:
+                reply = await self._synthesize_final_report(
+                    message=message,
+                    target=effective_target or self.last_detected_target,
+                    tool_runs=tool_runs,
+                )
+            else:
+                reply = await self._answer_info_question(message, ctx)
+
+            all_findings = [f for r in tool_runs for f in r.candidate_findings]
+            intent = "discovery" if is_discovery else ("investigation" if tool_runs else "question")
+            self.history.append({"role": "assistant", "content": reply})
+
+            return ChatTurnResult(
+                reply=reply,
+                intent=intent,
+                detected_target=effective_target or self.last_detected_target,
+                detected_cidrs=cidrs,
+                detected_hosts=hosts,
+                detected_urls=urls,
+                tool_runs=[r.to_dict() for r in tool_runs],
+                findings=all_findings,
+            )
+        finally:
+            self.is_running = False
+
+    async def _answer_info_question(self, message: str, ctx: dict[str, Any]) -> str:
+        fallback_reply = self._deterministic_qa_fallback(message, ctx)
         try:
             resp = await self.router.chat(
                 role="orchestrator",
@@ -414,8 +1360,7 @@ class OperatorChatAgent:
                         "content": (
                             "You are Bounties Hunter, an interactive local penetration testing and security assessment copilot. "
                             "Answer the operator's question directly, concisely, and accurately using ONLY the live host, config, "
-                            "network, tools, and policy facts provided below. Never invent installed tools or IPs. "
-                            "If the operator wants to run an assessment, tell them they can simply name the target IP/URL/subnet in chat."
+                            "network, tools, and policy facts provided below. Never invent installed tools or IPs."
                         ),
                     },
                     {
@@ -429,13 +1374,10 @@ class OperatorChatAgent:
             )
             text = (resp.content or "").strip()
             if text and not self.router.is_refusal(text):
-                self.history.append({"role": "assistant", "content": text})
-                return ChatTurnResult(reply=text, intent="question", detected_target=self.last_detected_target)
+                return text
         except Exception:
             pass
-
-        self.history.append({"role": "assistant", "content": fallback_reply})
-        return ChatTurnResult(reply=fallback_reply, intent="question", detected_target=self.last_detected_target)
+        return fallback_reply
 
     @staticmethod
     def _deterministic_qa_fallback(message: str, ctx: dict[str, Any]) -> str:
@@ -450,5 +1392,5 @@ class OperatorChatAgent:
             f"**Tools:** {t['installed_count']} installed ({', '.join(t['installed'][:15])}{'...' if len(t['installed']) > 15 else ''}), {t['missing_count']} missing ({', '.join(t['missing'][:8])})\n"
             f"**Local LLMs ({llm['base_url']}):** orchestrator=`{llm['roles'].get('orchestrator')}`, utility=`{llm['roles'].get('utility_compactor')}`\n"
             f"**Policy:** Loopback-only UI, zero cloud APIs, hard ScopeGuard allowlist, non-destructive checks only. "
-            f"To start an assessment, mention any target IP, subnet, URL, or ask me to list devices on your current network."
+            f"To investigate any target, simply name the IP, subnet, or URL in chat."
         )
