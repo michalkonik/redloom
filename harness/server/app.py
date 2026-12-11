@@ -482,6 +482,61 @@ def create_app(
         rt.chat_agent.stop()
         return {"status": "STOPPING"}
 
+    @app.get("/api/architecture")
+    async def get_architecture():
+        snap = rt.chat_agent.get_architecture_snapshot()
+        # Overlay active MissionOrchestrator tool/hypotheses if a background mission is running
+        active_orchs = [
+            o for o in rt.missions.values()
+            if o.status.value not in ("COMPLETE", "STOPPED", "FAILED")
+        ]
+        if active_orchs and not rt.chat_agent.is_running:
+            orch = active_orchs[-1]
+            act = orch.get_activity_snapshot()
+            snap["core"]["active_phase"] = act.get("phase", "IDLE")
+            snap["core"]["active_tool"] = act.get("tool", "")
+            snap["core"]["target"] = orch.target
+            if act.get("tool"):
+                for t in snap["tools"]:
+                    if t["tool"] == act["tool"]:
+                        t["status"] = "RUNNING"
+                        t["active_detail"] = act.get("detail", "")
+            # Build mission chronological plan from tries + open hypotheses
+            mission_plan: list[dict[str, Any]] = []
+            tries = orch.store.list_tries(orch.mission_id)
+            for idx, tr in enumerate(tries, 1):
+                mission_plan.append(
+                    {
+                        "step": idx,
+                        "tool": tr["tool_name"],
+                        "target": orch.target,
+                        "args": [],
+                        "status": "ERROR" if tr["outcome_class"] in ("SYNTAX_OR_ENV_ERR", "TIMEOUT", "SCOPE_BLOCKED") else "DONE",
+                        "rationale": tr.get("lesson_learned") or tr.get("outcome_class"),
+                        "duration_s": round(float(tr.get("duration_s") or 0.0), 1),
+                        "adapted": False,
+                    }
+                )
+            next_step = len(mission_plan) + 1
+            for h in orch.store.list_hypotheses(orch.mission_id):
+                if h["status"] in ("PENDING", "ACTIVE"):
+                    mission_plan.append(
+                        {
+                            "step": next_step,
+                            "tool": h["layer"],
+                            "target": orch.target,
+                            "args": [],
+                            "status": "RUNNING" if h["status"] == "ACTIVE" else "PLANNED",
+                            "rationale": h["title"],
+                            "duration_s": None,
+                            "adapted": "Follow-up" in h["title"],
+                        }
+                    )
+                    next_step += 1
+            if mission_plan:
+                snap["plan"] = mission_plan
+        return snap
+
     # --- Missions & Live Orchestrator Controls ---
     @app.get("/api/missions")
     async def list_missions():
