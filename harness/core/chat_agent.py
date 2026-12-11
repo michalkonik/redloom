@@ -311,7 +311,7 @@ class OperatorChatAgent:
         event_logger: EventLogger | None = None,
         on_ui_event: EventCallback | None = None,
         custom_executor: ToolExecutorFn | None = None,
-        max_iterations: int = 6,
+        max_iterations: int = 10,
     ) -> None:
         self.config = config
         self.router = router
@@ -328,6 +328,10 @@ class OperatorChatAgent:
         self.last_discovered_devices: list[dict[str, str]] = []
         self._stop_requested = False
         self.is_running = False
+        self.active_tool: str = ""
+        self.active_phase: str = "IDLE"
+        self.current_plan: list[dict[str, Any]] = []
+        self.tool_runtime_state: dict[str, dict[str, Any]] = {}
 
     def stop(self) -> None:
         self._stop_requested = True
@@ -383,46 +387,166 @@ class OperatorChatAgent:
 
     def _build_tool_catalog(self, installed_set: set[str]) -> list[dict[str, Any]]:
         """Describe all callable tools (built-ins + installed security adapters) for the LLM."""
-        catalog: list[dict[str, Any]] = [
-            {
-                "tool": "lan_discovery",
-                "description": "Discover devices on the local WiFi/LAN subnet via ARP cache + nmap -sn ping sweep.",
-                "example_args": [],
-                "ready": True,
-            },
-            {
-                "tool": "device_identity",
-                "description": "Passive LAN device fingerprinting: ARP MAC address, reverse DNS PTR, mDNS/avahi hostname, and quick ping reachability.",
-                "example_args": [],
-                "ready": True,
-            },
-            {
-                "tool": "http_probe",
-                "description": "Built-in safe HTTP/HTTPS probe for web/admin/IoT interfaces (--mode recon | headers | auth_diff | idor_check).",
-                "example_args": ["--mode", "recon"],
-                "ready": True,
-            },
+        return [t for t in self._full_architecture_tools(installed_set) if t["ready"]]
+
+    def _full_architecture_tools(self, installed_set: set[str]) -> list[dict[str, Any]]:
+        """Complete categorized tool inventory for both LLM prompting and the Live Architecture diagram."""
+        specs: list[tuple[str, str, str, list[str], str, bool]] = [
+            # (name, category, description, example_args, risk_level, always_builtin)
+            ("lan_discovery", "Discovery & Network", "Discovers active LAN/WiFi hosts via ARP neighbor table and nmap -sn sweep.", [], "PASSIVE", True),
+            ("device_identity", "Discovery & Network", "Passive host fingerprinting: ARP MAC, reverse DNS PTR, mDNS/avahi, and ICMP TTL.", [], "PASSIVE", True),
+            ("nmap", "Discovery & Network", "TCP/UDP port scanning, service/version detection, and NSE vulnerability scripts.", ["-sV", "-sC", "-Pn", "--top-ports", "200"], "LOW", False),
+            ("testssl", "Discovery & Network", "Audits TLS/SSL protocol versions, cipher suites, and certificate hygiene.", ["--fast", "--protocols"], "PASSIVE", False),
+            ("netexec", "Discovery & Network", "Enumerates SMB/WinRM/SSH/LDAP services, signing posture, and shares.", ["smb", "--shares"], "INTRUSIVE", False),
+            ("smbmap", "Discovery & Network", "Lists SMB shares and read/write permissions on LAN hosts.", ["-H"], "LOW", False),
+            ("http_probe", "Web & API", "Built-in HTTP/HTTPS probe for headers, route recon, auth-diff, and IDOR checks.", ["--mode", "recon"], "LOW", True),
+            ("httpx", "Web & API", "Fast HTTP/HTTPS probing for status codes, titles, server banners, and tech stack.", ["-title", "-tech-detect", "-status-code", "-server", "-silent"], "LOW", False),
+            ("nuclei", "Web & API", "Template-based CVE, misconfiguration, router/IoT, and exposure scanner.", ["-tags", "misconfiguration,exposure,router,iot,cve", "-jsonl", "-silent"], "LOW", False),
+            ("sqlmap", "Web & API", "Automated SQL injection detection and read-only DBMS banner verification.", ["--batch"], "INTRUSIVE", False),
+            ("ffuf", "Web & API", "Fast web directory, endpoint, and parameter fuzzing.", [], "LOW", False),
+            ("arjun", "Web & API", "Discovers hidden HTTP query and body parameters.", [], "LOW", False),
+            ("wafw00f", "Web & API", "Identifies Web Application Firewalls protecting HTTP endpoints.", [], "PASSIVE", False),
+            ("dalfox", "Web & API", "Parameter analysis and reflected/DOM XSS vulnerability scanning.", [], "INTRUSIVE", False),
+            ("trivy", "Host, Code & Firmware", "Scans local filesystems, containers, and SBOMs for OS/package CVEs.", ["fs", "--format", "json"], "PASSIVE", False),
+            ("semgrep", "Host, Code & Firmware", "Static application security testing (SAST) over local source code.", ["--json"], "PASSIVE", False),
+            ("gitleaks", "Host, Code & Firmware", "Detects hardcoded secrets, API keys, and credentials in local repositories.", ["detect", "--no-git"], "PASSIVE", False),
+            ("binwalk", "Host, Code & Firmware", "Inspects and extracts embedded firmware images and filesystems.", [], "PASSIVE", False),
+            ("lynis", "Host, Code & Firmware", "Local Linux host security hardening and configuration audit.", [], "PASSIVE", False),
+            ("wifite2", "Wireless & Sub-Harnesses", "Authorized WiFi WPA2/WPA3/WPS security posture auditing.", ["--passive-audit"], "INTRUSIVE", False),
+            ("strix", "Wireless & Sub-Harnesses", "Autonomous web/API security assessment sub-harness.", [], "INTRUSIVE", False),
+            ("shannon", "Wireless & Sub-Harnesses", "Autonomous dynamic application security testing sub-harness.", [], "INTRUSIVE", False),
+            ("stride_gpt", "Wireless & Sub-Harnesses", "STRIDE threat modeling assistant for target architecture.", [], "PASSIVE", False),
+            ("vulnhuntr", "Wireless & Sub-Harnesses", "Static call-graph vulnerability analysis for local codebases.", [], "PASSIVE", False),
         ]
-        adapter_specs = [
-            ("nmap", "TCP/UDP port scan, service & version detection, OS/NSE script enumeration.", ["-sV", "-sC", "-Pn", "--top-ports", "200"]),
-            ("httpx", "Fast HTTP/HTTPS service probing, page titles, server headers, and tech stack detection.", ["-title", "-tech-detect", "-status-code", "-server", "-silent"]),
-            ("nuclei", "Template-based vulnerability, CVE, misconfiguration, router/IoT, and exposure scanner.", ["-tags", "misconfiguration,exposure,router,iot,cve", "-jsonl", "-silent"]),
-            ("testssl", "TLS/SSL protocol, cipher suite, and certificate security audit on HTTPS/TLS ports.", ["--fast", "--protocols"]),
-            ("netexec", "SMB/SSH/WinRM/LDAP service & share enumeration on LAN hosts.", ["smb", "--shares"]),
-            ("smbmap", "SMB share listing and permission check on LAN hosts.", ["-H"]),
-            ("whatweb", "Web server and application technology fingerprinting.", []),
-            ("wafw00f", "Web Application Firewall detection.", []),
-            ("ffuf", "Fast web directory and endpoint discovery.", []),
-            ("trivy", "Local filesystem / container / SBOM vulnerability scanner.", ["fs", "--format", "json"]),
-            ("semgrep", "Local source code static security analysis.", ["--json"]),
-            ("gitleaks", "Local repository secret and credential exposure scan.", ["detect", "--no-git"]),
-        ]
-        for name, desc, ex_args in adapter_specs:
-            # In unit tests with custom_executor, all registered adapters are runnable.
-            ready = bool(self.custom_executor is not None or name in installed_set or (name == "testssl" and "testssl.sh" in installed_set))
-            if ready:
-                catalog.append({"tool": name, "description": desc, "example_args": ex_args, "ready": True})
-        return catalog
+        result: list[dict[str, Any]] = []
+        for name, category, desc, ex_args, risk, builtin in specs:
+            is_installed = bool(
+                builtin
+                or self.custom_executor is not None
+                or name in installed_set
+                or (name == "testssl" and "testssl.sh" in installed_set)
+                or (name == "wifite2" and "wifite" in installed_set)
+            )
+            rt_state = self.tool_runtime_state.get(name, {})
+            status = rt_state.get("status", "READY" if is_installed else "MISSING")
+            if self.active_tool == name:
+                status = "RUNNING"
+            result.append(
+                {
+                    "tool": name,
+                    "category": category,
+                    "description": desc,
+                    "example_args": ex_args,
+                    "risk_level": risk,
+                    "ready": is_installed,
+                    "status": status,
+                    "active_detail": rt_state.get("active_detail", ""),
+                    "last_target": rt_state.get("last_target", ""),
+                    "last_summary": rt_state.get("last_summary", ""),
+                    "last_duration_s": rt_state.get("last_duration_s"),
+                    "run_count": int(rt_state.get("run_count", 0)),
+                }
+            )
+        return result
+
+    def get_architecture_snapshot(self) -> dict[str, Any]:
+        """Return live architecture graph state (core nodes, all tool blocks, active tool, dynamic plan)."""
+        diag = self.doctor.diagnose(extra_llm_endpoints=[self.router.config.base_url])
+        installed_set = {t["name"] for t in diag.tools if t["installed"]}
+        mem = self.resource_guard.sample_memory()
+        return {
+            "core": {
+                "orchestrator_model": self.router.get_model_for_role("orchestrator"),
+                "utility_model": self.router.get_model_for_role("utility_compactor"),
+                "single_model_mode": self.router.single_model_mode,
+                "ram_state": mem.state.value,
+                "ram_available_gb": mem.available_gb,
+                "active_phase": self.active_phase,
+                "active_tool": self.active_tool,
+                "target": self.last_detected_target,
+            },
+            "tools": self._full_architecture_tools(installed_set),
+            "plan": list(self.current_plan),
+        }
+
+    def _build_dynamic_plan(
+        self,
+        *,
+        message: str,
+        target: str,
+        tool_runs: list[ToolRunRecord],
+        seen_calls: set[str],
+        available_tools: set[str],
+        running_step: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        """Construct the live chronological plan: completed steps + running step + dynamically adapted upcoming steps."""
+        plan: list[dict[str, Any]] = []
+        for r in tool_runs:
+            plan.append(
+                {
+                    "step": r.step,
+                    "tool": r.tool,
+                    "target": r.target,
+                    "args": r.args,
+                    "status": "ERROR" if (r.exit_code != 0 and r.error_kind) else "DONE",
+                    "rationale": r.summary,
+                    "duration_s": round(r.duration_s, 1),
+                    "ports_found": len(r.discovered_ports),
+                    "findings_found": len(r.candidate_findings),
+                    "adapted": False,
+                }
+            )
+
+        next_idx = len(plan) + 1
+        if running_step is not None:
+            plan.append(
+                {
+                    "step": running_step["step"],
+                    "tool": running_step["tool"],
+                    "target": running_step["target"],
+                    "args": running_step.get("args", []),
+                    "status": "RUNNING",
+                    "rationale": running_step.get("rationale", ""),
+                    "duration_s": None,
+                    "adapted": bool(running_step.get("adapted", False)),
+                }
+            )
+            next_idx = int(running_step["step"]) + 1
+
+        # Preview dynamically adapted upcoming steps based on current discoveries
+        preview_seen = set(seen_calls)
+        if running_step is not None:
+            preview_seen.add(self._call_key(running_step["tool"], running_step["target"], running_step.get("args", [])))
+
+        open_ports = [int(p["port"]) for r in tool_runs for p in r.discovered_ports if "port" in p]
+        for _ in range(4):
+            nxt = self._deterministic_next_tool(
+                message=message,
+                target=target,
+                tool_runs=tool_runs,
+                seen_calls=preview_seen,
+                available_tools=available_tools,
+            )
+            if nxt is None:
+                break
+            preview_seen.add(self._call_key(nxt["tool"], nxt["target"], nxt["args"]))
+            is_adapted = bool(open_ports and nxt["tool"] in ("http_probe", "httpx", "nuclei", "testssl", "netexec"))
+            plan.append(
+                {
+                    "step": next_idx,
+                    "tool": nxt["tool"],
+                    "target": nxt["target"],
+                    "args": nxt["args"],
+                    "status": "ADAPTED" if is_adapted else "PLANNED",
+                    "rationale": nxt.get("rationale", ""),
+                    "duration_s": None,
+                    "adapted": is_adapted,
+                }
+            )
+            next_idx += 1
+
+        self.current_plan = plan
+        return plan
 
     @staticmethod
     def _is_pure_info_question(message: str, target: str) -> bool:
@@ -864,23 +988,72 @@ class OperatorChatAgent:
             if target.startswith("https://") and "testssl" in available_tools:
                 candidates.append(("testssl", target, ["--fast", "--protocols"], "Audit TLS protocol and certificate posture."))
         else:
-            # IP / LAN device / hostname investigation chain
-            candidates.append(("device_identity", host_only, [], "Gather passive ARP MAC, reverse DNS, mDNS, and ICMP reachability."))
+            # IP / LAN device / hostname multi-tool investigation chain
+            candidates.append(("device_identity", host_only, [], "Gather passive ARP MAC, reverse DNS, mDNS, and ICMP TTL OS hints."))
             if "nmap" in available_tools:
-                candidates.append(("nmap", host_only, ["-sV", "-sC", "-Pn", "--top-ports", "200"], "Scan top 200 TCP ports with service/version & default NSE scripts."))
+                candidates.append(
+                    ("nmap", host_only, ["-sV", "-sC", "-Pn", "-T4", "--top-ports", "1000"], "Scan top 1000 TCP ports with service/version & default NSE scripts.")
+                )
 
-            # Adaptive pivoting based on discovered open ports!
-            for port in sorted(set(open_ports)):
+            # Adaptive pivoting immediately on discovered open ports!
+            unique_ports = sorted(set(open_ports))
+            for port in unique_ports:
                 if port in HTTP_PORTS:
                     scheme = "https" if port in TLS_PORTS else "http"
                     url = f"{scheme}://{host_only}" if port in (80, 443) else f"{scheme}://{host_only}:{port}"
                     candidates.append(("http_probe", url, ["--mode", "recon"], f"Probe discovered web service on {url}."))
                     if "nuclei" in available_tools:
-                        candidates.append(("nuclei", url, ["-tags", "misconfiguration,exposure,router,iot,cve", "-jsonl", "-silent"], f"Scan discovered web/IoT interface {url} for known exposures."))
+                        candidates.append(("nuclei", url, ["-tags", "misconfiguration,exposure,router,iot,default-login,cve", "-jsonl", "-silent"], f"Scan discovered web/IoT interface {url} for known CVEs and exposures."))
                     if port in TLS_PORTS and "testssl" in available_tools:
                         candidates.append(("testssl", f"{host_only}:{port}", ["--fast", "--protocols"], f"Audit TLS posture on {host_only}:{port}."))
-                elif port in SMB_PORTS and "netexec" in available_tools:
-                    candidates.append(("netexec", host_only, ["smb", "--shares"], "Enumerate SMB signing posture and accessible shares."))
+                elif port == 22:
+                    if "nuclei" in available_tools:
+                        candidates.append(("nuclei", f"{host_only}:22", ["-tags", "network,ssh,cve,misconfig", "-jsonl", "-silent"], "Run Nuclei network/SSH CVE & misconfiguration templates against port 22."))
+                    if "netexec" in available_tools:
+                        candidates.append(("netexec", host_only, ["ssh"], "Enumerate SSH service banner and authentication posture via NetExec."))
+                elif port in SMB_PORTS:
+                    if "netexec" in available_tools:
+                        candidates.append(("netexec", host_only, ["smb", "-u", "", "-p", "", "--shares"], "Enumerate SMB signing posture and anonymous shares via NetExec."))
+                    if "smbmap" in available_tools:
+                        candidates.append(("smbmap", host_only, ["-H", host_only], "Check SMB share permissions with smbmap."))
+                elif port == 21 and "netexec" in available_tools:
+                    candidates.append(("netexec", host_only, ["ftp"], "Enumerate FTP banner and anonymous access via NetExec."))
+                elif port == 3389 and "netexec" in available_tools:
+                    candidates.append(("netexec", host_only, ["rdp"], "Enumerate RDP security posture via NetExec."))
+                elif port in (5985, 5986) and "netexec" in available_tools:
+                    candidates.append(("netexec", host_only, ["winrm"], "Enumerate WinRM service posture via NetExec."))
+                elif "nuclei" in available_tools:
+                    candidates.append(("nuclei", f"{host_only}:{port}", ["-tags", "network,cve,exposure", "-jsonl", "-silent"], f"Run Nuclei network templates against discovered port {port}."))
+
+            # Secondary breadth: multi-port web discovery, targeted UDP LAN/IoT scan, and targeted NSE vuln/banner scripts
+            if "httpx" in available_tools:
+                candidates.append(
+                    (
+                        "httpx",
+                        host_only,
+                        ["-p", "80,443,8000,8080,8443,3000,5000,8888,9000,9090", "-title", "-tech-detect", "-status-code", "-server", "-silent"],
+                        "Probe common HTTP/HTTPS admin & service ports on target host.",
+                    )
+                )
+            if "nmap" in available_tools:
+                candidates.append(
+                    (
+                        "nmap",
+                        host_only,
+                        ["-sU", "-Pn", "-T4", "--max-retries", "1", "-p", "53,67,68,69,123,137,161,500,1900,5353"],
+                        "Scan key LAN/IoT UDP services (DNS, DHCP, NTP, NetBIOS, SNMP, UPnP, mDNS).",
+                    )
+                )
+                if unique_ports:
+                    port_csv = ",".join(str(p) for p in unique_ports[:25])
+                    candidates.append(
+                        (
+                            "nmap",
+                            host_only,
+                            ["-p", port_csv, "-sV", "--script", "vuln,banner,auth", "-Pn"],
+                            f"Run targeted NSE vuln/banner/auth scripts against discovered open port(s): {port_csv}.",
+                        )
+                    )
 
         for tool, tgt, args, rationale in candidates:
             if self._call_key(tool, tgt, args) not in seen_calls:
@@ -917,6 +1090,7 @@ class OperatorChatAgent:
                 "discovered_endpoints": r.discovered_endpoints[:10],
                 "candidate_findings": r.candidate_findings[:10],
                 "stdout_excerpt": r.stdout_excerpt[:1200],
+                "stderr_excerpt": r.stderr_excerpt[:400],
                 "error_kind": r.error_kind,
             }
             for r in tool_runs
@@ -925,11 +1099,14 @@ class OperatorChatAgent:
             "You are Bounties Hunter, an active, methodical local penetration testing and security assessment agent.\n"
             "CRITICAL RULES:\n"
             "1. NEVER answer with a generic textbook explanation when you have tools that can inspect or test the target!\n"
-            "2. On every step, think about what is still unknown, pick the single most informative available tool from AVAILABLE_TOOLS, and return action='call_tool'.\n"
-            "3. Adapt iteratively to previous tool outputs: e.g. after device_identity and nmap discover open ports (HTTP/HTTPS, SMB, SSH, TLS, etc.), pivot to http_probe, httpx, nuclei, testssl, or netexec against those exact discovered services.\n"
-            "4. Never repeat an identical (tool, target, args) call that already ran in OBSERVATIONS.\n"
-            "5. Choose action='final_answer' ONLY when you have run all relevant tools for the operator's request (or the operator asked a pure host/config question that needs no tools) and include a detailed, evidence-backed final_report.\n"
-            "6. Output STRICT JSON matching the AgentStep schema."
+            "2. DIVERSIFY across all relevant installed open-source tools in AVAILABLE_TOOLS — do NOT just run repeated nmap scans! "
+            "For a LAN device/IP, combine: device_identity (ARP/DNS/mDNS/TTL), nmap (fast TCP top-1000 + targeted UDP 53,67,68,69,123,137,161,500,1900,5353 + targeted NSE vuln/banner on open ports), "
+            "httpx (multi-port web discovery), nuclei (network/SSH/HTTP/IoT CVE & misconfig templates), netexec (ssh/smb/ftp/rdp/winrm — note: NEVER pass --no-pass to netexec ssh), smbmap, testssl, and http_probe.\n"
+            "3. NEVER combine nmap -p- with -sU or --top-ports (they conflict or timeout). Prefer targeted port lists or --top-ports 1000 with -T4.\n"
+            "4. Adapt iteratively to previous tool outputs and stderr_excerpt: if a tool fails with SYNTAX_ERR, fix the flags or pivot to another tool.\n"
+            "5. Never repeat an identical (tool, target, args) call that already ran in OBSERVATIONS.\n"
+            "6. Choose action='final_answer' ONLY when you have thoroughly assessed the target across multiple relevant tools and include a detailed, evidence-backed final_report.\n"
+            "7. Output STRICT JSON matching the AgentStep schema."
         )
         user_payload = {
             "operator_request": message,
@@ -1134,10 +1311,22 @@ class OperatorChatAgent:
 
         final_llm_report = ""
         try:
+            # Broadcast initial planned steps before step 1 begins
+            init_plan = self._build_dynamic_plan(
+                message=message,
+                target=effective_target,
+                tool_runs=tool_runs,
+                seen_calls=seen_calls,
+                available_tools=available_tool_names,
+            )
+            await self._emit("plan_updated", {"plan": init_plan, "target": effective_target})
+
             for step in range(1, self.max_iterations + 1):
                 if self._stop_requested:
                     break
 
+                self.active_phase = "PLANNING_LLM"
+                self.active_tool = ""
                 await self._emit(
                     "activity_update",
                     {
@@ -1250,6 +1439,31 @@ class OperatorChatAgent:
                         self.last_detected_target = effective_target
                         await self._emit("target_detected", {"target": effective_target})
 
+                    rationale_str = str(decision.get("rationale") or thought)
+                    self.active_phase = "EXECUTING_TOOL"
+                    self.active_tool = tool_name
+                    prev_rt = self.tool_runtime_state.get(tool_name, {})
+                    self.tool_runtime_state[tool_name] = {
+                        **prev_rt,
+                        "status": "RUNNING",
+                        "active_detail": f"Running on {tool_target}: {rationale_str or ' '.join(tool_args)}".strip(),
+                        "last_target": tool_target,
+                    }
+                    running_plan = self._build_dynamic_plan(
+                        message=message,
+                        target=effective_target,
+                        tool_runs=tool_runs,
+                        seen_calls=seen_calls,
+                        available_tools=available_tool_names,
+                        running_step={
+                            "step": step,
+                            "tool": tool_name,
+                            "target": tool_target,
+                            "args": tool_args,
+                            "rationale": rationale_str,
+                        },
+                    )
+                    await self._emit("plan_updated", {"plan": running_plan, "target": effective_target})
                     await self._emit(
                         "activity_update",
                         {
@@ -1267,7 +1481,7 @@ class OperatorChatAgent:
                             "tool": tool_name,
                             "target": tool_target,
                             "args": tool_args,
-                            "rationale": str(decision.get("rationale") or thought),
+                            "rationale": rationale_str,
                         },
                     )
                     if self.event_logger:
@@ -1287,8 +1501,26 @@ class OperatorChatAgent:
                         scope_guard=scope_guard,
                     )
                     tool_runs.append(rec)
+                    self.active_tool = ""
+                    is_err = bool(rec.exit_code != 0 and rec.error_kind)
+                    self.tool_runtime_state[rec.tool] = {
+                        "status": "ERROR" if is_err else "DONE",
+                        "active_detail": "",
+                        "last_target": rec.target,
+                        "last_summary": rec.summary,
+                        "last_duration_s": round(rec.duration_s, 2),
+                        "run_count": int(prev_rt.get("run_count", 0)) + 1,
+                    }
 
                     await self._emit("chat_tool_result", rec.to_dict())
+                    updated_plan = self._build_dynamic_plan(
+                        message=message,
+                        target=effective_target,
+                        tool_runs=tool_runs,
+                        seen_calls=seen_calls,
+                        available_tools=available_tool_names,
+                    )
+                    await self._emit("plan_updated", {"plan": updated_plan, "target": effective_target})
                     if self.event_logger:
                         self.event_logger.info(
                             EventCategory.TOOL,
@@ -1312,6 +1544,8 @@ class OperatorChatAgent:
                         break
 
             # Synthesize final evidence-backed report
+            self.active_phase = "REPORTING"
+            self.active_tool = ""
             await self._emit(
                 "activity_update",
                 {
@@ -1348,6 +1582,8 @@ class OperatorChatAgent:
             )
         finally:
             self.is_running = False
+            self.active_tool = ""
+            self.active_phase = "IDLE"
 
     async def _answer_info_question(self, message: str, ctx: dict[str, Any]) -> str:
         fallback_reply = self._deterministic_qa_fallback(message, ctx)

@@ -250,4 +250,95 @@ async def test_chat_api_returns_tool_runs_and_stop_endpoint_works(tmp_path: Path
             assert r_stop.status_code == 200
             assert r_stop.json()["status"] == "STOPPING"
 
+            r_arch = await client.get("/api/architecture")
+            assert r_arch.status_code == 200
+            arch = r_arch.json()
+            assert "core" in arch and "tools" in arch and "plan" in arch
+            tool_map = {t["tool"]: t for t in arch["tools"]}
+            assert "nmap" in tool_map
+            assert tool_map["nmap"]["run_count"] >= 1
+            assert tool_map["nmap"]["description"]
+            assert len(arch["plan"]) >= 1
+
     await mock_client.aclose()
+
+
+def test_nmap_and_netexec_command_sanitization() -> None:
+    from harness.adapters.network import NetExecAdapter, NmapAdapter
+
+    nmap = NmapAdapter()
+    # Conflicting -p- + -sU + --top-ports 100 must be sanitized and bounded by --host-timeout
+    cmd, _ = nmap.build_command("192.168.0.244", ["-p-", "-sU", "--top-ports", "100", "-Pn"])
+    assert "-p-" not in cmd
+    assert "--host-timeout" in cmd
+    assert "--max-retries" in cmd
+    assert cmd[-1] == "192.168.0.244"
+
+    # Full-port TCP sweep drops heavy -sC so it won't timeout
+    cmd2, _ = nmap.build_command("192.168.0.244", ["-p-", "-sV", "-sC", "-Pn"])
+    assert "-p-" in cmd2
+    assert "-sC" not in cmd2
+    assert "--host-timeout" in cmd2
+
+    nxc = NetExecAdapter()
+    # NetExec requires `nxc <proto> <target> [flags]` and strips invalid `--no-pass` on ssh
+    nxc_ssh, _ = nxc.build_command("192.168.0.244", ["ssh", "--no-pass"])
+    assert "--no-pass" not in nxc_ssh
+    proto_idx = nxc_ssh.index("ssh")
+    assert nxc_ssh[proto_idx + 1] == "192.168.0.244"
+
+    # For SMB, `--no-pass` translates to anonymous `-u "" -p ""`
+    nxc_smb, _ = nxc.build_command("192.168.0.244", ["smb", "--no-pass", "--shares"])
+    assert "--no-pass" not in nxc_smb
+    smb_idx = nxc_smb.index("smb")
+    assert nxc_smb[smb_idx + 1] == "192.168.0.244"
+    assert "-u" in nxc_smb and "--shares" in nxc_smb
+
+
+@pytest.mark.asyncio
+async def test_ssh_lan_host_runs_diverse_networking_tools(tmp_path: Path) -> None:
+    """When targeting an SSH-only LAN host (like 192.168.0.244), agent must diversify across
+    device_identity, nmap (TCP + UDP + NSE), httpx, nuclei, and netexec."""
+    cfg = HarnessConfig()
+
+    def offline_llm(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "qwen3.8-flash-next-uncensored"}]})
+        return httpx.Response(503, text="busy")
+
+    async def fake_exec(adapter, target, args, timeout_s):
+        if adapter.name == "nmap":
+            if "-sU" in args:
+                return 0, "5353/udp open zeroconf\n", "", False
+            return 0, "22/tcp open ssh OpenSSH 9.6p1 Ubuntu\n", "", False
+        if adapter.name == "httpx":
+            return 0, "", "", False
+        if adapter.name == "nuclei":
+            return 0, "", "", False
+        if adapter.name == "netexec":
+            return 0, "SSH 192.168.0.244 22 OpenSSH 9.6p1", "", False
+        return 0, "", "", False
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(offline_llm), base_url="http://127.0.0.1:8080/v1")
+    router = LlamaSwapRouter(cfg.llm, http_client=mock_client)
+    rg = ResourceGuard(cfg.resource_guard, memory_reader=lambda: (64.0, 40.0, 37.5))
+
+    agent = OperatorChatAgent(
+        config=cfg,
+        router=router,
+        resource_guard=rg,
+        tools_root=tmp_path / "tools",
+        custom_executor=fake_exec,
+        max_iterations=8,
+    )
+
+    res = await agent.handle_message("Investigate and pen-test LAN device 192.168.0.244")
+    await mock_client.aclose()
+
+    tools_used = {r["tool"] for r in res.tool_runs}
+    assert "device_identity" in tools_used
+    assert "nmap" in tools_used
+    assert "httpx" in tools_used
+    assert "nuclei" in tools_used
+    assert "netexec" in tools_used
+    assert len(res.tool_runs) >= 6
