@@ -250,4 +250,14 @@ async def test_chat_api_returns_tool_runs_and_stop_endpoint_works(tmp_path: Path
             assert r_stop.status_code == 200
             assert r_stop.json()["status"] == "STOPPING"
 
+            r_arch = await client.get("/api/architecture")
+            assert r_arch.status_code == 200
+            arch = r_arch.json()
+            assert "core" in arch and "tools" in arch and "plan" in arch
+            tool_map = {t["tool"]: t for t in arch["tools"]}
+            assert "nmap" in tool_map
+            assert tool_map["nmap"]["run_count"] >= 1
+            assert tool_map["nmap"]["description"]
+            assert len(arch["plan"]) >= 1
+
     await mock_client.aclose()
