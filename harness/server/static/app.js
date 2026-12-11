@@ -47,17 +47,23 @@ function applyTemplate(prefix) {
   input.focus();
 }
 
-async function setMode(mode) {
+async function setMode(mode, notifyBackend = true) {
   currentMode = mode;
   document.getElementById("active-mode").textContent = mode;
   document.querySelectorAll("#mode-slider button").forEach((b) => b.classList.toggle("active", b.dataset.mode === mode));
-  if (currentMissionId) {
-    await fetch(`/api/missions/${currentMissionId}/mode`, {
+  if (notifyBackend && currentMissionId) {
+    const resp = await fetch(`/api/missions/${currentMissionId}/mode`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ autonomy_mode: mode }),
     });
-    appendChat("system", `Autonomy mode switched live to ${mode}.`);
+    const data = await resp.json();
+    const autoCount = (data.auto_resolved_approvals || []).length;
+    appendChat(
+      "system",
+      `Autonomy mode switched live to ${mode}` +
+        (autoCount > 0 ? ` (auto-approved ${autoCount} pending approval(s) and resumed).` : ".")
+    );
   }
 }
 
@@ -426,7 +432,7 @@ async function attachLatestMissionIfAny() {
       const latest = list[list.length - 1];
       currentMissionId = latest.mission_id;
       document.getElementById("target-input").value = latest.target || "";
-      setMode(latest.autonomy_mode || "semi-autonomous");
+      setMode(latest.autonomy_mode || "semi-autonomous", false);
       await refreshMission();
     }
   } catch (_err) {
@@ -611,6 +617,7 @@ function connectWS() {
     if (msg.type === "tool_heartbeat") {
       updateActivityBar({ phase: "EXECUTING_TOOL", status: "RUNNING", detail: `Running ${p.tool} against ${p.target} (${p.elapsed_s}s elapsed)...` });
     }
+    if (msg.type === "mode_changed") setMode(p.autonomy_mode, false);
     if (msg.type === "approval_requested") renderApprovalCard(p);
     if (msg.type === "approval_resolved") markApprovalResolvedUI(p.approval_id, p.decision);
     if (msg.type === "try_recorded") {

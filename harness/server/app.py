@@ -513,9 +513,24 @@ def create_app(
     @app.post("/api/missions/{mission_id}/mode")
     async def switch_mode(mission_id: str, req: ModeRequest):
         orch = _get_orch(mission_id)
-        orch.set_autonomy_mode(req.autonomy_mode)
-        await rt.hub.broadcast("mode_changed", {"mission_id": mission_id, "autonomy_mode": req.autonomy_mode.value})
-        return {"autonomy_mode": orch.gate.mode.value}
+        auto_resolved = orch.set_autonomy_mode(req.autonomy_mode)
+        for aid in auto_resolved:
+            await rt.hub.broadcast(
+                "approval_resolved",
+                {"mission_id": mission_id, "approval_id": aid, "decision": "APPROVED"},
+            )
+        await rt.hub.broadcast(
+            "mode_changed",
+            {
+                "mission_id": mission_id,
+                "autonomy_mode": req.autonomy_mode.value,
+                "auto_resolved_approvals": auto_resolved,
+            },
+        )
+        return {
+            "autonomy_mode": orch.gate.mode.value,
+            "auto_resolved_approvals": auto_resolved,
+        }
 
     @app.post("/api/missions/{mission_id}/pause")
     async def pause_mission(mission_id: str):

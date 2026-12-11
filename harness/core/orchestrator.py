@@ -286,8 +286,8 @@ class MissionOrchestrator:
         )
         self._pause_event.set()
 
-    def set_autonomy_mode(self, mode: AutonomyMode) -> None:
-        self.gate.set_mode(mode)
+    def set_autonomy_mode(self, mode: AutonomyMode) -> list[int]:
+        return self.gate.set_mode(mode)
 
     def _consecutive_zero_signal_on_hypothesis(self, hypothesis_id: int) -> int:
         tries = self.store.list_tries(self.mission_id, hypothesis_id=hypothesis_id)

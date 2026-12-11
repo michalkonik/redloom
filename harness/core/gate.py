@@ -38,20 +38,54 @@ class ApprovalGate:
         self._on_approval_requested = on_approval_requested
         self._event_logger = event_logger
         self._waiters: dict[int, asyncio.Future[GateResolution]] = {}
+        self._waiter_risks: dict[int, RiskLevel] = {}
 
-    def set_mode(self, new_mode: AutonomyMode) -> None:
+    def set_mode(self, new_mode: AutonomyMode) -> list[int]:
+        """Switch autonomy mode live mid-session; auto-resolve pending approvals no longer required."""
         prev = self.mode
         self.mode = new_mode
         self.store.update_mission(self.mission_id, autonomy_mode=new_mode.value)
+        auto_resolved: list[int] = []
+
+        # Auto-approve any currently waiting approval cards that the new mode allows automatically
+        for aid, fut in list(self._waiters.items()):
+            if fut.done():
+                continue
+            risk = self._waiter_risks.get(aid, RiskLevel.INTRUSIVE)
+            should_auto_approve = (
+                new_mode == AutonomyMode.AUTONOMOUS
+                or (new_mode == AutonomyMode.SEMI_AUTONOMOUS and risk != RiskLevel.INTRUSIVE)
+            )
+            if should_auto_approve:
+                self.resolve(
+                    aid,
+                    ApprovalStatus.APPROVED,
+                    operator_note=f"Auto-approved on live mode switch ({prev.value} -> {new_mode.value})",
+                )
+                auto_resolved.append(aid)
+
+        # Also unpark any BLOCKED_APPROVAL hypotheses if switching to autonomous
+        if new_mode == AutonomyMode.AUTONOMOUS:
+            for app in self.store.list_approvals(self.mission_id, status="PENDING"):
+                aid = int(app["id"])
+                if aid not in auto_resolved:
+                    self.resolve(
+                        aid,
+                        ApprovalStatus.APPROVED,
+                        operator_note=f"Auto-approved parked action on switch to {new_mode.value}",
+                    )
+                    auto_resolved.append(aid)
+
         if self._event_logger and prev != new_mode:
             self._event_logger.info(
                 EventCategory.GATE,
                 "AUTONOMY_MODE_CHANGED",
-                f"Autonomy mode changed: {prev.value} -> {new_mode.value}",
+                f"Autonomy mode changed: {prev.value} -> {new_mode.value} (auto-approved {len(auto_resolved)} pending approval(s))",
                 mission_id=self.mission_id,
                 component="gate",
-                details={"from": prev.value, "to": new_mode.value},
+                details={"from": prev.value, "to": new_mode.value, "auto_resolved_approvals": auto_resolved},
             )
+        return auto_resolved
 
     def requires_approval(self, action: PlannedAction) -> bool:
         if self.mode == AutonomyMode.AUTONOMOUS:
@@ -120,12 +154,14 @@ class ApprovalGate:
         loop = asyncio.get_running_loop()
         fut: asyncio.Future[GateResolution] = loop.create_future()
         self._waiters[approval_id] = fut
+        self._waiter_risks[approval_id] = action.risk_level
         try:
             if wait_timeout_s is not None:
                 return await asyncio.wait_for(fut, timeout=wait_timeout_s)
             return await fut
         finally:
             self._waiters.pop(approval_id, None)
+            self._waiter_risks.pop(approval_id, None)
 
     def resolve(
         self,

@@ -176,3 +176,58 @@ def test_ui_html_exposes_live_activity_bar_and_artifact_viewer() -> None:
     assert 'id="ws-badge"' in html
     assert 'id="artifact-modal"' in html
 
+
+@pytest.mark.asyncio
+async def test_live_mode_switch_unblocks_pending_interactive_approval(tmp_path: Path) -> None:
+    import asyncio
+    from harness.core.gate import ApprovalGate
+    from harness.core.memory import MissionStore
+    from harness.models import ApprovalStatus, AutonomyMode, PlannedAction, RiskLevel
+
+    store = MissionStore(tmp_path / "m-live-mode")
+    store.create_mission(
+        mission_id="m-live-mode",
+        prompt="test",
+        target="http://127.0.0.1:8081",
+        autonomy_mode="interactive",
+    )
+    hid = store.add_hypothesis("m-live-mode", title="h1", component="web", layer="web_recon")
+    gate = ApprovalGate(store, "m-live-mode", initial_mode=AutonomyMode.INTERACTIVE)
+
+    # 1. LOW-risk action blocks in interactive mode, then immediately unblocks on switch -> semi-autonomous
+    low_action = PlannedAction(
+        hypothesis_id=hid,
+        component="web",
+        tool="http_probe",
+        target="http://127.0.0.1:8081",
+        args=["--mode", "recon"],
+        risk_level=RiskLevel.LOW,
+    )
+    waiter_task = asyncio.create_task(gate.check_or_request(low_action, wait_timeout_s=5.0))
+    await asyncio.sleep(0.05)
+    assert not waiter_task.done()
+
+    auto_resolved = gate.set_mode(AutonomyMode.SEMI_AUTONOMOUS)
+    assert len(auto_resolved) == 1
+    res = await waiter_task
+    assert res.decision == ApprovalStatus.APPROVED
+
+    # 2. INTRUSIVE action blocks in semi-autonomous mode, then immediately unblocks on switch -> autonomous
+    intrusive_action = PlannedAction(
+        hypothesis_id=hid,
+        component="web",
+        tool="sqlmap",
+        target="http://127.0.0.1:8081",
+        args=["--level=1"],
+        risk_level=RiskLevel.INTRUSIVE,
+    )
+    waiter_task2 = asyncio.create_task(gate.check_or_request(intrusive_action, wait_timeout_s=5.0))
+    await asyncio.sleep(0.05)
+    assert not waiter_task2.done()
+
+    auto_resolved2 = gate.set_mode(AutonomyMode.AUTONOMOUS)
+    assert len(auto_resolved2) == 1
+    res2 = await waiter_task2
+    assert res2.decision == ApprovalStatus.APPROVED
+
+
