@@ -361,7 +361,11 @@ class MissionOrchestrator:
             # Pre-step ResourceGuard check
             snap = await self.resource_guard.check_and_enforce()
             if snap.state == ResourceState.RED:
-                # _handle_emergency_ram_pause has cleared _pause_event; loop will pause cleanly
+                await self._set_activity(
+                    "WAITING_RAM",
+                    f"Host RAM low ({snap.available_gb:.1f} GB free / {snap.used_pct:.0f}% used) — waiting for RAM to recover...",
+                )
+                await asyncio.sleep(5.0)
                 continue
 
             # 2. SELECT HYPOTHESIS
