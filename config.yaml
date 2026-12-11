@@ -1,0 +1,62 @@
+# Bounties Hunter — Local Cybersecurity Assessment Harness Configuration
+# All AI calls remain strictly local via llama-swap (zero cloud APIs).
+
+server:
+  host: "127.0.0.1"          # Loopback only; non-loopback binds are refused in code
+  port: 8787
+  heartbeat_interval_s: 15
+
+paths:
+  tools_root: "~/.tools"
+  missions_dir: "~/.tools/missions"
+  playbook_memory_db: "~/.tools/playbook_memory.db"
+  program_md: "program.md"
+  kali_image: "cybersec-kali"
+
+llm:
+  base_url: "http://127.0.0.1:8080/v1"
+  api_key: "local-llama-swap"
+  timeout_s: 120.0
+  fallback_uncensored_model: "qwen3.8-flash-next-uncensored"
+  # Operator-selectable per-component mapping (overridable live in the localhost UI)
+  roles:
+    orchestrator: "qwen3.8-flash-next-uncensored"
+    strix: "qwen3.8-flash-next-uncensored"
+    shannon: "qwen3.8-flash-next-uncensored"
+    stride_gpt: "qwen3.8-flash-next-uncensored"
+    vulnhuntr: "qwen3.8-flash-next-uncensored"
+    utility_compactor: "gemma-4-26b-a4b-pool"
+  context_window_tokens: 65536
+  max_context_ratio: 0.60
+  yellow_context_ratio: 0.30
+
+mission:
+  default_autonomy_mode: "semi-autonomous"  # interactive | semi-autonomous | autonomous
+  default_max_hours: 6.0
+  compaction_interval_tries: 8
+  max_hypothesis_attempts: 3
+  max_synthesis_rounds: 3
+  global_stagnation_tries: 9
+  stop_on_objective_proof: false
+
+runner:
+  max_retries: 3
+  quick_timeout_s: 120
+  heavy_timeout_s: 1800
+  default_rate_limit_rps: 5.0
+  stealth_rate_limit_rps: 0.5
+  docker_mem_limit: "4g"
+  docker_pids_limit: 256
+  heavy_docker_mem_limit: "6g"
+
+resource_guard:
+  poll_interval_s: 5.0
+  green_min_available_gb: 12.0
+  yellow_min_available_gb: 8.0
+  orange_min_available_gb: 5.0
+  yellow_used_pct: 80.0
+  orange_used_pct: 88.0
+  red_used_pct: 93.0
+  sigterm_grace_s: 5.0
+  green_max_concurrency: 2
+  yellow_max_concurrency: 1

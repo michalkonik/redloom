@@ -1,0 +1,46 @@
+# Local isolated security assessment dress-rehearsal lab.
+# Every service is bound strictly to 127.0.0.1 and cgroup-capped to protect host RAM.
+# Start: docker compose -f docker/lab/docker-compose.yml up -d
+# Stop:  docker compose -f docker/lab/docker-compose.yml down -v
+
+services:
+  dvwa:
+    image: vulnerables/web-dvwa:latest
+    container_name: bh-lab-dvwa
+    ports:
+      - "127.0.0.1:8081:80"
+    mem_limit: 512m
+    pids_limit: 128
+    restart: "no"
+
+  juice-shop:
+    image: bkimminich/juice-shop:latest
+    container_name: bh-lab-juiceshop
+    ports:
+      - "127.0.0.1:8082:3000"
+    mem_limit: 768m
+    pids_limit: 128
+    restart: "no"
+
+  lab-postgres:
+    image: postgres:16-alpine
+    container_name: bh-lab-postgres
+    environment:
+      POSTGRES_USER: labuser
+      POSTGRES_PASSWORD: labpassword
+      POSTGRES_DB: labdb
+    ports:
+      - "127.0.0.1:5433:5432"
+    mem_limit: 256m
+    pids_limit: 64
+    restart: "no"
+
+  lab-redis:
+    image: redis:7-alpine
+    container_name: bh-lab-redis
+    command: ["redis-server", "--protected-mode", "no"]
+    ports:
+      - "127.0.0.1:6380:6379"
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
