@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import sys
+from pathlib import Path
 from typing import Any
 
 from harness.adapters.base import ToolAdapter
@@ -20,6 +23,24 @@ class NucleiAdapter(ToolAdapter):
 
     def to_stealth_args(self, args: list[str]) -> list[str]:
         return ["-rl", "5", "-c", "2", *args]
+
+    def build_command(
+        self,
+        target: str,
+        args: list[str],
+        *,
+        tools_root: Path | None = None,
+        env_overrides: dict[str, str] | None = None,
+    ) -> tuple[list[str], dict[str, str]]:
+        """Nuclei requires -u <target> (ignores bare positional URLs)."""
+        cmd = self.resolve_binary(tools_root) + list(args)
+        has_target_flag = any(a in ("-u", "-target", "-l", "-list") for a in args)
+        if target and not has_target_flag:
+            cmd.extend(["-u", target])
+        env = dict(os.environ)
+        if env_overrides:
+            env.update(env_overrides)
+        return cmd, env
 
     def parse_output(
         self,
@@ -113,6 +134,23 @@ class ReconWebAdapter(ToolAdapter):
     def to_stealth_args(self, args: list[str]) -> list[str]:
         return ["-rl", "3", *args]
 
+    def build_command(
+        self,
+        target: str,
+        args: list[str],
+        *,
+        tools_root: Path | None = None,
+        env_overrides: dict[str, str] | None = None,
+    ) -> tuple[list[str], dict[str, str]]:
+        cmd = self.resolve_binary(tools_root) + list(args)
+        has_u = any(a in ("-u", "-l", "-d") for a in args)
+        if target and not has_u and target not in args:
+            cmd.extend(["-u", target])
+        env = dict(os.environ)
+        if env_overrides:
+            env.update(env_overrides)
+        return cmd, env
+
     def parse_output(
         self,
         *,
@@ -158,6 +196,24 @@ class SqlmapAdapter(ToolAdapter):
 
     def to_stealth_args(self, args: list[str]) -> list[str]:
         return ["--delay=2", "--threads=1", *args]
+
+    def build_command(
+        self,
+        target: str,
+        args: list[str],
+        *,
+        tools_root: Path | None = None,
+        env_overrides: dict[str, str] | None = None,
+    ) -> tuple[list[str], dict[str, str]]:
+        cmd = self.resolve_binary(tools_root) + list(args)
+        if target and "-u" not in args and "--url" not in args:
+            cmd.extend(["-u", target])
+        if "--batch" not in cmd:
+            cmd.append("--batch")
+        env = dict(os.environ)
+        if env_overrides:
+            env.update(env_overrides)
+        return cmd, env
 
     def parse_output(
         self,
@@ -225,6 +281,22 @@ class HttpProbeAdapter(ToolAdapter):
     layer = "web_probe"
     default_risk = RiskLevel.LOW
     binary_name = "python3"
+
+    def build_command(
+        self,
+        target: str,
+        args: list[str],
+        *,
+        tools_root: Path | None = None,
+        env_overrides: dict[str, str] | None = None,
+    ) -> tuple[list[str], dict[str, str]]:
+        cmd = [sys.executable, "-m", "harness.tools.http_probe", *args]
+        if target and target not in args:
+            cmd.append(target)
+        env = dict(os.environ)
+        if env_overrides:
+            env.update(env_overrides)
+        return cmd, env
 
     def parse_output(
         self,

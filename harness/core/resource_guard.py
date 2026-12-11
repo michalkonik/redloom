@@ -11,6 +11,7 @@ import gc
 import os
 import signal
 import subprocess
+import time
 from dataclasses import dataclass, field
 from typing import Any, Awaitable, Callable
 
@@ -92,6 +93,8 @@ class ResourceGuard:
         self._actions_taken: list[dict[str, Any]] = []
         self._task: asyncio.Task[None] | None = None
         self._running = False
+        self._single_model_locked_until: float = 0.0
+        self._single_model_active: bool = False
 
     @property
     def last_snapshot(self) -> MemorySnapshot:
@@ -228,7 +231,17 @@ class ResourceGuard:
         snap = self.sample_memory()
 
         if snap.state == ResourceState.GREEN:
-            if self._on_single_model_mode:
+            # Hysteresis + cooldown: prevent rapid single-model flip-flop after ORANGE/RED pressure
+            recovery_floor = self.config.green_min_available_gb + self.config.recovery_hysteresis_gb
+            if self._single_model_active:
+                if (
+                    time.monotonic() >= self._single_model_locked_until
+                    and snap.available_gb >= recovery_floor
+                ):
+                    self._single_model_active = False
+                    if self._on_single_model_mode:
+                        self._on_single_model_mode(False)
+            elif self._on_single_model_mode:
                 self._on_single_model_mode(False)
             return snap
 
@@ -267,6 +280,8 @@ class ResourceGuard:
                 )
             await self._maybe_await(self._on_compact_session, 0.25)
             gc.collect()
+            self._single_model_active = True
+            self._single_model_locked_until = time.monotonic() + self.config.recovery_cooldown_s
             if self._on_single_model_mode:
                 self._on_single_model_mode(True)
             await self._maybe_await(
@@ -280,6 +295,8 @@ class ResourceGuard:
             return snap
 
         # RED — Emergency OOM Guard
+        self._single_model_active = True
+        self._single_model_locked_until = time.monotonic() + self.config.recovery_cooldown_s
         if self._on_single_model_mode:
             self._on_single_model_mode(True)
         await self._maybe_await(self._on_compact_session, 0.20)

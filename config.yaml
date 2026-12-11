@@ -60,3 +60,5 @@ resource_guard:
   sigterm_grace_s: 5.0
   green_max_concurrency: 2
   yellow_max_concurrency: 1
+  recovery_cooldown_s: 120.0
+  recovery_hysteresis_gb: 4.0

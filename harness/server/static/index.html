@@ -12,11 +12,13 @@
       <span>Bounties Hunter</span>
       <span class="badge badge-info">127.0.0.1 LOCAL ONLY</span>
       <span id="rg-badge" class="badge badge-GREEN">RAM: GREEN</span>
+      <span id="ws-badge" class="badge badge-muted">WS: CONNECTING</span>
     </div>
     <div class="health-strip">
       <span>Host RAM Free: <strong id="ram-free">-- GB</strong></span>
       <span>Context RAM: <strong id="ctx-ram">0%</strong> (compacts: <strong id="compacts">0</strong>)</span>
       <span>Mode: <strong id="active-mode">semi-autonomous</strong></span>
+      <button onclick="resetForNewMission()">New Mission</button>
       <button onclick="openOnboardingModal()">Setup Wizard</button>
       <button onclick="selectTab('events')">Event Log</button>
     </div>
@@ -54,22 +56,33 @@
           <button onclick="applyTemplate('/pen-test-device ')">Device</button>
           <button onclick="applyTemplate('/pen-test-social-media-account ')">Social Account</button>
           <span style="flex:1"></span>
-          <button onclick="controlMission('pause')">Pause</button>
-          <button onclick="controlMission('resume')">Resume</button>
-          <button class="danger" onclick="controlMission('stop')">Stop</button>
+          <button id="btn-pause" disabled onclick="controlMission('pause')">Pause</button>
+          <button id="btn-resume" disabled onclick="controlMission('resume')">Resume</button>
+          <button id="btn-stop" class="danger" disabled onclick="controlMission('stop')">Stop</button>
+        </div>
+      </div>
+
+      <!-- Live Agent Activity & Heartbeat Bar -->
+      <div id="activity-bar" class="activity-bar state-idle">
+        <div class="activity-left">
+          <span id="activity-dot" class="status-dot"></span>
+          <span id="activity-phase" class="badge badge-muted">IDLE</span>
+          <span id="activity-detail" class="activity-detail">Ready. Enter target and objective below to start a security assessment.</span>
+        </div>
+        <div class="activity-right">
+          <span id="activity-step">Step 0</span>
+          <span id="activity-phase-timer">Phase: 00:00</span>
+          <span id="activity-mission-timer">Total: 00:00</span>
         </div>
       </div>
 
       <div id="chat-stream" class="chat-stream">
-        <div class="msg system">
-          <div class="msg-meta">SYSTEM</div>
-          Enter your target, scope allowlist, autonomy mode, and objective below to start a local security assessment mission. All LLM calls stay strictly on local llama-swap.
-        </div>
+        <div class="msg system"><div class="msg-meta"><span>SYSTEM</span></div><div>Enter your target, scope allowlist, autonomy mode, and objective below to start a local security assessment mission. All LLM calls stay strictly on local llama-swap.</div></div>
       </div>
 
       <div class="chat-input-bar">
         <input id="prompt-input" style="flex:1;" placeholder="Describe what must be assessed (or type a mid-run steering hint)..." onkeydown="if(event.key==='Enter') sendPromptOrSteer()" />
-        <button class="primary" onclick="sendPromptOrSteer()">Send / Start</button>
+        <button id="btn-send" class="primary" onclick="sendPromptOrSteer()">Send / Start</button>
       </div>
     </section>
 
@@ -77,10 +90,10 @@
     <aside class="side-pane">
       <div class="tabs">
         <button class="active" data-tab="models" onclick="selectTab('models')">Models</button>
-        <button data-tab="hypotheses" onclick="selectTab('hypotheses')">Hypotheses</button>
-        <button data-tab="tries" onclick="selectTab('tries')">Try Ledger</button>
-        <button data-tab="findings" onclick="selectTab('findings')">Findings</button>
-        <button data-tab="events" onclick="selectTab('events')">Event Log</button>
+        <button data-tab="hypotheses" onclick="selectTab('hypotheses')">Hypotheses <span id="cnt-hypotheses" class="tab-count">0</span></button>
+        <button data-tab="tries" onclick="selectTab('tries')">Try Ledger <span id="cnt-tries" class="tab-count">0</span></button>
+        <button data-tab="findings" onclick="selectTab('findings')">Findings <span id="cnt-findings" class="tab-count">0</span></button>
+        <button data-tab="events" onclick="selectTab('events')">Event Log <span id="cnt-events" class="tab-count">0</span></button>
       </div>
       <div class="tab-content">
         <div id="tab-models" class="tab-panel active">
@@ -93,14 +106,14 @@
 
         <div id="tab-hypotheses" class="tab-panel">
           <table>
-            <thead><tr><th>#</th><th>Status</th><th>Prio</th><th>Hypothesis</th></tr></thead>
+            <thead><tr><th>#</th><th>Status</th><th>Tries</th><th>Prio</th><th>Hypothesis</th></tr></thead>
             <tbody id="hypotheses-body"></tbody>
           </table>
         </div>
 
         <div id="tab-tries" class="tab-panel">
           <table>
-            <thead><tr><th>#</th><th>Tool</th><th>Outcome</th><th>IG</th><th>Ratchet</th><th>Lesson</th></tr></thead>
+            <thead><tr><th>#</th><th>Tool</th><th>Outcome</th><th>Dur</th><th>Ratchet</th><th>Lesson</th></tr></thead>
             <tbody id="tries-body"></tbody>
           </table>
         </div>
@@ -127,6 +140,17 @@
       </div>
     </aside>
   </main>
+
+  <!-- Raw Artifact Viewer Modal -->
+  <div id="artifact-modal" class="modal-backdrop">
+    <div class="modal">
+      <div class="row" style="justify-content:space-between;">
+        <h3 id="artifact-title" class="mono" style="margin:0;">Artifact</h3>
+        <button onclick="document.getElementById('artifact-modal').classList.remove('open')">Close</button>
+      </div>
+      <pre id="artifact-body" class="artifact-pre mono"></pre>
+    </div>
+  </div>
 
   <!-- First-Run AI-Orchestrated Setup Wizard Modal -->
   <div id="onboarding-modal" class="modal-backdrop">
