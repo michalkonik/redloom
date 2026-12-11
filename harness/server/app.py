@@ -15,6 +15,7 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from harness.config import HarnessConfig, REPO_ROOT, load_config
+from harness.core.chat_agent import OperatorChatAgent
 from harness.core.event_log import EventCategory, EventLogger
 from harness.core.memory import PlaybookMemoryStore
 from harness.core.onboarding import OnboardingOrchestrator
@@ -62,6 +63,13 @@ class ApprovalResolutionRequest(BaseModel):
     decision: ApprovalStatus
     edited_args: list[str] | None = None
     operator_note: str = ""
+
+
+class ChatMessageRequest(BaseModel):
+    message: str
+    autonomy_mode: AutonomyMode = AutonomyMode.SEMI_AUTONOMOUS
+    mission_id: str | None = None
+    extra_allowlist: list[str] = Field(default_factory=list)
 
 
 class ModelAssignRequest(BaseModel):
@@ -161,6 +169,12 @@ class HarnessRuntime:
             state_file=self.runtime_dir / "setup_state.json",
             tools_root=self.runtime_dir,
             event_logger=self.event_logger,
+        )
+        self.chat_agent = OperatorChatAgent(
+            config=self.config,
+            router=self.router,
+            resource_guard=self.resource_guard,
+            tools_root=self.runtime_dir,
         )
         self.custom_executor = custom_executor
         self.missions: dict[str, MissionOrchestrator] = {}
@@ -403,6 +417,55 @@ def create_app(
         util = plan.utility_model if plan else rt.router.get_model_for_role("utility_compactor")
         rt.onboarding.mark_setup_complete(diag, base_url, primary, util)
         return {"setup_completed": True, "state": rt.onboarding.load_setup_state()}
+
+    # --- Conversational Flexible Operator Chat ---
+    @app.post("/api/chat")
+    async def operator_chat(req: ChatMessageRequest):
+        active_info: dict[str, Any] | None = None
+        active_orch: MissionOrchestrator | None = None
+        if req.mission_id and req.mission_id in rt.missions:
+            active_orch = rt.missions[req.mission_id]
+            active_info = {
+                "mission_id": active_orch.mission_id,
+                "target": active_orch.target,
+                "status": active_orch.status.value,
+                "autonomy_mode": active_orch.gate.mode.value,
+                "step_num": active_orch.step_num,
+                "findings_count": len(active_orch.store.list_findings(active_orch.mission_id)),
+                "tries_count": len(active_orch.store.list_tries(active_orch.mission_id)),
+            }
+
+        turn = await rt.chat_agent.handle_message(req.message, active_mission=active_info)
+        started_mission_id: str | None = None
+
+        if turn.should_start_mission and turn.detected_target:
+            # Start a mission automatically from the target detected in chat!
+            extra_cidrs = [x.strip() for x in req.extra_allowlist if "/" in x]
+            extra_hosts = [x.strip() for x in req.extra_allowlist if x.strip() and "/" not in x]
+            start_req = StartMissionRequest(
+                prompt=req.message,
+                target=turn.detected_target,
+                autonomy_mode=req.autonomy_mode,
+                cidrs=list(dict.fromkeys(turn.detected_cidrs + extra_cidrs)),
+                hosts=list(dict.fromkeys(turn.detected_hosts + extra_hosts)),
+                urls=turn.detected_urls,
+            )
+            started = await create_and_start_mission(start_req)
+            started_mission_id = started["mission_id"]
+        elif turn.should_steer_mission and active_orch is not None:
+            active_orch.steer(req.message)
+            await rt.hub.broadcast("chat", {"mission_id": active_orch.mission_id, "role": "operator", "content": req.message})
+
+        if turn.detected_target:
+            await rt.hub.broadcast("target_detected", {"target": turn.detected_target, "mission_id": started_mission_id or req.mission_id})
+
+        return {
+            "reply": turn.reply,
+            "intent": turn.intent,
+            "detected_target": turn.detected_target,
+            "mission_id": started_mission_id or req.mission_id,
+            "started_mission": bool(started_mission_id),
+        }
 
     # --- Missions & Live Orchestrator Controls ---
     @app.get("/api/missions")
