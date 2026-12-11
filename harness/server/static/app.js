@@ -119,9 +119,10 @@ function updateActivityBar(act) {
   const isRunning = status === "RUNNING" || visual === "working" || visual === "waiting";
   const isPaused = status === "PAUSED" || status === "PAUSED_LOW_RAM";
   const isActive = Boolean(currentMissionId) && !["COMPLETE", "STOPPED", "FAILED", "IDLE"].includes(status);
+  const isChatWorking = !currentMissionId && visual === "working";
   document.getElementById("btn-pause").disabled = !isActive || isPaused;
   document.getElementById("btn-resume").disabled = !isActive || !isPaused;
-  document.getElementById("btn-stop").disabled = !isActive;
+  document.getElementById("btn-stop").disabled = !isActive && !isChatWorking;
   document.getElementById("btn-send").textContent = "Send";
 }
 
@@ -246,11 +247,70 @@ async function sendPromptOrSteer() {
 }
 
 async function controlMission(action) {
-  if (!currentMissionId) return;
+  if (!currentMissionId) {
+    if (action === "stop") {
+      await fetch("/api/chat/stop", { method: "POST" });
+      appendChat("system", "Stop requested for active chat investigation.");
+      updateActivityBar({ phase: "STOPPING", status: "STOPPING", detail: "Stopping chat tool loop..." });
+    }
+    return;
+  }
   const resp = await fetch(`/api/missions/${currentMissionId}/${action}`, { method: "POST" });
   const data = await resp.json();
   appendChat("system", `Operator clicked ${action.toUpperCase()} -> mission status: ${data.status || "ok"}`);
   refreshMission();
+}
+
+function renderChatToolStart(p) {
+  const stream = document.getElementById("chat-stream");
+  const div = document.createElement("div");
+  div.className = "try-card";
+  div.id = `chat-tool-${p.step}-${p.tool}`;
+  const argsStr = Array.isArray(p.args) ? p.args.join(" ") : "";
+  div.innerHTML = `
+    <div class="row" style="justify-content:space-between;">
+      <div class="row">
+        <strong class="mono">Step ${escapeHtml(p.step)} — ${escapeHtml(p.tool)}</strong>
+        <span class="badge badge-info">RUNNING</span>
+      </div>
+      <span class="mono" style="color:var(--muted);">${escapeHtml(p.target || "")}</span>
+    </div>
+    ${argsStr ? `<div class="mono" style="color:var(--muted);">Args: ${escapeHtml(argsStr)}</div>` : ""}
+    ${p.rationale ? `<div>${escapeHtml(p.rationale)}</div>` : ""}
+  `;
+  stream.appendChild(div);
+  stream.scrollTop = stream.scrollHeight;
+}
+
+function renderChatToolResult(r) {
+  const stream = document.getElementById("chat-stream");
+  const existing = document.getElementById(`chat-tool-${r.step}-${r.tool}`);
+  const isErr = r.exit_code !== 0 && r.error_kind;
+  const hasFindings = (r.candidate_findings || []).length > 0;
+  const hasPorts = (r.discovered_ports || []).length > 0;
+  const cls = isErr ? "err" : (hasFindings || hasPorts ? "keep" : "");
+  const div = existing || document.createElement("div");
+  div.className = `try-card ${cls}`;
+  const portsText = hasPorts
+    ? `Open ports: ${r.discovered_ports.map((p) => `${p.port}/${p.proto || "tcp"} (${p.service || "?"})`).join(", ")}`
+    : "";
+  const rawId = `raw-out-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
+  div.innerHTML = `
+    <div class="row" style="justify-content:space-between;">
+      <div class="row">
+        <strong class="mono">Step ${escapeHtml(r.step)} — ${escapeHtml(r.tool)}</strong>
+        <span class="badge ${isErr ? "badge-RED" : "badge-GREEN"}">${isErr ? escapeHtml(r.error_kind || "ERROR") : "DONE"}</span>
+        <span class="mono" style="color:var(--muted);">${Number(r.duration_s || 0).toFixed(1)}s</span>
+      </div>
+      ${r.stdout_excerpt ? `<button class="small" onclick="const el=document.getElementById('${rawId}'); el.style.display=el.style.display==='none'?'block':'none';">Toggle Output</button>` : ""}
+    </div>
+    <div class="mono" style="color:var(--muted);">${escapeHtml(r.summary || "")}</div>
+    ${portsText ? `<div><strong>${escapeHtml(portsText)}</strong></div>` : ""}
+    ${hasFindings ? `<div style="color:var(--orange);"><strong>Findings flagged:</strong> ${r.candidate_findings.length}</div>` : ""}
+    ${r.stdout_excerpt ? `<pre id="${rawId}" class="mono" style="display:none;margin:6px 0 0;padding:6px;background:rgba(0,0,0,0.25);border-radius:4px;max-height:240px;overflow:auto;white-space:pre-wrap;">${escapeHtml(r.stdout_excerpt)}</pre>` : ""}
+  `;
+  if (!existing) stream.appendChild(div);
+  stream.scrollTop = stream.scrollHeight;
 }
 
 function renderApprovalCard(card) {
@@ -627,6 +687,11 @@ function connectWS() {
     }
     if (msg.type === "mode_changed") setMode(p.autonomy_mode, false);
     if (msg.type === "target_detected" && p.target) setDetectedTarget(p.target);
+    if (msg.type === "agent_thought" && p.thought) {
+      updateActivityBar({ phase: "PLANNING_LLM", status: "RUNNING", step_num: p.step || 0, detail: `Step ${p.step}: ${p.thought}` });
+    }
+    if (msg.type === "chat_tool_start") renderChatToolStart(p);
+    if (msg.type === "chat_tool_result") renderChatToolResult(p);
     if (msg.type === "approval_requested") renderApprovalCard(p);
     if (msg.type === "approval_resolved") markApprovalResolvedUI(p.approval_id, p.decision);
     if (msg.type === "try_recorded") {
@@ -649,7 +714,10 @@ function connectWS() {
       refreshMission();
     }
     if (msg.type === "event_log" && (p.severity === "ERROR" || p.severity === "CRITICAL")) {
-      appendChat("error", `[${p.severity} ${p.event_code}] ${p.message}`);
+      // Avoid duplicating RAM_RED_OOM_PAUSE / RAM_ORANGE_PRESSURE already handled by resource_alert
+      if (!String(p.event_code || "").startsWith("RAM_")) {
+        appendChat("error", `[${p.severity} ${p.event_code}] ${p.message}`);
+      }
       loadEvents();
     }
   };
