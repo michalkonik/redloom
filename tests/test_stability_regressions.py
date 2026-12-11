@@ -175,6 +175,84 @@ def test_ui_html_exposes_live_activity_bar_and_artifact_viewer() -> None:
     assert 'id="activity-phase"' in html
     assert 'id="ws-badge"' in html
     assert 'id="artifact-modal"' in html
+    assert 'id="detected-target-pill"' in html
+    assert 'id="target-input"' not in html
+
+
+def test_chat_target_extraction_from_natural_language() -> None:
+    from harness.core.chat_agent import extract_target_from_text
+
+    t1, _, _, urls1 = extract_target_from_text("Please audit https://app.example.local/login for auth bypass")
+    assert t1 == "https://app.example.local/login" and urls1 == ["https://app.example.local/login"]
+
+    t2, cidrs2, _, _ = extract_target_from_text("Scan my router subnet 192.168.50.0/24")
+    assert t2 == "192.168.50.0/24" and cidrs2 == ["192.168.50.0/24"]
+
+    t3, _, hosts3, _ = extract_target_from_text("Target device 192.168.0.42 now")
+    assert t3 == "192.168.0.42" and "192.168.0.42" in hosts3
+
+
+@pytest.mark.asyncio
+async def test_flexible_chat_qa_discovery_and_auto_mission_start(tmp_path: Path) -> None:
+    import yaml
+    from harness.server.app import create_app
+
+    cfg = HarnessConfig()
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_text(yaml.safe_dump(cfg.model_dump(), sort_keys=False), encoding="utf-8")
+
+    def mock_llm(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "qwen3.8-flash-next-uncensored"}]})
+        return httpx.Response(
+            200,
+            json={
+                "choices": [
+                    {
+                        "finish_reason": "stop",
+                        "message": {
+                            "content": "You have 35 tools installed on Linux with loopback-only UI and ScopeGuard active."
+                        },
+                    }
+                ]
+            },
+        )
+
+    async def fast_exec(adapter, target, args, timeout_s):
+        return 0, json.dumps({"endpoints": [f"{target}/health"], "candidate_findings": []}), "", False
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(mock_llm), base_url="http://127.0.0.1:8080/v1")
+    router = LlamaSwapRouter(cfg.llm, http_client=mock_client)
+    app = create_app(cfg, config_file=cfg_file, runtime_dir=tmp_path / "rt", router=router, custom_executor=fast_exec)
+
+    async with app.router.lifespan_context(app):
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:8787") as client:
+            # 1. Free-form question about host/tools/permissions works with NO target box!
+            r_qa = await client.post(
+                "/api/chat",
+                json={"message": "What tools, host specs, and permissions do you have?"},
+            )
+            assert r_qa.status_code == 200
+            qa_data = r_qa.json()
+            assert qa_data["intent"] == "question"
+            assert qa_data["started_mission"] is False
+            assert len(qa_data["reply"]) > 10
+
+            # 2. Mentioning a target directly in chat auto-detects it and launches a mission!
+            r_go = await client.post(
+                "/api/chat",
+                json={
+                    "message": "/pen-test-app http://127.0.0.1:8081 check auth",
+                    "autonomy_mode": "autonomous",
+                },
+            )
+            assert r_go.status_code == 200
+            go_data = r_go.json()
+            assert go_data["started_mission"] is True
+            assert go_data["detected_target"] == "http://127.0.0.1:8081"
+            assert go_data["mission_id"]
+
+    await mock_client.aclose()
 
 
 @pytest.mark.asyncio

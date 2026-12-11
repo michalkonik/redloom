@@ -40,10 +40,21 @@ function selectTab(name) {
   if (name === "events") loadEvents();
 }
 
+function setDetectedTarget(target) {
+  const pill = document.getElementById("detected-target-pill");
+  if (!pill) return;
+  if (target) {
+    pill.className = "badge badge-info";
+    pill.textContent = target;
+  } else {
+    pill.className = "badge badge-muted";
+    pill.textContent = "Auto-detected from chat";
+  }
+}
+
 function applyTemplate(prefix) {
   const input = document.getElementById("prompt-input");
-  const target = document.getElementById("target-input").value.trim();
-  input.value = prefix + (target || "<target>");
+  input.value = prefix;
   input.focus();
 }
 
@@ -111,7 +122,7 @@ function updateActivityBar(act) {
   document.getElementById("btn-pause").disabled = !isActive || isPaused;
   document.getElementById("btn-resume").disabled = !isActive || !isPaused;
   document.getElementById("btn-stop").disabled = !isActive;
-  document.getElementById("btn-send").textContent = isActive ? "Send Hint" : "Send / Start";
+  document.getElementById("btn-send").textContent = "Send";
 }
 
 function tickActivityTimers() {
@@ -177,9 +188,10 @@ function resetForNewMission() {
   renderedTryIds.clear();
   renderedApprovalIds.clear();
   approvalSummaries = {};
+  setDetectedTarget("");
   document.getElementById("chat-stream").innerHTML =
-    `<div class="msg system"><div class="msg-meta"><span>SYSTEM</span><span>${nowTimeStr()}</span></div><div>Ready for a new mission. Enter target, allowlist, and objective below.</div></div>`;
-  updateActivityBar({ phase: "IDLE", status: "IDLE", detail: "Ready for new mission.", step_num: 0, phase_elapsed_s: 0, mission_elapsed_s: 0 });
+    `<div class="msg system"><div class="msg-meta"><span>SYSTEM</span><span>${nowTimeStr()}</span></div><div>Ready for a new session. Ask anything about the host, tools, network, or name a target in chat.</div></div>`;
+  updateActivityBar({ phase: "IDLE", status: "IDLE", detail: "Ready. Ask a question or name a target in chat.", step_num: 0, phase_elapsed_s: 0, mission_elapsed_s: 0 });
 }
 
 async function sendPromptOrSteer() {
@@ -188,52 +200,48 @@ async function sendPromptOrSteer() {
   if (!text) return;
   input.value = "";
 
-  const status = String(liveActivity.status || "IDLE").toUpperCase();
-  const isActive = Boolean(currentMissionId) && !["COMPLETE", "STOPPED", "FAILED", "IDLE"].includes(status);
+  appendChat("operator", text);
+  const rawAllow = document.getElementById("allowlist-cidrs").value.trim();
+  const extraAllow = rawAllow ? rawAllow.split(",").map((x) => x.trim()).filter(Boolean) : [];
 
-  if (!isActive) {
-    const target = document.getElementById("target-input").value.trim();
-    if (!target) {
-      appendChat("system", "Please enter a target in the Target box first.");
-      return;
-    }
-    const rawAllow = document.getElementById("allowlist-cidrs").value.trim();
-    const parts = rawAllow ? rawAllow.split(",").map((x) => x.trim()).filter(Boolean) : [];
-    const cidrs = parts.filter((x) => x.includes("/"));
-    const hosts = parts.filter((x) => !x.includes("/"));
-    renderedTryIds.clear();
-    renderedApprovalIds.clear();
-    appendChat("operator", text);
-    updateActivityBar({ phase: "PLANNING_LLM", status: "RUNNING", detail: `Launching mission against ${target}...`, step_num: 0, phase_elapsed_s: 0, mission_elapsed_s: 0 });
+  const prevPhase = liveActivity.phase;
+  if (!currentMissionId || ["IDLE", "COMPLETE", "STOPPED", "FAILED"].includes(String(liveActivity.status || "IDLE").toUpperCase())) {
+    updateActivityBar({ phase: "PLANNING_LLM", status: "RUNNING", detail: "Processing your request with local AI / host tools..." });
+  }
 
-    const resp = await fetch("/api/missions", {
+  try {
+    const resp = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        prompt: text,
-        target,
+        message: text,
         autonomy_mode: currentMode,
-        cidrs,
-        hosts,
+        mission_id: currentMissionId,
+        extra_allowlist: extraAllow,
       }),
     });
     const data = await resp.json();
     if (!resp.ok) {
-      appendChat("error", "Failed to start mission: " + (data.detail || resp.status));
-      updateActivityBar({ phase: "FAILED", status: "FAILED", detail: data.detail || "Mission start failed" });
+      appendChat("error", "Request failed: " + (data.detail || resp.status));
+      updateActivityBar({ phase: "FAILED", status: "FAILED", detail: data.detail || "Chat request failed" });
       return;
     }
-    currentMissionId = data.mission_id;
-    appendChat("system", `Mission ${currentMissionId} started in ${data.autonomy_mode} mode.`);
-    selectTab("tries");
-    refreshMission();
-  } else {
-    appendChat("operator", "[STEER] " + text);
-    await fetch(`/api/missions/${currentMissionId}/steer`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ message: text }),
-    });
+
+    if (data.detected_target) setDetectedTarget(data.detected_target);
+    if (data.reply) appendChat("agent", data.reply);
+
+    if (data.started_mission && data.mission_id) {
+      renderedTryIds.clear();
+      renderedApprovalIds.clear();
+      currentMissionId = data.mission_id;
+      selectTab("tries");
+      refreshMission();
+    } else if (!currentMissionId || prevPhase === "IDLE") {
+      updateActivityBar({ phase: "IDLE", status: "IDLE", detail: data.detected_target ? `Target highlighted: ${data.detected_target}. Ready for next instruction.` : "Ready." });
+    }
+  } catch (err) {
+    appendChat("error", "Connection error: " + String(err));
+    updateActivityBar({ phase: "FAILED", status: "FAILED", detail: String(err) });
   }
 }
 
@@ -431,7 +439,7 @@ async function attachLatestMissionIfAny() {
     if (list.length > 0) {
       const latest = list[list.length - 1];
       currentMissionId = latest.mission_id;
-      document.getElementById("target-input").value = latest.target || "";
+      if (latest.target) setDetectedTarget(latest.target);
       setMode(latest.autonomy_mode || "semi-autonomous", false);
       await refreshMission();
     }
@@ -618,6 +626,7 @@ function connectWS() {
       updateActivityBar({ phase: "EXECUTING_TOOL", status: "RUNNING", detail: `Running ${p.tool} against ${p.target} (${p.elapsed_s}s elapsed)...` });
     }
     if (msg.type === "mode_changed") setMode(p.autonomy_mode, false);
+    if (msg.type === "target_detected" && p.target) setDetectedTarget(p.target);
     if (msg.type === "approval_requested") renderApprovalCard(p);
     if (msg.type === "approval_resolved") markApprovalResolvedUI(p.approval_id, p.decision);
     if (msg.type === "try_recorded") {
