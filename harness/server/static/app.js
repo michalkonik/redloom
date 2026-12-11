@@ -4,6 +4,8 @@ let availableModels = [];
 let renderedTryIds = new Set();
 let renderedApprovalIds = new Set();
 let approvalSummaries = {};
+let archState = { core: {}, tools: [], plan: [] };
+let expandedTools = new Set();
 let liveActivity = {
   phase: "IDLE",
   status: "IDLE",
@@ -38,6 +40,179 @@ function selectTab(name) {
   document.querySelectorAll(".tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === "tab-" + name));
   if (name === "events") loadEvents();
+  if (name === "architecture") loadArchitecture();
+}
+
+async function loadArchitecture() {
+  try {
+    const resp = await fetch("/api/architecture");
+    if (!resp.ok) return;
+    archState = await resp.json();
+    renderArchitecture();
+  } catch (_err) {
+    // ignore transient fetch errors
+  }
+}
+
+function toggleToolBlock(toolName) {
+  if (expandedTools.has(toolName)) expandedTools.delete(toolName);
+  else expandedTools.add(toolName);
+  renderArchitecture();
+}
+
+function setArchToolState(toolName, patch) {
+  if (!archState.tools || !archState.tools.length) return;
+  const key = String(toolName || "").toLowerCase();
+  let matched = false;
+  for (const t of archState.tools) {
+    if (t.tool.toLowerCase() === key) {
+      Object.assign(t, patch);
+      matched = true;
+    } else if (patch.status === "RUNNING" && t.status === "RUNNING") {
+      t.status = t.run_count > 0 ? "DONE" : "READY";
+      t.active_detail = "";
+    }
+  }
+  if (matched) {
+    if (patch.status === "RUNNING") {
+      archState.core.active_tool = key;
+      archState.core.active_phase = "EXECUTING_TOOL";
+    } else if (archState.core.active_tool === key) {
+      archState.core.active_tool = "";
+    }
+    renderArchitecture();
+  }
+}
+
+function renderArchitecture() {
+  const coreEl = document.getElementById("arch-core-diagram");
+  const toolsEl = document.getElementById("arch-tools-diagram");
+  const planEl = document.getElementById("arch-plan-timeline");
+  const targetBadge = document.getElementById("arch-plan-target");
+  const cntBadge = document.getElementById("cnt-arch-active");
+  if (!coreEl || !toolsEl || !planEl) return;
+
+  const core = archState.core || {};
+  const tools = archState.tools || [];
+  const plan = archState.plan || [];
+  const phase = String(core.active_phase || "IDLE").toUpperCase();
+  const isLlmActive = ["PLANNING_LLM", "REPORTING", "SELECTING_HYPOTHESIS"].includes(phase);
+  const activeTool = core.active_tool || "";
+  const activeCount = tools.filter((t) => t.status === "RUNNING").length;
+
+  if (cntBadge) {
+    cntBadge.textContent = activeCount > 0 ? `${activeCount} LIVE` : `${tools.filter((t) => t.ready).length}`;
+    cntBadge.classList.toggle("alert", activeCount > 0);
+  }
+  if (targetBadge) {
+    if (core.target) {
+      targetBadge.className = "badge badge-info";
+      targetBadge.textContent = core.target;
+    } else {
+      targetBadge.className = "badge badge-muted";
+      targetBadge.textContent = "No active target";
+    }
+  }
+
+  coreEl.innerHTML = `
+    <div class="arch-core-row">
+      <div class="arch-node">
+        <div class="arch-node-title"><span>Operator Chat</span><span class="badge badge-info">127.0.0.1</span></div>
+        <div class="arch-node-sub">Natural-language requests, live steering &amp; approvals</div>
+      </div>
+      <div class="arch-arrow">&rarr;</div>
+      <div class="arch-node ${isLlmActive ? "active-llm" : ""}">
+        <div class="arch-node-title">
+          <span>ReAct Agent Core</span>
+          <span class="badge ${isLlmActive ? "badge-info" : activeTool ? "badge-GREEN" : "badge-muted"}">${escapeHtml(phase.replaceAll("_", " "))}</span>
+        </div>
+        <div class="arch-node-sub mono">LLM: ${escapeHtml(core.orchestrator_model || "local llama-swap")}</div>
+      </div>
+      <div class="arch-arrow">&rarr;</div>
+      <div class="arch-node">
+        <div class="arch-node-title">
+          <span>Safety Bus</span>
+          <span class="badge badge-${escapeHtml(core.ram_state || "GREEN")}">RAM ${escapeHtml(core.ram_state || "GREEN")}</span>
+        </div>
+        <div class="arch-node-sub">ScopeGuard allowlist + non-destructive policy</div>
+      </div>
+    </div>
+    <div class="arch-bus ${activeTool ? "active" : ""}">
+      ${activeTool ? `&darr; ACTIVE TOOL EXECUTION: ${escapeHtml(activeTool)} &darr;` : "&darr; Tool Execution Bus (click any tool block for details) &darr;"}
+    </div>
+  `;
+
+  // Group tools by category
+  const groups = {};
+  for (const t of tools) {
+    const cat = t.category || "Tools";
+    if (!groups[cat]) groups[cat] = [];
+    groups[cat].push(t);
+  }
+
+  toolsEl.innerHTML = Object.entries(groups).map(([cat, list]) => `
+    <div class="arch-group">
+      <div class="arch-group-title">${escapeHtml(cat)} (${list.filter((x) => x.ready).length}/${list.length} ready)</div>
+      <div class="arch-tool-grid">
+        ${list.map((t) => {
+          const st = t.status || (t.ready ? "READY" : "MISSING");
+          const badgeCls =
+            st === "RUNNING" ? "badge-GREEN" :
+            st === "DONE" ? "badge-info" :
+            st === "ERROR" ? "badge-RED" : "badge-muted";
+          const exp = expandedTools.has(t.tool);
+          return `
+            <div class="tool-block status-${escapeHtml(st)} ${exp ? "expanded" : ""}" onclick="toggleToolBlock('${escapeHtml(t.tool)}')">
+              <div class="tool-block-head">
+                <span class="tool-block-name">${escapeHtml(t.tool)}</span>
+                <span class="badge ${badgeCls}">${st === "RUNNING" ? "ACTIVE" : escapeHtml(st)}</span>
+              </div>
+              ${t.active_detail && st === "RUNNING" ? `<div class="tool-block-live">${escapeHtml(t.active_detail)}</div>` : ""}
+              <div class="tool-block-desc">${escapeHtml(t.description || "")}</div>
+              ${(t.run_count > 0 || exp) ? `
+                <div class="tool-block-foot">
+                  <span>${t.run_count > 0 ? `runs: ${t.run_count}${t.last_duration_s != null ? ` (${t.last_duration_s}s)` : ""}` : `risk: ${escapeHtml(t.risk_level || "LOW")}`}</span>
+                  <span>${escapeHtml(t.last_target || "")}</span>
+                </div>
+              ` : ""}
+              ${exp && t.last_summary ? `<div class="mono" style="font-size:10px;color:var(--text);border-top:1px solid var(--border);padding-top:4px;">${escapeHtml(t.last_summary)}</div>` : ""}
+            </div>
+          `;
+        }).join("")}
+      </div>
+    </div>
+  `).join("");
+
+  if (!plan.length) {
+    planEl.innerHTML = `<div class="msg system">No active plan yet. Ask the agent to discover your LAN or investigate a target in chat.</div>`;
+  } else {
+    planEl.innerHTML = plan.map((s) => {
+      const st = String(s.status || "PLANNED").toUpperCase();
+      const bCls =
+        st === "DONE" ? "badge-GREEN" :
+        st === "RUNNING" ? "badge-info" :
+        st === "ADAPTED" ? "badge-YELLOW" :
+        st === "ERROR" ? "badge-RED" : "badge-muted";
+      const argsStr = Array.isArray(s.args) && s.args.length ? ` ${s.args.join(" ")}` : "";
+      return `
+        <div class="plan-step st-${escapeHtml(st)}">
+          <div class="plan-step-num">#${escapeHtml(s.step)}</div>
+          <div class="plan-step-body">
+            <div class="row" style="justify-content:space-between;">
+              <div class="row">
+                <strong class="mono">${escapeHtml(s.tool)}</strong>
+                <span class="badge ${bCls}">${escapeHtml(st)}</span>
+                ${s.adapted ? `<span class="badge badge-YELLOW">DYNAMIC PIVOT</span>` : ""}
+              </div>
+              <span class="mono" style="color:var(--muted);">${s.duration_s != null ? `${s.duration_s}s` : escapeHtml(s.target || "")}</span>
+            </div>
+            <div class="mono" style="font-size:11px;color:var(--muted);">${escapeHtml(s.target || "")}${escapeHtml(argsStr)}</div>
+            ${s.rationale ? `<div style="font-size:12px;">${escapeHtml(s.rationale)}</div>` : ""}
+          </div>
+        </div>
+      `;
+    }).join("");
+  }
 }
 
 function setDetectedTarget(target) {
@@ -681,17 +856,64 @@ function connectWS() {
   ws.onmessage = (ev) => {
     const msg = JSON.parse(ev.data);
     const p = msg.payload || {};
-    if (msg.type === "activity_update") updateActivityBar(p);
+    if (msg.type === "activity_update") {
+      updateActivityBar(p);
+      archState.core.active_phase = p.phase || archState.core.active_phase;
+      if (p.tool) {
+        setArchToolState(p.tool, { status: "RUNNING", active_detail: p.detail || "" });
+      } else {
+        if (["IDLE", "PLANNING_LLM", "REPORTING", "COMPLETE", "STOPPED", "FAILED"].includes(String(p.phase || "").toUpperCase())) {
+          archState.core.active_tool = "";
+          for (const t of archState.tools || []) {
+            if (t.status === "RUNNING") {
+              t.status = t.run_count > 0 ? "DONE" : "READY";
+              t.active_detail = "";
+            }
+          }
+        }
+        renderArchitecture();
+      }
+    }
     if (msg.type === "tool_heartbeat") {
-      updateActivityBar({ phase: "EXECUTING_TOOL", status: "RUNNING", detail: `Running ${p.tool} against ${p.target} (${p.elapsed_s}s elapsed)...` });
+      const detail = `Running ${p.tool} against ${p.target} (${p.elapsed_s}s elapsed)...`;
+      updateActivityBar({ phase: "EXECUTING_TOOL", status: "RUNNING", detail });
+      if (p.tool) setArchToolState(p.tool, { status: "RUNNING", active_detail: detail, last_target: p.target || "" });
     }
     if (msg.type === "mode_changed") setMode(p.autonomy_mode, false);
-    if (msg.type === "target_detected" && p.target) setDetectedTarget(p.target);
+    if (msg.type === "target_detected" && p.target) {
+      setDetectedTarget(p.target);
+      archState.core.target = p.target;
+      renderArchitecture();
+    }
     if (msg.type === "agent_thought" && p.thought) {
       updateActivityBar({ phase: "PLANNING_LLM", status: "RUNNING", step_num: p.step || 0, detail: `Step ${p.step}: ${p.thought}` });
     }
-    if (msg.type === "chat_tool_start") renderChatToolStart(p);
-    if (msg.type === "chat_tool_result") renderChatToolResult(p);
+    if (msg.type === "plan_updated") {
+      archState.plan = p.plan || [];
+      if (p.target) archState.core.target = p.target;
+      renderArchitecture();
+    }
+    if (msg.type === "chat_tool_start") {
+      renderChatToolStart(p);
+      setArchToolState(p.tool, {
+        status: "RUNNING",
+        active_detail: p.rationale || `Running against ${p.target || ""}`,
+        last_target: p.target || "",
+      });
+    }
+    if (msg.type === "chat_tool_result") {
+      renderChatToolResult(p);
+      const isErr = p.exit_code !== 0 && p.error_kind;
+      const existing = (archState.tools || []).find((t) => t.tool === p.tool);
+      setArchToolState(p.tool, {
+        status: isErr ? "ERROR" : "DONE",
+        active_detail: "",
+        last_target: p.target || "",
+        last_summary: p.summary || "",
+        last_duration_s: p.duration_s,
+        run_count: ((existing && existing.run_count) || 0) + 1,
+      });
+    }
     if (msg.type === "approval_requested") renderApprovalCard(p);
     if (msg.type === "approval_resolved") markApprovalResolvedUI(p.approval_id, p.decision);
     if (msg.type === "try_recorded") {
@@ -729,6 +951,7 @@ function connectWS() {
 }
 
 loadHealth();
+loadArchitecture();
 loadModels();
 loadStartupDiagnostics();
 loadEvents();

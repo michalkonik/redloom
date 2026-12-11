@@ -35,6 +35,55 @@ class NmapAdapter(ToolAdapter):
         cleaned = [a for a in args if not a.startswith("-T")]
         return ["-T2", "--max-rate", "50", *cleaned]
 
+    def build_command(
+        self,
+        target: str,
+        args: list[str],
+        *,
+        tools_root=None,
+        env_overrides=None,
+    ) -> tuple[list[str], dict[str, str]]:
+        """Sanitize conflicting or hang-prone nmap flags so scans finish with usable output."""
+        import os
+
+        cleaned: list[str] = list(args)
+        has_udp = any(a == "-sU" for a in cleaned)
+        has_all_ports = any(a == "-p-" for a in cleaned)
+
+        # Never allow -p- combined with -sU (takes hours) or conflicting --top-ports
+        if has_udp and has_all_ports:
+            cleaned = [a for a in cleaned if a != "-p-"]
+            has_all_ports = False
+        if has_all_ports and "--top-ports" in cleaned:
+            idx = cleaned.index("--top-ports")
+            del cleaned[idx : idx + 2]
+
+        # Fast defaults for UDP scans without explicit ports
+        if has_udp and not any(a in ("-p", "--top-ports") or a.startswith("-p") for a in cleaned):
+            cleaned.extend(["-p", "53,67,68,69,123,137,161,500,1900,5353"])
+        if has_udp and "--max-retries" not in cleaned:
+            cleaned.extend(["--max-retries", "1"])
+
+        # For full 65535-port TCP sweeps, keep timing aggressive & drop heavy -sC so it won't timeout
+        if has_all_ports:
+            cleaned = [a for a in cleaned if a != "-sC"]
+            if not any(a.startswith("-T") for a in cleaned):
+                cleaned.append("-T4")
+            if "--max-retries" not in cleaned:
+                cleaned.extend(["--max-retries", "1"])
+
+        # Always set --host-timeout so nmap emits partial results cleanly before subprocess kill
+        if "--host-timeout" not in cleaned:
+            cleaned.extend(["--host-timeout", "65s"])
+
+        cmd = self.resolve_binary(tools_root) + cleaned
+        if target and target not in cleaned:
+            cmd.append(target)
+        env = dict(os.environ)
+        if env_overrides:
+            env.update(env_overrides)
+        return cmd, env
+
     def parse_output(
         self,
         *,
@@ -184,6 +233,46 @@ class NetExecAdapter(ToolAdapter):
 
     PWNED_RE = re.compile(r"\(Pwn3d!\)|\[\+\]\s+.*?(?:READ|WRITE|ADMIN)", re.IGNORECASE)
     SIGNING_OFF_RE = re.compile(r"signing:False", re.IGNORECASE)
+    VALID_PROTOS = frozenset({"smb", "ssh", "rdp", "winrm", "ldap", "ftp", "vnc", "nfs", "mssql", "psql", "wmi"})
+
+    def build_command(
+        self,
+        target: str,
+        args: list[str],
+        *,
+        tools_root=None,
+        env_overrides=None,
+    ) -> tuple[list[str], dict[str, str]]:
+        """NetExec requires `nxc <protocol> <target> [flags]` and does not accept `--no-pass`."""
+        import os
+
+        raw = list(args)
+        proto = "smb"
+        if raw and raw[0].lower() in self.VALID_PROTOS:
+            proto = raw.pop(0).lower()
+
+        cleaned: list[str] = []
+        had_no_pass = False
+        for a in raw:
+            if a == "--no-pass":
+                had_no_pass = True
+                continue
+            if a == target:
+                continue
+            cleaned.append(a)
+
+        # For SMB anonymous/null session check, translate --no-pass -> -u "" -p ""
+        if proto == "smb" and had_no_pass and "-u" not in cleaned:
+            cleaned.extend(["-u", "", "-p", ""])
+
+        cmd = self.resolve_binary(tools_root) + [proto]
+        if target:
+            cmd.append(target)
+        cmd.extend(cleaned)
+        env = dict(os.environ)
+        if env_overrides:
+            env.update(env_overrides)
+        return cmd, env
 
     def parse_output(
         self,
