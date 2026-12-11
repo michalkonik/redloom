@@ -311,7 +311,7 @@ class OperatorChatAgent:
         event_logger: EventLogger | None = None,
         on_ui_event: EventCallback | None = None,
         custom_executor: ToolExecutorFn | None = None,
-        max_iterations: int = 6,
+        max_iterations: int = 10,
     ) -> None:
         self.config = config
         self.router = router
@@ -988,23 +988,72 @@ class OperatorChatAgent:
             if target.startswith("https://") and "testssl" in available_tools:
                 candidates.append(("testssl", target, ["--fast", "--protocols"], "Audit TLS protocol and certificate posture."))
         else:
-            # IP / LAN device / hostname investigation chain
-            candidates.append(("device_identity", host_only, [], "Gather passive ARP MAC, reverse DNS, mDNS, and ICMP reachability."))
+            # IP / LAN device / hostname multi-tool investigation chain
+            candidates.append(("device_identity", host_only, [], "Gather passive ARP MAC, reverse DNS, mDNS, and ICMP TTL OS hints."))
             if "nmap" in available_tools:
-                candidates.append(("nmap", host_only, ["-sV", "-sC", "-Pn", "--top-ports", "200"], "Scan top 200 TCP ports with service/version & default NSE scripts."))
+                candidates.append(
+                    ("nmap", host_only, ["-sV", "-sC", "-Pn", "-T4", "--top-ports", "1000"], "Scan top 1000 TCP ports with service/version & default NSE scripts.")
+                )
 
-            # Adaptive pivoting based on discovered open ports!
-            for port in sorted(set(open_ports)):
+            # Adaptive pivoting immediately on discovered open ports!
+            unique_ports = sorted(set(open_ports))
+            for port in unique_ports:
                 if port in HTTP_PORTS:
                     scheme = "https" if port in TLS_PORTS else "http"
                     url = f"{scheme}://{host_only}" if port in (80, 443) else f"{scheme}://{host_only}:{port}"
                     candidates.append(("http_probe", url, ["--mode", "recon"], f"Probe discovered web service on {url}."))
                     if "nuclei" in available_tools:
-                        candidates.append(("nuclei", url, ["-tags", "misconfiguration,exposure,router,iot,cve", "-jsonl", "-silent"], f"Scan discovered web/IoT interface {url} for known exposures."))
+                        candidates.append(("nuclei", url, ["-tags", "misconfiguration,exposure,router,iot,default-login,cve", "-jsonl", "-silent"], f"Scan discovered web/IoT interface {url} for known CVEs and exposures."))
                     if port in TLS_PORTS and "testssl" in available_tools:
                         candidates.append(("testssl", f"{host_only}:{port}", ["--fast", "--protocols"], f"Audit TLS posture on {host_only}:{port}."))
-                elif port in SMB_PORTS and "netexec" in available_tools:
-                    candidates.append(("netexec", host_only, ["smb", "--shares"], "Enumerate SMB signing posture and accessible shares."))
+                elif port == 22:
+                    if "nuclei" in available_tools:
+                        candidates.append(("nuclei", f"{host_only}:22", ["-tags", "network,ssh,cve,misconfig", "-jsonl", "-silent"], "Run Nuclei network/SSH CVE & misconfiguration templates against port 22."))
+                    if "netexec" in available_tools:
+                        candidates.append(("netexec", host_only, ["ssh"], "Enumerate SSH service banner and authentication posture via NetExec."))
+                elif port in SMB_PORTS:
+                    if "netexec" in available_tools:
+                        candidates.append(("netexec", host_only, ["smb", "-u", "", "-p", "", "--shares"], "Enumerate SMB signing posture and anonymous shares via NetExec."))
+                    if "smbmap" in available_tools:
+                        candidates.append(("smbmap", host_only, ["-H", host_only], "Check SMB share permissions with smbmap."))
+                elif port == 21 and "netexec" in available_tools:
+                    candidates.append(("netexec", host_only, ["ftp"], "Enumerate FTP banner and anonymous access via NetExec."))
+                elif port == 3389 and "netexec" in available_tools:
+                    candidates.append(("netexec", host_only, ["rdp"], "Enumerate RDP security posture via NetExec."))
+                elif port in (5985, 5986) and "netexec" in available_tools:
+                    candidates.append(("netexec", host_only, ["winrm"], "Enumerate WinRM service posture via NetExec."))
+                elif "nuclei" in available_tools:
+                    candidates.append(("nuclei", f"{host_only}:{port}", ["-tags", "network,cve,exposure", "-jsonl", "-silent"], f"Run Nuclei network templates against discovered port {port}."))
+
+            # Secondary breadth: multi-port web discovery, targeted UDP LAN/IoT scan, and targeted NSE vuln/banner scripts
+            if "httpx" in available_tools:
+                candidates.append(
+                    (
+                        "httpx",
+                        host_only,
+                        ["-p", "80,443,8000,8080,8443,3000,5000,8888,9000,9090", "-title", "-tech-detect", "-status-code", "-server", "-silent"],
+                        "Probe common HTTP/HTTPS admin & service ports on target host.",
+                    )
+                )
+            if "nmap" in available_tools:
+                candidates.append(
+                    (
+                        "nmap",
+                        host_only,
+                        ["-sU", "-Pn", "-T4", "--max-retries", "1", "-p", "53,67,68,69,123,137,161,500,1900,5353"],
+                        "Scan key LAN/IoT UDP services (DNS, DHCP, NTP, NetBIOS, SNMP, UPnP, mDNS).",
+                    )
+                )
+                if unique_ports:
+                    port_csv = ",".join(str(p) for p in unique_ports[:25])
+                    candidates.append(
+                        (
+                            "nmap",
+                            host_only,
+                            ["-p", port_csv, "-sV", "--script", "vuln,banner,auth", "-Pn"],
+                            f"Run targeted NSE vuln/banner/auth scripts against discovered open port(s): {port_csv}.",
+                        )
+                    )
 
         for tool, tgt, args, rationale in candidates:
             if self._call_key(tool, tgt, args) not in seen_calls:
@@ -1041,6 +1090,7 @@ class OperatorChatAgent:
                 "discovered_endpoints": r.discovered_endpoints[:10],
                 "candidate_findings": r.candidate_findings[:10],
                 "stdout_excerpt": r.stdout_excerpt[:1200],
+                "stderr_excerpt": r.stderr_excerpt[:400],
                 "error_kind": r.error_kind,
             }
             for r in tool_runs
@@ -1049,11 +1099,14 @@ class OperatorChatAgent:
             "You are Bounties Hunter, an active, methodical local penetration testing and security assessment agent.\n"
             "CRITICAL RULES:\n"
             "1. NEVER answer with a generic textbook explanation when you have tools that can inspect or test the target!\n"
-            "2. On every step, think about what is still unknown, pick the single most informative available tool from AVAILABLE_TOOLS, and return action='call_tool'.\n"
-            "3. Adapt iteratively to previous tool outputs: e.g. after device_identity and nmap discover open ports (HTTP/HTTPS, SMB, SSH, TLS, etc.), pivot to http_probe, httpx, nuclei, testssl, or netexec against those exact discovered services.\n"
-            "4. Never repeat an identical (tool, target, args) call that already ran in OBSERVATIONS.\n"
-            "5. Choose action='final_answer' ONLY when you have run all relevant tools for the operator's request (or the operator asked a pure host/config question that needs no tools) and include a detailed, evidence-backed final_report.\n"
-            "6. Output STRICT JSON matching the AgentStep schema."
+            "2. DIVERSIFY across all relevant installed open-source tools in AVAILABLE_TOOLS — do NOT just run repeated nmap scans! "
+            "For a LAN device/IP, combine: device_identity (ARP/DNS/mDNS/TTL), nmap (fast TCP top-1000 + targeted UDP 53,67,68,69,123,137,161,500,1900,5353 + targeted NSE vuln/banner on open ports), "
+            "httpx (multi-port web discovery), nuclei (network/SSH/HTTP/IoT CVE & misconfig templates), netexec (ssh/smb/ftp/rdp/winrm — note: NEVER pass --no-pass to netexec ssh), smbmap, testssl, and http_probe.\n"
+            "3. NEVER combine nmap -p- with -sU or --top-ports (they conflict or timeout). Prefer targeted port lists or --top-ports 1000 with -T4.\n"
+            "4. Adapt iteratively to previous tool outputs and stderr_excerpt: if a tool fails with SYNTAX_ERR, fix the flags or pivot to another tool.\n"
+            "5. Never repeat an identical (tool, target, args) call that already ran in OBSERVATIONS.\n"
+            "6. Choose action='final_answer' ONLY when you have thoroughly assessed the target across multiple relevant tools and include a detailed, evidence-backed final_report.\n"
+            "7. Output STRICT JSON matching the AgentStep schema."
         )
         user_payload = {
             "operator_request": message,
