@@ -95,6 +95,7 @@ class ResourceGuard:
         self._running = False
         self._single_model_locked_until: float = 0.0
         self._single_model_active: bool = False
+        self._last_red_log_mono: float = 0.0
 
     @property
     def last_snapshot(self) -> MemorySnapshot:
@@ -317,7 +318,9 @@ class ResourceGuard:
                     details={"killed_child": killed_info, **snap.to_dict()},
                 )
 
-        if self._event_logger:
+        now_mono = time.monotonic()
+        if self._event_logger and (now_mono - self._last_red_log_mono >= 60.0 or killed_info != "none"):
+            self._last_red_log_mono = now_mono
             self._event_logger.critical(
                 EventCategory.RAM,
                 "RAM_RED_OOM_PAUSE",

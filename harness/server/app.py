@@ -175,6 +175,9 @@ class HarnessRuntime:
             router=self.router,
             resource_guard=self.resource_guard,
             tools_root=self.runtime_dir,
+            event_logger=self.event_logger,
+            on_ui_event=self.hub.broadcast,
+            custom_executor=custom_executor,
         )
         self.custom_executor = custom_executor
         self.missions: dict[str, MissionOrchestrator] = {}
@@ -435,7 +438,12 @@ def create_app(
                 "tries_count": len(active_orch.store.list_tries(active_orch.mission_id)),
             }
 
-        turn = await rt.chat_agent.handle_message(req.message, active_mission=active_info)
+        turn = await rt.chat_agent.handle_message(
+            req.message,
+            active_mission=active_info,
+            autonomy_mode=req.autonomy_mode,
+            extra_allowlist=req.extra_allowlist,
+        )
         started_mission_id: str | None = None
 
         if turn.should_start_mission and turn.detected_target:
@@ -465,7 +473,14 @@ def create_app(
             "detected_target": turn.detected_target,
             "mission_id": started_mission_id or req.mission_id,
             "started_mission": bool(started_mission_id),
+            "tool_runs": turn.tool_runs,
+            "findings": turn.findings,
         }
+
+    @app.post("/api/chat/stop")
+    async def stop_chat_agent():
+        rt.chat_agent.stop()
+        return {"status": "STOPPING"}
 
     # --- Missions & Live Orchestrator Controls ---
     @app.get("/api/missions")
