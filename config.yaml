@@ -51,14 +51,14 @@ runner:
 
 resource_guard:
   poll_interval_s: 5.0
-  green_min_available_gb: 12.0
-  yellow_min_available_gb: 8.0
-  orange_min_available_gb: 5.0
-  yellow_used_pct: 80.0
-  orange_used_pct: 88.0
-  red_used_pct: 93.0
+  green_min_available_gb: 4.5
+  yellow_min_available_gb: 2.5
+  orange_min_available_gb: 0.45
+  yellow_used_pct: 92.0
+  orange_used_pct: 96.5
+  red_used_pct: 99.4
   sigterm_grace_s: 5.0
   green_max_concurrency: 2
   yellow_max_concurrency: 1
   recovery_cooldown_s: 120.0
-  recovery_hysteresis_gb: 4.0
+  recovery_hysteresis_gb: 2.0

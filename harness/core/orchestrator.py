@@ -286,6 +286,26 @@ class MissionOrchestrator:
         )
         self._pause_event.set()
 
+    @staticmethod
+    def _top_ram_processes_summary(limit: int = 3) -> str:
+        try:
+            import psutil
+
+            procs: list[tuple[float, str]] = []
+            for p in psutil.process_iter(["name", "memory_info"]):
+                try:
+                    mi = p.info.get("memory_info")
+                    if mi and mi.rss > 0:
+                        procs.append((mi.rss / (1024.0 ** 3), str(p.info.get("name") or "?")))
+                except (psutil.NoSuchProcess, psutil.AccessDenied):
+                    continue
+            procs.sort(key=lambda x: x[0], reverse=True)
+            if procs:
+                return ", ".join(f"{name} ({gb:.1f} GB)" for gb, name in procs[:limit])
+        except Exception:
+            pass
+        return "external host workload"
+
     def set_autonomy_mode(self, mode: AutonomyMode) -> list[int]:
         return self.gate.set_mode(mode)
 
@@ -345,6 +365,7 @@ class MissionOrchestrator:
 
     async def _run_loop(self, *, max_steps: int | None, max_seconds: float) -> dict[str, Any]:
         steps_executed = 0
+        waiting_for_ram = False
 
         while not self._stop_requested:
             # Wait if paused (operator pause or PAUSED_LOW_RAM)
@@ -361,12 +382,31 @@ class MissionOrchestrator:
             # Pre-step ResourceGuard check
             snap = await self.resource_guard.check_and_enforce()
             if snap.state == ResourceState.RED:
-                await self._set_activity(
-                    "WAITING_RAM",
-                    f"Host RAM low ({snap.available_gb:.1f} GB free / {snap.used_pct:.0f}% used) — waiting for RAM to recover...",
+                threshold_gb = self.config.resource_guard.orange_min_available_gb
+                threshold_pct = self.config.resource_guard.red_used_pct
+                top_procs = self._top_ram_processes_summary()
+                reason = (
+                    f"Paused (WAITING_RAM): Host available RAM is {snap.available_gb:.2f} / {snap.total_gb:.1f} GB "
+                    f"({snap.used_pct:.1f}% used), below safety floor ({threshold_gb:.2f} GB free / {threshold_pct:.1f}% max). "
+                    f"Top memory holders: {top_procs}. "
+                    f"Will auto-resume automatically once RAM recovers (or switch to a lighter model in the Models tab)."
                 )
+                await self._set_activity("WAITING_RAM", reason)
+                if not waiting_for_ram:
+                    waiting_for_ram = True
+                    self.store.add_chat_message(self.mission_id, "system", reason)
+                    await self._emit_ui("chat", {"role": "system", "content": reason})
                 await asyncio.sleep(5.0)
                 continue
+
+            if waiting_for_ram:
+                waiting_for_ram = False
+                resume_msg = (
+                    f"Host RAM recovered ({snap.available_gb:.2f} / {snap.total_gb:.1f} GB free, {snap.state.value}). "
+                    f"Resuming mission automatically."
+                )
+                self.store.add_chat_message(self.mission_id, "system", resume_msg)
+                await self._emit_ui("chat", {"role": "system", "content": resume_msg})
 
             # 2. SELECT HYPOTHESIS
             hyp = self.planner.select_next_hypothesis(self.mission_id, skip_blocked=True)

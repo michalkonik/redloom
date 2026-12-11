@@ -271,6 +271,9 @@ function updateActivityBar(act) {
   } else if (phase === "AWAITING_APPROVAL") {
     visual = "waiting";
     badgeClass = "badge-YELLOW";
+  } else if (phase === "WAITING_RAM") {
+    visual = "error";
+    badgeClass = "badge-RED";
   } else if (phase === "PAUSED") {
     visual = "paused";
     badgeClass = "badge-info";
@@ -878,6 +881,9 @@ function connectWS() {
       const detail = `Running ${p.tool} against ${p.target} (${p.elapsed_s}s elapsed)...`;
       updateActivityBar({ phase: "EXECUTING_TOOL", status: "RUNNING", detail });
       if (p.tool) setArchToolState(p.tool, { status: "RUNNING", active_detail: detail, last_target: p.target || "" });
+    }
+    if (msg.type === "chat" && p.role === "system" && p.content) {
+      appendChat("system", p.content);
     }
     if (msg.type === "mode_changed") setMode(p.autonomy_mode, false);
     if (msg.type === "target_detected" && p.target) {
