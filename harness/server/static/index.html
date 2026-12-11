@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Bounties Hunter — Local Security Assessment Harness</title>
-  <link rel="stylesheet" href="/static/styles.css" />
+  <link rel="stylesheet" href="/static/styles.css?v=3" />
 </head>
 <body>
   <header class="topbar">
@@ -41,8 +41,11 @@
     <section class="chat-pane">
       <div class="mission-controls">
         <div class="row">
-          <input id="target-input" placeholder="Target (e.g. http://127.0.0.1:8081 or 192.168.1.1)" style="flex:1; min-width:220px;" />
-          <input id="allowlist-cidrs" placeholder="Allowlist CIDRs/hosts (comma-sep)" style="flex:1; min-width:180px;" />
+          <div class="row" style="flex:1; min-width:240px;">
+            <span style="font-size:12px; color:var(--muted);">Session Target:</span>
+            <span id="detected-target-pill" class="badge badge-muted">Auto-detected from chat</span>
+          </div>
+          <input id="allowlist-cidrs" placeholder="Optional extra allowlist CIDRs/hosts" style="width:240px;" />
           <div class="mode-slider" id="mode-slider">
             <button data-mode="interactive" onclick="setMode('interactive')">interactive</button>
             <button data-mode="semi-autonomous" class="active" onclick="setMode('semi-autonomous')">semi-autonomous</button>
@@ -50,11 +53,12 @@
           </div>
         </div>
         <div class="row">
+          <button onclick="applyTemplate('What tools, host hardware, network interfaces, and permissions do you currently have?')">Ask Host &amp; Tools</button>
+          <button onclick="applyTemplate('List all devices on the current WiFi/LAN network so I can choose a target.')">Discover LAN Devices</button>
           <button onclick="applyTemplate('/pen-test-app ')">App</button>
-          <button onclick="applyTemplate('/pen-test-network-and-router ')">Network/Router</button>
-          <button onclick="applyTemplate('/pen-test-wifi-network ')">WiFi</button>
+          <button onclick="applyTemplate('/pen-test-network-and-router ')">Router</button>
           <button onclick="applyTemplate('/pen-test-device ')">Device</button>
-          <button onclick="applyTemplate('/pen-test-social-media-account ')">Social Account</button>
+          <button onclick="applyTemplate('/pen-test-social-media-account ')">Social</button>
           <span style="flex:1"></span>
           <button id="btn-pause" disabled onclick="controlMission('pause')">Pause</button>
           <button id="btn-resume" disabled onclick="controlMission('resume')">Resume</button>
@@ -77,12 +81,12 @@
       </div>
 
       <div id="chat-stream" class="chat-stream">
-        <div class="msg system"><div class="msg-meta"><span>SYSTEM</span></div><div>Enter your target, scope allowlist, autonomy mode, and objective below to start a local security assessment mission. All LLM calls stay strictly on local llama-swap.</div></div>
+        <div class="msg system"><div class="msg-meta"><span>SYSTEM</span></div><div>Ask anything about this host, installed tools, configuration, local network, or limitations — or describe a target directly in chat to start an assessment. The session target will be highlighted automatically.</div></div>
       </div>
 
       <div class="chat-input-bar">
-        <input id="prompt-input" style="flex:1;" placeholder="Describe what must be assessed (or type a mid-run steering hint)..." onkeydown="if(event.key==='Enter') sendPromptOrSteer()" />
-        <button id="btn-send" class="primary" onclick="sendPromptOrSteer()">Send / Start</button>
+        <input id="prompt-input" style="flex:1;" placeholder="Ask a question, discover devices on your network, or name a target to assess..." onkeydown="if(event.key==='Enter') sendPromptOrSteer()" />
+        <button id="btn-send" class="primary" onclick="sendPromptOrSteer()">Send</button>
       </div>
     </section>
 
@@ -173,6 +177,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js"></script>
+  <script src="/static/app.js?v=3"></script>
 </body>
 </html>
