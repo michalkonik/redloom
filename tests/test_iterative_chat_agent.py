@@ -265,6 +265,11 @@ async def test_chat_api_returns_tool_runs_and_stop_endpoint_works(tmp_path: Path
 
 def test_nmap_and_netexec_command_sanitization() -> None:
     from harness.adapters.network import NetExecAdapter, NmapAdapter
+    from harness.core.chat_agent import extract_target_from_text
+
+    # Email addresses must NOT be misparsed as network target domains
+    tgt, _, _, _ = extract_target_from_text("Check my account alice@gmail.com on this app")
+    assert tgt == ""
 
     nmap = NmapAdapter()
     # Conflicting -p- + -sU + --top-ports 100 must be sanitized and bounded by --host-timeout

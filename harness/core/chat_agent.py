@@ -198,6 +198,9 @@ class ChatTurnResult:
     metadata: dict[str, Any] = field(default_factory=dict)
 
 
+EMAIL_RE = re.compile(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b")
+
+
 def extract_target_from_text(text: str) -> tuple[str, list[str], list[str], list[str]]:
     """Extract (primary_target, cidrs, hosts, urls) from a natural-language operator prompt."""
     urls = [u.rstrip(".,;:)") for u in URL_RE.findall(text)]
@@ -210,7 +213,9 @@ def extract_target_from_text(text: str) -> tuple[str, list[str], list[str], list
                 ips.append(ip)
         except ValueError:
             pass
-    domains = [d for d in DOMAIN_RE.findall(text) if not any(d in u for u in urls)]
+    # Strip email addresses before domain matching so user@gmail.com is not mistaken for a network target
+    text_no_emails = EMAIL_RE.sub("", text)
+    domains = [d for d in DOMAIN_RE.findall(text_no_emails) if not any(d in u for u in urls)]
 
     if urls:
         return urls[0], cidrs, ips + domains, urls
