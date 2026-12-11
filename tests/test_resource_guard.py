@@ -69,3 +69,30 @@ async def test_resource_guard_transitions_green_yellow_orange_red() -> None:
     assert "strix" in paused_events[-1][1]
     assert guard.can_launch_tool("nmap", snap)[0] is False
     assert alerts[-1] == "RED"
+
+
+@pytest.mark.asyncio
+async def test_resource_guard_debounces_repeated_red_alerts_and_avoids_idle_critical_spam(tmp_path) -> None:
+    from harness.core.event_log import EventLogger
+
+    ev_log = EventLogger(tmp_path / "events.jsonl")
+    alerts: list[str] = []
+    # Idle server (no active mission / no on_emergency_pause, no tracked children)
+    guard = ResourceGuard(
+        ResourceGuardConfig(),
+        memory_reader=lambda: (60.0, 1.4, 97.7),
+        on_alert=lambda level, payload: alerts.append(level),
+        event_logger=ev_log,
+    )
+
+    # Simulate 5 consecutive 5-second polls while RAM stays RED
+    for _ in range(5):
+        await guard.check_and_enforce()
+
+    # Must alert only ONCE (state transition), not 5 times!
+    assert alerts == ["RED"]
+    events = ev_log.read_events(limit=20)
+    assert len(events) == 1
+    # Idle external RAM pressure logs WARNING (not false CRITICAL "pausing mission")
+    assert events[0]["severity"] == "WARNING"
+    assert events[0]["event_code"] == "RAM_RED_EXTERNAL_PRESSURE"

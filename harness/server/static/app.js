@@ -714,7 +714,10 @@ function connectWS() {
       refreshMission();
     }
     if (msg.type === "event_log" && (p.severity === "ERROR" || p.severity === "CRITICAL")) {
-      appendChat("error", `[${p.severity} ${p.event_code}] ${p.message}`);
+      // Avoid duplicating RAM_RED_OOM_PAUSE / RAM_ORANGE_PRESSURE already handled by resource_alert
+      if (!String(p.event_code || "").startsWith("RAM_")) {
+        appendChat("error", `[${p.severity} ${p.event_code}] ${p.message}`);
+      }
       loadEvents();
     }
   };
