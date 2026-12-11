@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# kali-run: execute a security assessment tool inside cybersec-kali with cgroup OOM caps.
+# Enforces --memory and --pids-limit so a runaway scanner never threatens host RAM or llama-swap.
+set -euo pipefail
+
+IMG="${KALI_IMAGE:-cybersec-kali}"
+MEM_LIMIT="${KALI_MEM_LIMIT:-4g}"
+PIDS_LIMIT="${KALI_PIDS_LIMIT:-256}"
+TOOLS_DIR="${TOOLS_DIR:-$HOME/.tools}"
+
+docker image inspect "$IMG" >/dev/null 2>&1 || {
+  echo "Image '$IMG' not found. Build first:" >&2
+  echo "  docker build -t $IMG -f docker/cybersec-kali/Dockerfile docker/cybersec-kali/" >&2
+  exit 1
+}
+
+ARGS=(
+  --rm
+  --memory "$MEM_LIMIT"
+  --memory-swap "$MEM_LIMIT"
+  --pids-limit "$PIDS_LIMIT"
+  --network host
+  --cap-add NET_RAW
+  --cap-add NET_ADMIN
+  -v "$TOOLS_DIR:/tools"
+  -w /tools
+)
+
+case "${1:-}" in
+  bash|sh) ARGS+=(-it) ;;
+esac
+
+exec docker run "${ARGS[@]}" "$IMG" "$@"
