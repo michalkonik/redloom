@@ -1,0 +1,277 @@
+"""Web, API, Nuclei, SQLi, XSS, CMDi, and native HTTP diff probe adapters."""
+
+from __future__ import annotations
+
+import json
+import re
+from typing import Any
+
+from harness.adapters.base import ToolAdapter
+from harness.models import RiskLevel, StructuredToolResult
+
+
+class NucleiAdapter(ToolAdapter):
+    name = "nuclei"
+    layer = "web_cve"
+    default_risk = RiskLevel.LOW
+    binary_name = "nuclei"
+
+    TEXT_MATCH_RE = re.compile(r"^\[(?P<tid>[^\]]+)\]\s+\[(?P<proto>[^\]]+)\]\s+\[(?P<sev>[^\]]+)\]\s+(?P<matched>.+)$")
+
+    def to_stealth_args(self, args: list[str]) -> list[str]:
+        return ["-rl", "5", "-c", "2", *args]
+
+    def parse_output(
+        self,
+        *,
+        target: str,
+        args: list[str],
+        exit_code: int,
+        duration_s: float,
+        stdout: str,
+        stderr: str,
+        timed_out: bool = False,
+    ) -> StructuredToolResult:
+        err_kind = self.classify_error(exit_code, stdout, stderr, timed_out=timed_out)
+        candidates: list[dict[str, Any]] = []
+        endpoints: list[str] = []
+
+        for raw_line in stdout.splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            # Prefer JSONL output (-jsonl)
+            if line.startswith("{"):
+                try:
+                    obj = json.loads(line)
+                    info = obj.get("info") or {}
+                    tid = str(obj.get("template-id", obj.get("templateID", "nuclei-match")))
+                    sev = str(info.get("severity", "medium")).upper()
+                    matched = str(obj.get("matched-at", target))
+                    endpoints.append(matched)
+                    cve_match = re.search(r"CVE-\d{4}-\d{4,7}", tid + " " + json.dumps(info), re.IGNORECASE)
+                    candidates.append(
+                        {
+                            "verifier_type": "cve_kev_match",
+                            "title": str(info.get("name", tid)),
+                            "severity": sev if sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO") else "MEDIUM",
+                            "cve_cwe": cve_match.group(0).upper() if cve_match else tid,
+                            "affected_asset": matched,
+                            "proof_summary": f"Nuclei template '{tid}' matched deterministically at {matched}.",
+                            "template_id": tid,
+                        }
+                    )
+                    continue
+                except json.JSONDecodeError:
+                    pass
+
+            m = self.TEXT_MATCH_RE.match(line)
+            if m:
+                tid = m.group("tid")
+                sev = m.group("sev").upper()
+                matched = m.group("matched").strip()
+                endpoints.append(matched)
+                cve_match = re.search(r"CVE-\d{4}-\d{4,7}", tid, re.IGNORECASE)
+                candidates.append(
+                    {
+                        "verifier_type": "cve_kev_match",
+                        "title": f"Nuclei match: {tid}",
+                        "severity": sev if sev in ("CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO") else "MEDIUM",
+                        "cve_cwe": cve_match.group(0).upper() if cve_match else tid,
+                        "affected_asset": matched,
+                        "proof_summary": f"Nuclei template '{tid}' matched at {matched}.",
+                        "template_id": tid,
+                    }
+                )
+
+        return StructuredToolResult(
+            tool_name=self.name,
+            target=target,
+            args=args,
+            exit_code=exit_code,
+            duration_s=duration_s,
+            raw_stdout=stdout,
+            raw_stderr=stderr,
+            discovered_endpoints=sorted(set(endpoints)),
+            candidate_findings=candidates,
+            signals={"matches": len(candidates)},
+            error_kind=err_kind,
+            summary_text=f"nuclei produced {len(candidates)} match(es) on {target} in {duration_s:.1f}s.",
+        )
+
+
+class ReconWebAdapter(ToolAdapter):
+    name = "httpx"
+    aliases = ("subfinder", "katana", "whatweb", "wafw00f", "ffuf", "arjun")
+    layer = "web_recon"
+    default_risk = RiskLevel.LOW
+    binary_name = "httpx"
+
+    URL_RE = re.compile(r"https?://[^\s\]\"'<>]+")
+    PARAM_RE = re.compile(r"[?&]([a-zA-Z0-9_\-]{1,40})=")
+
+    def to_stealth_args(self, args: list[str]) -> list[str]:
+        return ["-rl", "3", *args]
+
+    def parse_output(
+        self,
+        *,
+        target: str,
+        args: list[str],
+        exit_code: int,
+        duration_s: float,
+        stdout: str,
+        stderr: str,
+        timed_out: bool = False,
+    ) -> StructuredToolResult:
+        err_kind = self.classify_error(exit_code, stdout, stderr, timed_out=timed_out)
+        urls = sorted(set(self.URL_RE.findall(stdout)))
+        params = sorted(set(self.PARAM_RE.findall(stdout)))
+        assets: list[dict[str, Any]] = []
+        for u in urls[:50]:
+            assets.append({"type": "web_endpoint", "identifier": u, "ports": [], "tech_stack": []})
+        return StructuredToolResult(
+            tool_name=self.name,
+            target=target,
+            args=args,
+            exit_code=exit_code,
+            duration_s=duration_s,
+            raw_stdout=stdout,
+            raw_stderr=stderr,
+            discovered_assets=assets,
+            discovered_endpoints=urls,
+            discovered_params=params,
+            signals={"urls_found": len(urls), "params_found": len(params)},
+            error_kind=err_kind,
+            summary_text=f"{self.name} discovered {len(urls)} endpoint(s) and {len(params)} parameter(s).",
+        )
+
+
+class SqlmapAdapter(ToolAdapter):
+    name = "sqlmap"
+    layer = "web_sqli"
+    default_risk = RiskLevel.INTRUSIVE
+    binary_name = "sqlmap"
+
+    PARAM_VULN_RE = re.compile(r"Parameter:\s+([^\s]+)\s+\(([^)]+)\).*?(?:is vulnerable|Type:)", re.IGNORECASE | re.DOTALL)
+    BANNER_RE = re.compile(r"(?:back-end DBMS|banner):\s*['\"]?([^\r\n'\"]+)", re.IGNORECASE)
+
+    def to_stealth_args(self, args: list[str]) -> list[str]:
+        return ["--delay=2", "--threads=1", *args]
+
+    def parse_output(
+        self,
+        *,
+        target: str,
+        args: list[str],
+        exit_code: int,
+        duration_s: float,
+        stdout: str,
+        stderr: str,
+        timed_out: bool = False,
+    ) -> StructuredToolResult:
+        err_kind = self.classify_error(exit_code, stdout, stderr, timed_out=timed_out)
+        candidates: list[dict[str, Any]] = []
+        injectable = (
+            "is vulnerable" in stdout.lower()
+            or "sqlmap identified the following injection point" in stdout.lower()
+        )
+        banner_m = self.BANNER_RE.search(stdout)
+        dbms_banner = banner_m.group(1).strip() if banner_m else ""
+        param_m = self.PARAM_VULN_RE.search(stdout)
+        param_name = param_m.group(1) if param_m else "unknown"
+
+        if injectable:
+            candidates.append(
+                {
+                    "verifier_type": "sqli_data_read",
+                    "title": f"Confirmed SQL Injection on parameter '{param_name}'",
+                    "severity": "CRITICAL",
+                    "cve_cwe": "CWE-89",
+                    "affected_asset": target,
+                    "parameter": param_name,
+                    "dbms_banner": dbms_banner,
+                    "proof_summary": (
+                        f"sqlmap deterministically confirmed SQLi on '{param_name}' at {target}"
+                        + (f" (DBMS: {dbms_banner})" if dbms_banner else "")
+                    ),
+                }
+            )
+        return StructuredToolResult(
+            tool_name=self.name,
+            target=target,
+            args=args,
+            exit_code=exit_code,
+            duration_s=duration_s,
+            raw_stdout=stdout,
+            raw_stderr=stderr,
+            discovered_params=[param_name] if injectable else [],
+            candidate_findings=candidates,
+            signals={"injectable": injectable, "dbms_banner": dbms_banner},
+            error_kind=err_kind,
+            summary_text=f"sqlmap injectable={injectable} dbms='{dbms_banner}' on {target}.",
+        )
+
+
+class HttpProbeAdapter(ToolAdapter):
+    """Built-in safe Python HTTP probe adapter (works natively without external binaries).
+
+    Supports deterministic recon, auth-bypass diffing, IDOR verification, and safe read-only SQLi probes
+    for local lab testing and fast HTTP verification.
+    """
+
+    name = "http_probe"
+    aliases = ("dalfox", "commix", "schemathesis", "jwt_tool", "mitmproxy")
+    layer = "web_probe"
+    default_risk = RiskLevel.LOW
+    binary_name = "python3"
+
+    def parse_output(
+        self,
+        *,
+        target: str,
+        args: list[str],
+        exit_code: int,
+        duration_s: float,
+        stdout: str,
+        stderr: str,
+        timed_out: bool = False,
+    ) -> StructuredToolResult:
+        err_kind = self.classify_error(exit_code, stdout, stderr, timed_out=timed_out)
+        endpoints: list[str] = []
+        params: list[str] = []
+        assets: list[dict[str, Any]] = []
+        candidates: list[dict[str, Any]] = []
+        signals: dict[str, Any] = {}
+
+        try:
+            data = json.loads(stdout)
+            if isinstance(data, dict):
+                endpoints = list(data.get("endpoints") or [])
+                params = list(data.get("params") or [])
+                assets = list(data.get("assets") or [])
+                candidates = list(data.get("candidate_findings") or [])
+                signals = dict(data.get("signals") or {})
+                if data.get("status_code") == 429:
+                    err_kind = "RATE_LIMITED"
+                elif data.get("status_code") in (401, 403) and not candidates:
+                    err_kind = "AUTH_REQUIRED"
+        except json.JSONDecodeError:
+            pass
+
+        return StructuredToolResult(
+            tool_name=self.name,
+            target=target,
+            args=args,
+            exit_code=exit_code,
+            duration_s=duration_s,
+            raw_stdout=stdout,
+            raw_stderr=stderr,
+            discovered_assets=assets,
+            discovered_endpoints=endpoints,
+            discovered_params=params,
+            candidate_findings=candidates,
+            signals=signals,
+            error_kind=err_kind,
+            summary_text=f"http_probe on {target}: {len(endpoints)} endpoint(s), {len(candidates)} candidate finding(s).",
+        )

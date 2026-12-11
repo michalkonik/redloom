@@ -1,0 +1,84 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://local.bounties-hunter/schemas/allowlist.schema.json",
+  "title": "Security Assessment Target Scope Allowlist",
+  "type": "object",
+  "required": ["mission_id", "owner_type", "non_destructive_only"],
+  "properties": {
+    "mission_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "owner_type": {
+      "type": "string",
+      "enum": ["own_environment", "authorized_third_party"]
+    },
+    "written_authorization_ref": {
+      "type": "string",
+      "description": "Required when owner_type is authorized_third_party."
+    },
+    "non_destructive_only": {
+      "type": "boolean",
+      "const": true
+    },
+    "cidrs": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": []
+    },
+    "hosts": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": []
+    },
+    "domains": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": []
+    },
+    "urls": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": []
+    },
+    "ssids": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": []
+    },
+    "local_paths": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": []
+    },
+    "excluded_hosts": {
+      "type": "array",
+      "items": { "type": "string" },
+      "default": []
+    },
+    "max_rps": {
+      "type": "number",
+      "minimum": 0.1,
+      "maximum": 100.0,
+      "default": 5.0
+    },
+    "allow_intrusive": {
+      "type": "boolean",
+      "default": true
+    }
+  },
+  "allOf": [
+    {
+      "if": {
+        "properties": { "owner_type": { "const": "authorized_third_party" } }
+      },
+      "then": {
+        "required": ["written_authorization_ref"],
+        "properties": {
+          "written_authorization_ref": { "type": "string", "minLength": 3 }
+        }
+      }
+    }
+  ],
+  "additionalProperties": false
+}

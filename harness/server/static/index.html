@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Bounties Hunter — Local Security Assessment Harness</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <span>Bounties Hunter</span>
+      <span class="badge badge-info">127.0.0.1 LOCAL ONLY</span>
+      <span id="rg-badge" class="badge badge-GREEN">RAM: GREEN</span>
+    </div>
+    <div class="health-strip">
+      <span>Host RAM Free: <strong id="ram-free">-- GB</strong></span>
+      <span>Context RAM: <strong id="ctx-ram">0%</strong> (compacts: <strong id="compacts">0</strong>)</span>
+      <span>Mode: <strong id="active-mode">semi-autonomous</strong></span>
+      <button onclick="openOnboardingModal()">Setup Wizard</button>
+      <button onclick="selectTab('events')">Event Log</button>
+    </div>
+  </header>
+
+  <!-- Previous-Run Startup Diagnostics Banner -->
+  <section id="diag-banner" class="banner">
+    <div class="row" style="justify-content:space-between;">
+      <div>
+        <strong>Startup Diagnostics Alert:</strong>
+        <span id="diag-summary"></span>
+      </div>
+      <button onclick="document.getElementById('diag-banner').classList.remove('visible')">Dismiss</button>
+    </div>
+    <div id="diag-proposals"></div>
+  </section>
+
+  <main class="workspace">
+    <!-- Left: Main Chat & Autonomy Workspace -->
+    <section class="chat-pane">
+      <div class="mission-controls">
+        <div class="row">
+          <input id="target-input" placeholder="Target (e.g. http://127.0.0.1:8081 or 192.168.1.1)" style="flex:1; min-width:220px;" />
+          <input id="allowlist-cidrs" placeholder="Allowlist CIDRs/hosts (comma-sep)" style="flex:1; min-width:180px;" />
+          <div class="mode-slider" id="mode-slider">
+            <button data-mode="interactive" onclick="setMode('interactive')">interactive</button>
+            <button data-mode="semi-autonomous" class="active" onclick="setMode('semi-autonomous')">semi-autonomous</button>
+            <button data-mode="autonomous" onclick="setMode('autonomous')">autonomous</button>
+          </div>
+        </div>
+        <div class="row">
+          <button onclick="applyTemplate('/pen-test-app ')">App</button>
+          <button onclick="applyTemplate('/pen-test-network-and-router ')">Network/Router</button>
+          <button onclick="applyTemplate('/pen-test-wifi-network ')">WiFi</button>
+          <button onclick="applyTemplate('/pen-test-device ')">Device</button>
+          <button onclick="applyTemplate('/pen-test-social-media-account ')">Social Account</button>
+          <span style="flex:1"></span>
+          <button onclick="controlMission('pause')">Pause</button>
+          <button onclick="controlMission('resume')">Resume</button>
+          <button class="danger" onclick="controlMission('stop')">Stop</button>
+        </div>
+      </div>
+
+      <div id="chat-stream" class="chat-stream">
+        <div class="msg system">
+          <div class="msg-meta">SYSTEM</div>
+          Enter your target, scope allowlist, autonomy mode, and objective below to start a local security assessment mission. All LLM calls stay strictly on local llama-swap.
+        </div>
+      </div>
+
+      <div class="chat-input-bar">
+        <input id="prompt-input" style="flex:1;" placeholder="Describe what must be assessed (or type a mid-run steering hint)..." onkeydown="if(event.key==='Enter') sendPromptOrSteer()" />
+        <button class="primary" onclick="sendPromptOrSteer()">Send / Start</button>
+      </div>
+    </section>
+
+    <!-- Right: Live Side Panels -->
+    <aside class="side-pane">
+      <div class="tabs">
+        <button class="active" data-tab="models" onclick="selectTab('models')">Models</button>
+        <button data-tab="hypotheses" onclick="selectTab('hypotheses')">Hypotheses</button>
+        <button data-tab="tries" onclick="selectTab('tries')">Try Ledger</button>
+        <button data-tab="findings" onclick="selectTab('findings')">Findings</button>
+        <button data-tab="events" onclick="selectTab('events')">Event Log</button>
+      </div>
+      <div class="tab-content">
+        <div id="tab-models" class="tab-panel active">
+          <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+            <strong>Per-Role llama-swap Assignment</strong>
+            <button onclick="loadModels(true)">Refresh /v1/models</button>
+          </div>
+          <div id="model-roles-list"></div>
+        </div>
+
+        <div id="tab-hypotheses" class="tab-panel">
+          <table>
+            <thead><tr><th>#</th><th>Status</th><th>Prio</th><th>Hypothesis</th></tr></thead>
+            <tbody id="hypotheses-body"></tbody>
+          </table>
+        </div>
+
+        <div id="tab-tries" class="tab-panel">
+          <table>
+            <thead><tr><th>#</th><th>Tool</th><th>Outcome</th><th>IG</th><th>Ratchet</th><th>Lesson</th></tr></thead>
+            <tbody id="tries-body"></tbody>
+          </table>
+        </div>
+
+        <div id="tab-findings" class="tab-panel">
+          <div id="findings-list">No verified Tier A/B findings yet.</div>
+        </div>
+
+        <div id="tab-events" class="tab-panel">
+          <div class="row" style="margin-bottom:8px;">
+            <select id="event-sev-filter" onchange="loadEvents()">
+              <option value="">All Severities</option>
+              <option value="WARNING">WARNING+</option>
+              <option value="ERROR">ERROR+</option>
+              <option value="CRITICAL">CRITICAL only</option>
+            </select>
+            <button onclick="loadEvents()">Refresh</button>
+          </div>
+          <table>
+            <thead><tr><th>Time</th><th>Sev</th><th>Code</th><th>Message</th></tr></thead>
+            <tbody id="events-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </aside>
+  </main>
+
+  <!-- First-Run AI-Orchestrated Setup Wizard Modal -->
+  <div id="onboarding-modal" class="modal-backdrop">
+    <div class="modal">
+      <div class="row" style="justify-content:space-between;">
+        <h3 style="margin:0;">First-Run AI-Orchestrated Host Setup Wizard</h3>
+        <button onclick="closeOnboardingModal()">Close</button>
+      </div>
+      <div id="host-diag-summary" class="msg system">Diagnosing host machine...</div>
+      <div class="row">
+        <input id="setup-llm-url" value="http://127.0.0.1:8080/v1" style="flex:1;" placeholder="Local LLM Base URL" />
+        <input id="setup-primary-model" value="qwen3.8-flash-next-uncensored" style="flex:1;" placeholder="Primary AI Model ID" />
+        <input id="setup-utility-model" value="gemma-4-26b-a4b-pool" style="flex:1;" placeholder="Utility Model ID" />
+        <button class="primary" onclick="generateSetupPlan()">1. Build AI Setup Plan</button>
+      </div>
+      <div id="setup-plan-container"></div>
+      <div class="row" style="justify-content:flex-end;">
+        <button class="good" onclick="completeOnboarding()">Finish & Save Setup State</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>
