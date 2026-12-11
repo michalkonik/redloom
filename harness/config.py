@@ -117,6 +117,8 @@ class ResourceGuardConfig(BaseModel):
     sigterm_grace_s: float = 5.0
     green_max_concurrency: int = 2
     yellow_max_concurrency: int = 1
+    recovery_cooldown_s: float = 120.0
+    recovery_hysteresis_gb: float = 4.0
 
 
 class HarnessConfig(BaseModel):

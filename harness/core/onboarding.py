@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import shutil
 import subprocess
+import sys
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -108,10 +110,16 @@ ShellExecutor = Callable[[str, float], Awaitable[tuple[int, str, str]]]
 
 
 async def default_shell_executor(command: str, timeout_s: float = 600.0) -> tuple[int, str, str]:
+    env = dict(os.environ)
+    home = Path.home()
+    extra_paths = [str(home / ".local/go/bin"), str(home / ".local/bin"), str(home / ".tools/bin")]
+    cur_path = env.get("PATH", "")
+    env["PATH"] = os.pathsep.join([p for p in extra_paths if p not in cur_path.split(os.pathsep)] + ([cur_path] if cur_path else []))
     proc = await asyncio.create_subprocess_shell(
         command,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        env=env,
     )
     try:
         out_b, err_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
@@ -265,7 +273,7 @@ class OnboardingOrchestrator:
                 id="solo-test-tools",
                 title="Verify installed tools and generate ~/.tools/versions.txt",
                 category="verify",
-                command=f"python3 {repo_str}/scripts/solo_test_tools.py --tools-root {tools_dir} --out {tools_dir}/versions.txt",
+                command=f"{sys.executable} {repo_str}/scripts/solo_test_tools.py --tools-root {tools_dir} --out {tools_dir}/versions.txt",
                 rationale="Solo-test every installed tool before running real security assessments.",
             )
         )

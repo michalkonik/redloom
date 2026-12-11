@@ -107,7 +107,7 @@ class StartupDiagnosticsAnalyzer:
         runs = [r for r in self.event_logger.list_runs() if r != self.event_logger.run_id]
         return runs[-1] if runs else None
 
-    def analyze_previous_run(self) -> StartupDiagnosticReport:
+    def analyze_previous_run(self, *, emit_event: bool = True) -> StartupDiagnosticReport:
         prev_run_id = self._find_previous_run_id()
         if not prev_run_id:
             return StartupDiagnosticReport(
@@ -123,7 +123,9 @@ class StartupDiagnosticsAnalyzer:
         events = self.event_logger.read_events(run_id=prev_run_id)
         sev_counts = Counter(str(e.get("severity", "INFO")).upper() for e in events)
         code_counts = Counter(str(e.get("event_code", "")) for e in events)
-        clean_shutdown = code_counts["RUN_STOPPED"] > 0
+        # Only server/daemon runs that emitted RUN_STARTED can have an unclean shutdown.
+        had_run_started = code_counts["RUN_STARTED"] > 0
+        clean_shutdown = (not had_run_started) or (code_counts["RUN_STOPPED"] > 0)
 
         issues: list[dict[str, Any]] = []
         proposals: list[ConfigChangeProposal] = []
@@ -381,6 +383,26 @@ class StartupDiagnosticsAnalyzer:
                 }
             )
 
+        if code_counts["LLM_EVICTING_MODEL_AVOIDED"] > 0:
+            issues.append(
+                {
+                    "code": "LLM_EVICTING_MODEL_AVOIDED",
+                    "severity": "CRITICAL",
+                    "count": code_counts["LLM_EVICTING_MODEL_AVOIDED"],
+                    "message": "Configured utility_compactor model evicts primary model in llama-swap (causes 30 GB RAM thrashing).",
+                }
+            )
+            add_proposal(
+                "llm-fix-evicting-utility-model",
+                "llm.roles.utility_compactor",
+                self.config.llm.roles.utility_compactor,
+                self.config.llm.fallback_uncensored_model,
+                "CRITICAL",
+                "RAM",
+                "Replace exclusive/evicting utility model with primary model (or co-grouped pool model) to prevent RAM thrashing.",
+                ["LLM_EVICTING_MODEL_AVOIDED"],
+            )
+
         # 4. Recurring tool timeouts / rate-limit blocks
         tool_timeouts = code_counts["TOOL_TIMEOUT"]
         tool_waf = code_counts["TOOL_RATE_LIMITED"]
@@ -451,26 +473,27 @@ class StartupDiagnosticsAnalyzer:
             proposals=proposals,
         )
 
-        # Log the startup diagnostic outcome itself!
-        diag_sev = (
-            EventSeverity.WARNING
-            if report.needs_attention
-            else EventSeverity.INFO
-        )
-        self.event_logger.emit(
-            diag_sev,
-            EventCategory.STARTUP,
-            "STARTUP_DIAGNOSTICS_COMPLETE",
-            summary,
-            component="startup_diagnostics",
-            details={
-                "previous_run_id": prev_run_id,
-                "clean_shutdown": clean_shutdown,
-                "critical_count": crit_n,
-                "error_count": err_n,
-                "proposal_count": len(proposals),
-            },
-        )
+        # Log the startup diagnostic outcome itself (unless preview-only)!
+        if emit_event:
+            diag_sev = (
+                EventSeverity.WARNING
+                if report.needs_attention
+                else EventSeverity.INFO
+            )
+            self.event_logger.emit(
+                diag_sev,
+                EventCategory.STARTUP,
+                "STARTUP_DIAGNOSTICS_COMPLETE",
+                summary,
+                component="startup_diagnostics",
+                details={
+                    "previous_run_id": prev_run_id,
+                    "clean_shutdown": clean_shutdown,
+                    "critical_count": crit_n,
+                    "error_count": err_n,
+                    "proposal_count": len(proposals),
+                },
+            )
         return report
 
 

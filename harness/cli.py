@@ -10,11 +10,12 @@ from pathlib import Path
 
 import uvicorn
 
-from harness.config import REPO_ROOT, load_config
+from harness.config import LLMConfig, REPO_ROOT, load_config
 from harness.core.event_log import EventLogger
 from harness.core.host_doctor import HostDoctor
 from harness.core.onboarding import OnboardingOrchestrator
 from harness.core.startup_diagnostics import StartupDiagnosticsAnalyzer, apply_config_proposal
+from harness.llm.router import LlamaSwapRouter
 from harness.models import Allowlist
 from harness.policy.audit import AuditLogger
 from harness.policy.scope_guard import ScopeGuard
@@ -34,7 +35,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 
     app = create_app(cfg, config_file=Path(args.config) if args.config else None)
     rt: HarnessRuntime = app.state.runtime
-    preview_report = StartupDiagnosticsAnalyzer(rt.event_logger, cfg).analyze_previous_run()
+    preview_report = StartupDiagnosticsAnalyzer(rt.event_logger, cfg).analyze_previous_run(emit_event=False)
     print(preview_report.format_cli_banner())
     print(f"Starting Bounties Hunter localhost UI at http://{cfg.server.host}:{cfg.server.port}")
     uvicorn.run(app, host=cfg.server.host, port=cfg.server.port, log_level="info")
@@ -87,11 +88,18 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         if entered_util:
             utility_model = entered_util
 
+    setup_router = LlamaSwapRouter(
+        LLMConfig(base_url=llm_url, fallback_uncensored_model=primary_model),
+        event_logger=ev,
+    )
+    setup_router.set_role_model("orchestrator", primary_model)
+
     plan = asyncio.run(
         onb.build_setup_plan(
             llm_base_url=llm_url,
             primary_model=primary_model,
             utility_model=utility_model,
+            router=setup_router,
         )
     )
     print(f"\n[AI Setup Plan] (ai_generated={plan.ai_generated})\n{plan.summary}\n")
@@ -108,7 +116,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
         if not proceed:
             step.status = "SKIPPED"
             continue
-        res = asyncio.run(onb.execute_step(plan, step.id, dry_run=args.dry_run))
+        res = asyncio.run(onb.execute_step(plan, step.id, router=setup_router, dry_run=args.dry_run))
         print(f"    Status: {res.status} | {res.output_tail[:200]}")
         if res.ai_recovery_advice:
             print(f"    AI Troubleshooting: {res.ai_recovery_advice}")

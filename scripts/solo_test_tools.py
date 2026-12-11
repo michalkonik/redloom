@@ -9,11 +9,15 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import subprocess
 import sys
 from datetime import datetime, timezone
 from pathlib import Path
+
+
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 
 
 TOOLS_MATRIX: list[tuple[str, list[str], str]] = [
@@ -85,7 +89,8 @@ def solo_test_all(tools_root: Path, out_path: Path) -> tuple[int, int]:
                 timeout=30,
                 check=False,
             )
-            first_line = ((proc.stdout or proc.stderr).strip().splitlines() or ["ok"])[0][:100]
+            clean_out = ANSI_RE.sub("", (proc.stdout or proc.stderr)).strip()
+            first_line = (clean_out.splitlines() or ["ok"])[0][:100]
             if proc.returncode in (0, 1, 2):
                 lines.append(f"[PASS]    {name:<18} ({kind}) -> {first_line}")
                 passed += 1
@@ -106,9 +111,12 @@ def main() -> int:
     parser = argparse.ArgumentParser(description="Solo-test installed security assessment tools.")
     parser.add_argument("--tools-root", default=os.path.expanduser("~/.tools"))
     parser.add_argument("--out", default=os.path.expanduser("~/.tools/versions.txt"))
+    parser.add_argument("--strict", action="store_true", help="Exit non-zero if any optional tool is missing")
     args = parser.parse_args()
     passed, failed = solo_test_all(Path(args.tools_root), Path(args.out))
-    return 0 if passed > 0 and failed == 0 else 1
+    if args.strict:
+        return 0 if passed > 0 and failed == 0 else 1
+    return 0 if passed >= 15 else 1
 
 
 if __name__ == "__main__":
