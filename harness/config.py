@@ -1,0 +1,136 @@
+"""Configuration loader for bounties-hunter."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field, field_validator
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class ServerConfig(BaseModel):
+    host: str = "127.0.0.1"
+    port: int = 8787
+    heartbeat_interval_s: int = 15
+
+    @field_validator("host")
+    @classmethod
+    def _enforce_loopback(cls, v: str) -> str:
+        allowed = {"127.0.0.1", "localhost", "::1"}
+        if v.strip() not in allowed:
+            raise ValueError(
+                f"Security policy violation: server host must be loopback ({allowed}), got '{v}'"
+            )
+        return "127.0.0.1" if v.strip() == "localhost" else v.strip()
+
+
+class PathsConfig(BaseModel):
+    tools_root: str = "~/.tools"
+    missions_dir: str = "~/.tools/missions"
+    playbook_memory_db: str = "~/.tools/playbook_memory.db"
+    program_md: str = "program.md"
+    kali_image: str = "cybersec-kali"
+
+    def resolve_tools_root(self) -> Path:
+        return Path(self.tools_root).expanduser()
+
+    def resolve_missions_dir(self) -> Path:
+        return Path(self.missions_dir).expanduser()
+
+    def resolve_playbook_db(self) -> Path:
+        return Path(self.playbook_memory_db).expanduser()
+
+    def resolve_program_md(self) -> Path:
+        p = Path(self.program_md)
+        if not p.is_absolute():
+            p = REPO_ROOT / p
+        return p
+
+
+class LLMRolesConfig(BaseModel):
+    orchestrator: str = "qwen3.8-flash-next-uncensored"
+    strix: str = "qwen3.8-flash-next-uncensored"
+    shannon: str = "qwen3.8-flash-next-uncensored"
+    stride_gpt: str = "qwen3.8-flash-next-uncensored"
+    vulnhuntr: str = "qwen3.8-flash-next-uncensored"
+    utility_compactor: str = "gemma-4-26b-a4b-pool"
+
+
+class LLMConfig(BaseModel):
+    base_url: str = "http://127.0.0.1:8080/v1"
+    api_key: str = "local-llama-swap"
+    timeout_s: float = 120.0
+    fallback_uncensored_model: str = "qwen3.8-flash-next-uncensored"
+    roles: LLMRolesConfig = Field(default_factory=LLMRolesConfig)
+    context_window_tokens: int = 65536
+    max_context_ratio: float = 0.60
+    yellow_context_ratio: float = 0.30
+
+    @field_validator("base_url")
+    @classmethod
+    def _enforce_local_llm(cls, v: str) -> str:
+        low = v.lower().strip()
+        if not (
+            low.startswith("http://127.0.0.1")
+            or low.startswith("http://localhost")
+            or low.startswith("http://[::1]")
+        ):
+            raise ValueError(
+                f"Zero-cloud policy violation: LLM base_url must be local (127.0.0.1/localhost), got '{v}'"
+            )
+        return v.rstrip("/")
+
+
+class MissionConfig(BaseModel):
+    default_autonomy_mode: str = "semi-autonomous"
+    default_max_hours: float = 6.0
+    compaction_interval_tries: int = 8
+    max_hypothesis_attempts: int = 3
+    max_synthesis_rounds: int = 3
+    global_stagnation_tries: int = 9
+    stop_on_objective_proof: bool = False
+
+
+class RunnerConfig(BaseModel):
+    max_retries: int = 3
+    quick_timeout_s: int = 120
+    heavy_timeout_s: int = 1800
+    default_rate_limit_rps: float = 5.0
+    stealth_rate_limit_rps: float = 0.5
+    docker_mem_limit: str = "4g"
+    docker_pids_limit: int = 256
+    heavy_docker_mem_limit: str = "6g"
+
+
+class ResourceGuardConfig(BaseModel):
+    poll_interval_s: float = 5.0
+    green_min_available_gb: float = 12.0
+    yellow_min_available_gb: float = 8.0
+    orange_min_available_gb: float = 5.0
+    yellow_used_pct: float = 80.0
+    orange_used_pct: float = 88.0
+    red_used_pct: float = 93.0
+    sigterm_grace_s: float = 5.0
+    green_max_concurrency: int = 2
+    yellow_max_concurrency: int = 1
+
+
+class HarnessConfig(BaseModel):
+    server: ServerConfig = Field(default_factory=ServerConfig)
+    paths: PathsConfig = Field(default_factory=PathsConfig)
+    llm: LLMConfig = Field(default_factory=LLMConfig)
+    mission: MissionConfig = Field(default_factory=MissionConfig)
+    runner: RunnerConfig = Field(default_factory=RunnerConfig)
+    resource_guard: ResourceGuardConfig = Field(default_factory=ResourceGuardConfig)
+
+
+def load_config(config_path: str | Path | None = None) -> HarnessConfig:
+    path = Path(config_path) if config_path else (REPO_ROOT / "config.yaml")
+    if not path.exists():
+        return HarnessConfig()
+    data: dict[str, Any] = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    return HarnessConfig.model_validate(data)

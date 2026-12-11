@@ -1,0 +1,762 @@
+"""SQLite persistence (mission.db + playbook_memory.db) and Context RAM compiler."""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+from harness.config import REPO_ROOT
+from harness.models import utc_now_iso
+
+
+IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}(?:/\d{1,2})?\b")
+IPV6_RE = re.compile(r"\b(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}(?:/\d{1,3})?\b")
+URL_RE = re.compile(r"https?://[^\s]+", re.IGNORECASE)
+EMAIL_RE = re.compile(r"[a-zA-Z0-9._%+\-]+@[a-zA-Z0-9.\-]+\.[a-zA-Z]{2,}")
+
+
+def anonymize_text(text: str) -> str:
+    """Strip IPs, URLs, and email addresses before persisting cross-mission priors."""
+    cleaned = URL_RE.sub("<URL>", text)
+    cleaned = IPV4_RE.sub("<IP>", cleaned)
+    cleaned = IPV6_RE.sub("<IP6>", cleaned)
+    cleaned = EMAIL_RE.sub("<EMAIL>", cleaned)
+    return cleaned.strip()
+
+
+def estimate_tokens(text: str) -> int:
+    return max(1, len(text) // 4)
+
+
+class MissionStore:
+    """SQLite state store for a single mission (`mission.db`) plus `tries.jsonl`."""
+
+    def __init__(self, mission_dir: str | Path) -> None:
+        self.mission_dir = Path(mission_dir)
+        self.mission_dir.mkdir(parents=True, exist_ok=True)
+        self.db_path = self.mission_dir / "mission.db"
+        self.tries_jsonl_path = self.mission_dir / "tries.jsonl"
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA foreign_keys = ON;")
+        return conn
+
+    def _init_db(self) -> None:
+        schema_sql = (REPO_ROOT / "schemas" / "mission.sql").read_text(encoding="utf-8")
+        with self._connect() as conn:
+            conn.executescript(schema_sql)
+
+    # --- Missions ---
+    def create_mission(
+        self,
+        *,
+        mission_id: str,
+        prompt: str,
+        target: str,
+        command_type: str = "freeform",
+        autonomy_mode: str = "semi-autonomous",
+        max_hours: float = 6.0,
+        config: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO missions (id, prompt, target, command_type, autonomy_mode, status, started_at, updated_at, max_hours, config_json)
+                VALUES (?, ?, ?, ?, ?, 'INTAKE', ?, ?, ?, ?)
+                """,
+                (
+                    mission_id,
+                    prompt,
+                    target,
+                    command_type,
+                    autonomy_mode,
+                    now,
+                    now,
+                    max_hours,
+                    json.dumps(config or {}),
+                ),
+            )
+        return self.get_mission(mission_id) or {}
+
+    def get_mission(self, mission_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM missions WHERE id = ?", (mission_id,)).fetchone()
+            return dict(row) if row else None
+
+    def update_mission(
+        self,
+        mission_id: str,
+        *,
+        status: str | None = None,
+        autonomy_mode: str | None = None,
+        config: dict[str, Any] | None = None,
+    ) -> None:
+        updates = ["updated_at = ?"]
+        params: list[Any] = [utc_now_iso()]
+        if status is not None:
+            updates.append("status = ?")
+            params.append(status)
+        if autonomy_mode is not None:
+            updates.append("autonomy_mode = ?")
+            params.append(autonomy_mode)
+        if config is not None:
+            updates.append("config_json = ?")
+            params.append(json.dumps(config))
+        params.append(mission_id)
+        with self._connect() as conn:
+            conn.execute(f"UPDATE missions SET {', '.join(updates)} WHERE id = ?", params)
+
+    # --- Chat Messages ---
+    def add_chat_message(
+        self,
+        mission_id: str,
+        role: str,
+        content: str,
+        metadata: dict[str, Any] | None = None,
+    ) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO chat_messages (mission_id, role, content, metadata_json, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (mission_id, role, content, json.dumps(metadata or {}), utc_now_iso()),
+            )
+            return int(cur.lastrowid)
+
+    def list_chat_messages(self, mission_id: str, limit: int = 200) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM chat_messages WHERE mission_id = ? ORDER BY id DESC LIMIT ?",
+                (mission_id, limit),
+            ).fetchall()
+            return [dict(r) for r in reversed(rows)]
+
+    # --- Assets ---
+    def upsert_asset(
+        self,
+        mission_id: str,
+        *,
+        asset_type: str,
+        identifier: str,
+        ip_v4: str = "",
+        ip_v6: str = "",
+        ports: list[Any] | None = None,
+        tech_stack: list[str] | None = None,
+    ) -> bool:
+        """Insert or update an asset. Returns True if newly discovered."""
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT * FROM assets WHERE mission_id = ? AND type = ? AND identifier = ?",
+                (mission_id, asset_type, identifier),
+            ).fetchone()
+            if existing is None:
+                conn.execute(
+                    """
+                    INSERT INTO assets (mission_id, type, identifier, ip_v4, ip_v6, ports_json, tech_stack_json, discovered_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        mission_id,
+                        asset_type,
+                        identifier,
+                        ip_v4,
+                        ip_v6,
+                        json.dumps(ports or []),
+                        json.dumps(tech_stack or []),
+                        utc_now_iso(),
+                    ),
+                )
+                return True
+            old_ports = json.loads(existing["ports_json"] or "[]")
+            old_stack = json.loads(existing["tech_stack_json"] or "[]")
+            merged_ports = old_ports + [p for p in (ports or []) if p not in old_ports]
+            merged_stack = sorted(set(old_stack + list(tech_stack or [])))
+            conn.execute(
+                """
+                UPDATE assets SET ip_v4 = ?, ip_v6 = ?, ports_json = ?, tech_stack_json = ?
+                WHERE id = ?
+                """,
+                (
+                    ip_v4 or existing["ip_v4"],
+                    ip_v6 or existing["ip_v6"],
+                    json.dumps(merged_ports),
+                    json.dumps(merged_stack),
+                    existing["id"],
+                ),
+            )
+            return False
+
+    def list_assets(self, mission_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM assets WHERE mission_id = ? ORDER BY id ASC",
+                (mission_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # --- Hypotheses ---
+    def add_hypothesis(
+        self,
+        mission_id: str,
+        *,
+        title: str,
+        component: str,
+        layer: str,
+        priority: float = 50.0,
+        max_attempts: int = 3,
+        rationale: str = "",
+        parent_evidence_ids: list[int] | None = None,
+    ) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO hypotheses (mission_id, title, component, layer, priority, status, attempts, max_attempts, rationale, parent_evidence_ids)
+                VALUES (?, ?, ?, ?, ?, 'PENDING', 0, ?, ?, ?)
+                """,
+                (
+                    mission_id,
+                    title,
+                    component,
+                    layer,
+                    priority,
+                    max_attempts,
+                    rationale,
+                    json.dumps(parent_evidence_ids or []),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_hypotheses(self, mission_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM hypotheses WHERE mission_id = ? ORDER BY priority DESC, id ASC",
+                (mission_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    def update_hypothesis(
+        self,
+        hypothesis_id: int,
+        *,
+        status: str | None = None,
+        attempts: int | None = None,
+        priority: float | None = None,
+    ) -> None:
+        updates: list[str] = []
+        params: list[Any] = []
+        if status is not None:
+            updates.append("status = ?")
+            params.append(status)
+        if attempts is not None:
+            updates.append("attempts = ?")
+            params.append(attempts)
+        if priority is not None:
+            updates.append("priority = ?")
+            params.append(priority)
+        if not updates:
+            return
+        params.append(hypothesis_id)
+        with self._connect() as conn:
+            conn.execute(f"UPDATE hypotheses SET {', '.join(updates)} WHERE id = ?", params)
+
+    # --- Tries ---
+    def find_try_by_hash(self, mission_id: str, command_hash: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM tries WHERE mission_id = ? AND command_hash = ? ORDER BY id DESC LIMIT 1",
+                (mission_id, command_hash),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def record_try(
+        self,
+        *,
+        mission_id: str,
+        step_num: int,
+        hypothesis_id: int | None,
+        component: str,
+        tool_name: str,
+        command_hash: str,
+        args: list[str],
+        duration_s: float,
+        exit_code: int,
+        outcome_class: str,
+        info_gain_score: float,
+        ratchet_decision: str,
+        lesson_learned: str,
+        artifact_path: str,
+        summary: dict[str, Any],
+    ) -> int:
+        now = utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO tries (
+                    mission_id, step_num, hypothesis_id, component, tool_name, command_hash,
+                    args_json, duration_s, exit_code, outcome_class, info_gain_score,
+                    ratchet_decision, lesson_learned, artifact_path, summary_json, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    mission_id,
+                    step_num,
+                    hypothesis_id,
+                    component,
+                    tool_name,
+                    command_hash,
+                    json.dumps(args),
+                    round(duration_s, 3),
+                    exit_code,
+                    outcome_class,
+                    round(info_gain_score, 4),
+                    ratchet_decision,
+                    lesson_learned,
+                    artifact_path,
+                    json.dumps(summary),
+                    now,
+                ),
+            )
+            try_id = int(cur.lastrowid)
+
+        jsonl_row = {
+            "try_id": try_id,
+            "mission_id": mission_id,
+            "step_num": step_num,
+            "hypothesis_id": hypothesis_id,
+            "component": component,
+            "tool_name": tool_name,
+            "command_hash": command_hash,
+            "args": args,
+            "duration_s": round(duration_s, 3),
+            "exit_code": exit_code,
+            "outcome_class": outcome_class,
+            "info_gain_score": round(info_gain_score, 4),
+            "ratchet_decision": ratchet_decision,
+            "lesson_learned": lesson_learned,
+            "artifact_path": artifact_path,
+            "created_at": now,
+        }
+        with self.tries_jsonl_path.open("a", encoding="utf-8") as fh:
+            fh.write(json.dumps(jsonl_row, sort_keys=True) + "\n")
+        return try_id
+
+    def list_tries(self, mission_id: str, hypothesis_id: int | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if hypothesis_id is not None:
+                rows = conn.execute(
+                    "SELECT * FROM tries WHERE mission_id = ? AND hypothesis_id = ? ORDER BY id ASC",
+                    (mission_id, hypothesis_id),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM tries WHERE mission_id = ? ORDER BY id ASC",
+                    (mission_id,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    def get_tool_efficiency_stats(self, mission_id: str) -> dict[str, dict[str, Any]]:
+        tries = self.list_tries(mission_id)
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for t in tries:
+            grouped.setdefault(t["tool_name"], []).append(t)
+        stats: dict[str, dict[str, Any]] = {}
+        for tool, rows in grouped.items():
+            total = len(rows)
+            kept = sum(1 for r in rows if r["ratchet_decision"] == "KEEP")
+            blocked = sum(1 for r in rows if r["outcome_class"] in ("WAF_OR_RATE_LIMITED", "SCOPE_BLOCKED"))
+            avg_dur = sum(float(r["duration_s"]) for r in rows) / total
+            avg_ig = sum(float(r["info_gain_score"]) for r in rows) / total
+            stats[tool] = {
+                "runs": total,
+                "success_rate": round(kept / total, 3),
+                "block_rate": round(blocked / total, 3),
+                "avg_duration_s": round(avg_dur, 2),
+                "avg_info_gain": round(avg_ig, 4),
+            }
+        return stats
+
+    # --- Lessons ---
+    def add_lesson(
+        self,
+        mission_id: str,
+        *,
+        scope_key: str,
+        lesson_text: str,
+        source_try_id: int | None = None,
+        confidence: float = 0.85,
+    ) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO lessons (mission_id, scope_key, lesson_text, source_try_id, confidence, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (mission_id, scope_key, lesson_text, source_try_id, confidence, utc_now_iso()),
+            )
+            return int(cur.lastrowid)
+
+    def list_lessons(self, mission_id: str, scope_key: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if scope_key:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM lessons WHERE mission_id = ? AND (scope_key = ? OR scope_key = 'global')
+                    ORDER BY confidence DESC, id DESC LIMIT ?
+                    """,
+                    (mission_id, scope_key, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM lessons WHERE mission_id = ? ORDER BY id DESC LIMIT ?",
+                    (mission_id, limit),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    # --- Findings ---
+    def add_finding(
+        self,
+        mission_id: str,
+        *,
+        hypothesis_id: int | None,
+        try_id: int | None,
+        tier: str,
+        severity: str,
+        title: str,
+        cve_cwe: str,
+        affected_asset: str,
+        verifier_type: str,
+        proof_summary: str,
+        evidence_paths: list[str],
+        root_cause: str,
+        recommended_action: str,
+    ) -> int:
+        with self._connect() as conn:
+            # Deduplicate identical verified findings within the same mission
+            dup = conn.execute(
+                """
+                SELECT id FROM findings
+                WHERE mission_id = ? AND verifier_type = ? AND affected_asset = ? AND title = ?
+                """,
+                (mission_id, verifier_type, affected_asset, title),
+            ).fetchone()
+            if dup:
+                return int(dup["id"])
+            cur = conn.execute(
+                """
+                INSERT INTO findings (
+                    mission_id, hypothesis_id, try_id, tier, severity, title, cve_cwe,
+                    affected_asset, verifier_type, proof_summary, evidence_paths_json,
+                    root_cause, recommended_action, created_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    mission_id,
+                    hypothesis_id,
+                    try_id,
+                    tier,
+                    severity,
+                    title,
+                    cve_cwe,
+                    affected_asset,
+                    verifier_type,
+                    proof_summary,
+                    json.dumps(evidence_paths),
+                    root_cause,
+                    recommended_action,
+                    utc_now_iso(),
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_findings(self, mission_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM findings WHERE mission_id = ? ORDER BY id ASC",
+                (mission_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # --- Approvals ---
+    def create_approval(
+        self,
+        mission_id: str,
+        *,
+        hypothesis_id: int | None,
+        component: str,
+        action_summary: str,
+        risk_level: str,
+    ) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO approvals (mission_id, hypothesis_id, component, action_summary, risk_level, status, operator_note, requested_at)
+                VALUES (?, ?, ?, ?, ?, 'PENDING', '', ?)
+                """,
+                (mission_id, hypothesis_id, component, action_summary, risk_level, utc_now_iso()),
+            )
+            return int(cur.lastrowid)
+
+    def resolve_approval(self, approval_id: int, status: str, operator_note: str = "") -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                UPDATE approvals SET status = ?, operator_note = ?, resolved_at = ?
+                WHERE id = ?
+                """,
+                (status, operator_note, utc_now_iso(), approval_id),
+            )
+
+    def list_approvals(self, mission_id: str, status: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM approvals WHERE mission_id = ? AND status = ? ORDER BY id ASC",
+                    (mission_id, status),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM approvals WHERE mission_id = ? ORDER BY id ASC",
+                    (mission_id,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    # --- Checkpoints ---
+    def save_checkpoint(self, mission_id: str, step_num: int, rolling_summary: str, context_tokens: int) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO checkpoints (mission_id, step_num, rolling_summary, context_tokens, created_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (mission_id, step_num, rolling_summary, context_tokens, utc_now_iso()),
+            )
+            return int(cur.lastrowid)
+
+    def get_latest_checkpoint(self, mission_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM checkpoints WHERE mission_id = ? ORDER BY id DESC LIMIT 1",
+                (mission_id,),
+            ).fetchone()
+            return dict(row) if row else None
+
+    def count_checkpoints(self, mission_id: str) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM checkpoints WHERE mission_id = ?",
+                (mission_id,),
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+
+class PlaybookMemoryStore:
+    """Anonymized cross-mission technique priors (`~/.tools/playbook_memory.db`)."""
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path).expanduser()
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    def _connect(self) -> sqlite3.Connection:
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        return conn
+
+    def _init_db(self) -> None:
+        schema_sql = (REPO_ROOT / "schemas" / "playbook_memory.sql").read_text(encoding="utf-8")
+        with self._connect() as conn:
+            conn.executescript(schema_sql)
+
+    def record_prior(
+        self,
+        *,
+        tech_stack: str,
+        layer: str,
+        tool_name: str,
+        profile_args_pattern: str,
+        succeeded: bool,
+        blocked: bool,
+        duration_s: float,
+        info_gain: float,
+        distilled_tip: str,
+    ) -> None:
+        safe_stack = anonymize_text(tech_stack)[:80] or "generic"
+        safe_args = anonymize_text(profile_args_pattern)[:120]
+        safe_tip = anonymize_text(distilled_tip)[:240]
+        now = utc_now_iso()
+
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM technique_priors
+                WHERE tech_stack = ? AND layer = ? AND tool_name = ? AND profile_args_pattern = ?
+                """,
+                (safe_stack, layer, tool_name, safe_args),
+            ).fetchone()
+            if row is None:
+                conn.execute(
+                    """
+                    INSERT INTO technique_priors (
+                        tech_stack, layer, tool_name, profile_args_pattern,
+                        runs_count, success_count, block_count, avg_duration_s, avg_info_gain,
+                        distilled_tip, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        safe_stack,
+                        layer,
+                        tool_name,
+                        safe_args,
+                        1 if succeeded else 0,
+                        1 if blocked else 0,
+                        duration_s,
+                        info_gain,
+                        safe_tip,
+                        now,
+                    ),
+                )
+            else:
+                runs = int(row["runs_count"]) + 1
+                succ = int(row["success_count"]) + (1 if succeeded else 0)
+                blk = int(row["block_count"]) + (1 if blocked else 0)
+                avg_d = ((float(row["avg_duration_s"]) * int(row["runs_count"])) + duration_s) / runs
+                avg_ig = ((float(row["avg_info_gain"]) * int(row["runs_count"])) + info_gain) / runs
+                conn.execute(
+                    """
+                    UPDATE technique_priors
+                    SET runs_count = ?, success_count = ?, block_count = ?,
+                        avg_duration_s = ?, avg_info_gain = ?, distilled_tip = ?, updated_at = ?
+                    WHERE id = ?
+                    """,
+                    (runs, succ, blk, round(avg_d, 2), round(avg_ig, 4), safe_tip or row["distilled_tip"], now, row["id"]),
+                )
+
+    def query_priors(self, *, layer: str | None = None, limit: int = 10) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if layer:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM technique_priors
+                    WHERE layer = ?
+                    ORDER BY avg_info_gain DESC, success_count DESC LIMIT ?
+                    """,
+                    (layer, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    """
+                    SELECT * FROM technique_priors
+                    ORDER BY avg_info_gain DESC, success_count DESC LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+
+class ContextCompiler:
+    """Compiles a minimal, strictly bounded working context ("Context Window as RAM")."""
+
+    def __init__(
+        self,
+        program_md_path: Path,
+        context_window_tokens: int = 65536,
+        max_context_ratio: float = 0.60,
+    ) -> None:
+        self.program_md_path = program_md_path
+        self.context_window_tokens = context_window_tokens
+        self.max_context_ratio = max_context_ratio
+        self.rolling_brief: str = ""
+        self.last_compiled_tokens: int = 0
+
+    def load_program_rules(self) -> str:
+        if self.program_md_path.exists():
+            return self.program_md_path.read_text(encoding="utf-8")
+        return "Follow authorized, non-destructive security assessment principles."
+
+    def compile(
+        self,
+        store: MissionStore,
+        mission_id: str,
+        *,
+        active_hypothesis: dict[str, Any] | None = None,
+        ratio_override: float | None = None,
+    ) -> tuple[str, int, float]:
+        """Return (compiled_prompt_context, token_estimate, usage_ratio)."""
+        ratio = ratio_override if ratio_override is not None else self.max_context_ratio
+        max_tokens = int(self.context_window_tokens * ratio)
+
+        rules = self.load_program_rules()
+        mission = store.get_mission(mission_id) or {}
+        assets = store.list_assets(mission_id)[:15]
+        hypotheses = [
+            h for h in store.list_hypotheses(mission_id) if h["status"] in ("PENDING", "ACTIVE", "BLOCKED_APPROVAL")
+        ][:12]
+        scope_key = active_hypothesis["component"] if active_hypothesis else None
+        lessons = store.list_lessons(mission_id, scope_key=scope_key, limit=10)
+        stats = store.get_tool_efficiency_stats(mission_id)
+        findings = store.list_findings(mission_id)
+
+        if not self.rolling_brief:
+            ckpt = store.get_latest_checkpoint(mission_id)
+            if ckpt:
+                self.rolling_brief = ckpt["rolling_summary"]
+
+        sections = [
+            "# SYSTEM RULES (program.md)\n" + rules[:4000],
+            f"# MISSION\nID: {mission_id}\nTarget: {mission.get('target', '')}\nMode: {mission.get('autonomy_mode', '')}\nPrompt: {mission.get('prompt', '')[:600]}",
+            f"# ROLLING MISSION BRIEF\n{self.rolling_brief or 'Initial assessment phase.'}",
+            "# VERIFIED FINDINGS SO FAR\n"
+            + ("\n".join(f"- [{f['tier']}/{f['severity']}] {f['title']} ({f['affected_asset']})" for f in findings) or "None yet."),
+            "# LEARNED LESSONS (TOP-K)\n"
+            + ("\n".join(f"- [{l['scope_key']}] {l['lesson_text']}" for l in lessons) or "None yet."),
+            "# TOOL EFFICIENCY STATS\n" + (json.dumps(stats) if stats else "{}"),
+            "# DISCOVERED ASSETS\n"
+            + ("\n".join(f"- {a['type']} {a['identifier']} ports={a['ports_json']} stack={a['tech_stack_json']}" for a in assets) or "None yet."),
+            "# OPEN HYPOTHESES\n"
+            + ("\n".join(f"- #{h['id']} [{h['status']}] (prio={h['priority']}, tries={h['attempts']}/{h['max_attempts']}) {h['title']}" for h in hypotheses) or "None."),
+        ]
+
+        compiled = "\n\n".join(sections)
+        tokens = estimate_tokens(compiled)
+        # Hard cap: trim non-essential sections if over budget
+        if tokens > max_tokens:
+            max_chars = max_tokens * 4
+            compiled = compiled[:max_chars] + "\n...[TRIMMED TO CONTEXT RAM BUDGET]"
+            tokens = estimate_tokens(compiled)
+
+        self.last_compiled_tokens = tokens
+        return compiled, tokens, round(tokens / max(1, self.context_window_tokens), 4)
+
+    def compact(self, store: MissionStore, mission_id: str, step_num: int, target_ratio: float | None = None) -> str:
+        """Deterministically compact session state into rolling_brief and persist a checkpoint."""
+        tries = store.list_tries(mission_id)
+        findings = store.list_findings(mission_id)
+        lessons = store.list_lessons(mission_id, limit=8)
+        assets = store.list_assets(mission_id)
+        kept = sum(1 for t in tries if t["ratchet_decision"] == "KEEP")
+        discarded = len(tries) - kept
+
+        lines = [
+            f"Step {step_num} compact brief: {len(assets)} assets, {len(findings)} verified findings, {len(tries)} tries (KEEP={kept}, DISCARD={discarded}).",
+        ]
+        if findings:
+            lines.append("Proven: " + "; ".join(f"{f['tier']}:{f['title']}" for f in findings[:6]))
+        if lessons:
+            lines.append("Key lessons: " + " | ".join(l["lesson_text"] for l in lessons[:5]))
+        summary = "\n".join(lines)
+        self.rolling_brief = summary
+
+        _, tokens, _ = self.compile(store, mission_id, ratio_override=target_ratio)
+        store.save_checkpoint(mission_id, step_num, summary, tokens)
+        return summary

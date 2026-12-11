@@ -1,0 +1,587 @@
+"""FastAPI localhost server (127.0.0.1 only) with WebSocket/SSE, Event Log, Startup Diagnostics, and AI Onboarding."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import uuid
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from pydantic import BaseModel, Field
+
+from harness.config import HarnessConfig, REPO_ROOT, load_config
+from harness.core.event_log import EventCategory, EventLogger
+from harness.core.memory import PlaybookMemoryStore
+from harness.core.onboarding import OnboardingOrchestrator
+from harness.core.orchestrator import MissionOrchestrator
+from harness.core.resource_guard import ResourceGuard
+from harness.core.runner import ToolExecutorFn
+from harness.core.startup_diagnostics import (
+    StartupDiagnosticReport,
+    StartupDiagnosticsAnalyzer,
+    apply_config_proposal,
+)
+from harness.llm.router import LlamaSwapRouter, VALID_ROLES
+from harness.models import Allowlist, ApprovalStatus, AutonomyMode
+
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class StartMissionRequest(BaseModel):
+    prompt: str
+    target: str
+    autonomy_mode: AutonomyMode = AutonomyMode.SEMI_AUTONOMOUS
+    max_hours: float = 6.0
+    owner_type: str = "own_environment"
+    written_authorization_ref: str = ""
+    cidrs: list[str] = Field(default_factory=list)
+    hosts: list[str] = Field(default_factory=list)
+    domains: list[str] = Field(default_factory=list)
+    urls: list[str] = Field(default_factory=list)
+    ssids: list[str] = Field(default_factory=list)
+    local_paths: list[str] = Field(default_factory=list)
+    excluded_hosts: list[str] = Field(default_factory=list)
+    max_steps: int | None = None
+
+
+class SteerRequest(BaseModel):
+    message: str
+
+
+class ModeRequest(BaseModel):
+    autonomy_mode: AutonomyMode
+
+
+class ApprovalResolutionRequest(BaseModel):
+    decision: ApprovalStatus
+    edited_args: list[str] | None = None
+    operator_note: str = ""
+
+
+class ModelAssignRequest(BaseModel):
+    role: str
+    model_id: str
+
+
+class ApplyConfigProposalRequest(BaseModel):
+    proposal_id: str | None = None
+    config_path: str
+    proposed_value: Any
+
+
+class OnboardingPlanRequest(BaseModel):
+    llm_base_url: str = "http://127.0.0.1:8080/v1"
+    primary_model: str
+    utility_model: str | None = None
+
+
+class OnboardingStepRequest(BaseModel):
+    step_id: str
+    dry_run: bool = False
+    skip: bool = False
+
+
+class EventHub:
+    """Broadcasts live JSON events to WebSocket and SSE subscribers."""
+
+    def __init__(self) -> None:
+        self._ws_clients: set[WebSocket] = set()
+        self._sse_queues: set[asyncio.Queue[dict[str, Any]]] = set()
+
+    async def register_ws(self, ws: WebSocket) -> None:
+        await ws.accept()
+        self._ws_clients.add(ws)
+
+    def unregister_ws(self, ws: WebSocket) -> None:
+        self._ws_clients.discard(ws)
+
+    def register_sse(self) -> asyncio.Queue[dict[str, Any]]:
+        q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
+        self._sse_queues.add(q)
+        return q
+
+    def unregister_sse(self, q: asyncio.Queue[dict[str, Any]]) -> None:
+        self._sse_queues.discard(q)
+
+    async def broadcast(self, event_type: str, payload: dict[str, Any]) -> None:
+        msg = {"type": event_type, "payload": payload}
+        dead: list[WebSocket] = []
+        for ws in list(self._ws_clients):
+            try:
+                await ws.send_json(msg)
+            except Exception:
+                dead.append(ws)
+        for ws in dead:
+            self._ws_clients.discard(ws)
+
+        for q in list(self._sse_queues):
+            try:
+                q.put_nowait(msg)
+            except asyncio.QueueFull:
+                pass
+
+
+class HarnessRuntime:
+    """Holds live server state, event logger, startup diagnostics, onboarding, and active missions."""
+
+    def __init__(
+        self,
+        config: HarnessConfig,
+        *,
+        config_file: Path | None = None,
+        runtime_dir: Path | None = None,
+        router: LlamaSwapRouter | None = None,
+        custom_executor: ToolExecutorFn | None = None,
+    ) -> None:
+        self.config = config
+        self.config_file = config_file or (REPO_ROOT / "config.yaml")
+        self.runtime_dir = runtime_dir or self._pick_writable_runtime_dir(config.paths.resolve_tools_root())
+        self.missions_dir = self.runtime_dir / "missions"
+        self.missions_dir.mkdir(parents=True, exist_ok=True)
+        self.logs_dir = self.runtime_dir / "logs"
+        self.logs_dir.mkdir(parents=True, exist_ok=True)
+
+        self.hub = EventHub()
+        self.event_logger = EventLogger(self.logs_dir / "events.jsonl")
+        self.router = router or LlamaSwapRouter(config.llm, event_logger=self.event_logger)
+        self.playbook_store = PlaybookMemoryStore(self.runtime_dir / "playbook_memory.db")
+        self.resource_guard = ResourceGuard(
+            config.resource_guard,
+            on_single_model_mode=self.router.set_single_model_mode,
+            event_logger=self.event_logger,
+        )
+        self.onboarding = OnboardingOrchestrator(
+            config_file=self.config_file,
+            state_file=self.runtime_dir / "setup_state.json",
+            tools_root=self.runtime_dir,
+            event_logger=self.event_logger,
+        )
+        self.custom_executor = custom_executor
+        self.missions: dict[str, MissionOrchestrator] = {}
+        self.mission_tasks: dict[str, asyncio.Task[Any]] = {}
+        self.startup_report: StartupDiagnosticReport | None = None
+
+        # Forward structured EventLogger records live to WebSocket/SSE clients
+        def _forward_event(record: dict[str, Any]) -> None:
+            try:
+                loop = asyncio.get_running_loop()
+                loop.create_task(self.hub.broadcast("event_log", record))
+            except RuntimeError:
+                pass
+
+        self.event_logger.subscribe(_forward_event)
+
+    @staticmethod
+    def _pick_writable_runtime_dir(preferred: Path) -> Path:
+        try:
+            preferred.mkdir(parents=True, exist_ok=True)
+            probe = preferred / ".write_probe"
+            probe.write_text("ok", encoding="utf-8")
+            probe.unlink(missing_ok=True)
+            return preferred
+        except OSError:
+            fallback = REPO_ROOT / ".runtime"
+            fallback.mkdir(parents=True, exist_ok=True)
+            return fallback
+
+    async def startup(self) -> None:
+        # 1. Inspect previous run for critical errors (LLM timeouts, RAM OOM, crashes) BEFORE marking new run
+        analyzer = StartupDiagnosticsAnalyzer(self.event_logger, self.config)
+        self.startup_report = analyzer.analyze_previous_run()
+
+        # 2. Mark new run started
+        self.event_logger.mark_run_started(
+            {
+                "server": self.config.server.model_dump(),
+                "llm_roles": self.router.role_assignments,
+                "resource_guard": self.config.resource_guard.model_dump(),
+            }
+        )
+
+        # 3. Discover live llama-swap models (non-fatal if llama-swap is temporarily stopped)
+        try:
+            await self.router.discover_models()
+        except Exception:
+            pass
+
+        # 4. Start background host RAM watchdog
+        await self.resource_guard.start_background_loop()
+
+    async def shutdown(self) -> None:
+        await self.resource_guard.stop_background_loop()
+        for orch in self.missions.values():
+            orch.stop()
+        for task in self.mission_tasks.values():
+            task.cancel()
+        self.event_logger.mark_run_stopped("clean_shutdown")
+
+
+def create_app(
+    config: HarnessConfig | None = None,
+    *,
+    config_file: Path | None = None,
+    runtime_dir: Path | None = None,
+    router: LlamaSwapRouter | None = None,
+    custom_executor: ToolExecutorFn | None = None,
+) -> FastAPI:
+    cfg = config or load_config(config_file)
+    rt = HarnessRuntime(
+        cfg,
+        config_file=config_file,
+        runtime_dir=runtime_dir,
+        router=router,
+        custom_executor=custom_executor,
+    )
+
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        await rt.startup()
+        try:
+            yield
+        finally:
+            await rt.shutdown()
+
+    app = FastAPI(title="Bounties Hunter — Local Security Assessment Harness", lifespan=lifespan)
+    app.state.runtime = rt
+
+    if STATIC_DIR.exists():
+        app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+
+    @app.get("/")
+    async def index():
+        return FileResponse(STATIC_DIR / "index.html")
+
+    @app.get("/api/health")
+    async def health():
+        mem = rt.resource_guard.sample_memory()
+        return {
+            "status": "ok",
+            "run_id": rt.event_logger.run_id,
+            "server_host": rt.config.server.host,
+            "memory": mem.to_dict(),
+            "single_model_mode": rt.router.single_model_mode,
+            "models_count": len(rt.router.get_cached_models()),
+            "is_first_run": rt.onboarding.is_first_run(),
+            "startup_needs_attention": bool(rt.startup_report and rt.startup_report.needs_attention),
+            "active_missions": len(rt.missions),
+        }
+
+    # --- Local LLM Models ---
+    @app.get("/api/models")
+    async def get_models(refresh: bool = False):
+        if refresh or not rt.router.get_cached_models():
+            try:
+                await rt.router.discover_models()
+            except Exception:
+                pass
+        return {
+            "base_url": rt.router.config.base_url,
+            "models": rt.router.get_cached_models(),
+            "roles": rt.router.role_assignments,
+            "valid_roles": list(VALID_ROLES),
+            "single_model_mode": rt.router.single_model_mode,
+            "refusal_events": rt.router.refusal_events[-10:],
+        }
+
+    @app.post("/api/models/assign")
+    async def assign_model(req: ModelAssignRequest):
+        try:
+            rt.router.set_role_model(req.role, req.model_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        rt.event_logger.info(
+            EventCategory.CONFIG,
+            "LLM_ROLE_ASSIGNED",
+            f"Assigned model '{req.model_id}' to role '{req.role}'",
+            component="server",
+            details={"role": req.role, "model_id": req.model_id},
+        )
+        await rt.hub.broadcast("models_updated", {"roles": rt.router.role_assignments})
+        return {"roles": rt.router.role_assignments}
+
+    # --- Event Log & Startup Diagnostics ---
+    @app.get("/api/events")
+    async def list_events(
+        min_severity: str | None = Query(default=None),
+        category: str | None = Query(default=None),
+        run_id: str | None = Query(default=None),
+        mission_id: str | None = Query(default=None),
+        limit: int = Query(default=150, ge=1, le=1000),
+    ):
+        events = rt.event_logger.read_events(
+            run_id=run_id,
+            mission_id=mission_id,
+            min_severity=min_severity,
+            category=category,
+            limit=limit,
+        )
+        return {
+            "current_run_id": rt.event_logger.run_id,
+            "runs": rt.event_logger.list_runs(),
+            "events": events,
+        }
+
+    @app.get("/api/diagnostics/startup")
+    async def get_startup_diagnostics():
+        if rt.startup_report is None:
+            rt.startup_report = StartupDiagnosticsAnalyzer(rt.event_logger, rt.config).analyze_previous_run()
+        return rt.startup_report.to_dict()
+
+    @app.post("/api/diagnostics/apply")
+    async def apply_diagnostic_proposal(req: ApplyConfigProposalRequest):
+        try:
+            backup_path, _ = apply_config_proposal(
+                rt.config_file,
+                req.config_path,
+                req.proposed_value,
+                event_logger=rt.event_logger,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        rt.config = load_config(rt.config_file)
+        if rt.startup_report is not None:
+            for p in rt.startup_report.proposals:
+                if p.config_path == req.config_path or (req.proposal_id and p.proposal_id == req.proposal_id):
+                    p.applied = True
+        return {
+            "applied": True,
+            "config_path": req.config_path,
+            "new_value": req.proposed_value,
+            "backup_path": str(backup_path),
+        }
+
+    # --- First-Run AI-Orchestrated Onboarding ---
+    @app.get("/api/onboarding/status")
+    async def onboarding_status():
+        diag = rt.onboarding.doctor.diagnose(extra_llm_endpoints=[rt.router.config.base_url])
+        return {
+            "is_first_run": rt.onboarding.is_first_run(),
+            "state": rt.onboarding.load_setup_state(),
+            "diagnosis": diag.to_dict(),
+            "current_plan": rt.onboarding.current_plan.to_dict() if rt.onboarding.current_plan else None,
+        }
+
+    @app.post("/api/onboarding/plan")
+    async def onboarding_plan(req: OnboardingPlanRequest):
+        plan = await rt.onboarding.build_setup_plan(
+            llm_base_url=req.llm_base_url,
+            primary_model=req.primary_model,
+            utility_model=req.utility_model,
+            router=rt.router if req.llm_base_url.rstrip("/") == rt.router.config.base_url else None,
+        )
+        return plan.to_dict()
+
+    @app.post("/api/onboarding/step")
+    async def onboarding_step(req: OnboardingStepRequest):
+        plan = rt.onboarding.current_plan
+        if plan is None:
+            raise HTTPException(status_code=400, detail="Generate an onboarding setup plan first via POST /api/onboarding/plan")
+        if req.skip:
+            step = next((s for s in plan.steps if s.id == req.step_id), None)
+            if step is None:
+                raise HTTPException(status_code=404, detail=f"Step '{req.step_id}' not found")
+            step.status = "SKIPPED"
+            return step.to_dict()
+        try:
+            step = await rt.onboarding.execute_step(plan, req.step_id, router=rt.router, dry_run=req.dry_run)
+        except ValueError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        return step.to_dict()
+
+    @app.post("/api/onboarding/complete")
+    async def onboarding_complete():
+        plan = rt.onboarding.current_plan
+        diag = rt.onboarding.doctor.diagnose(extra_llm_endpoints=[rt.router.config.base_url])
+        base_url = plan.llm_base_url if plan else rt.router.config.base_url
+        primary = plan.primary_model if plan else rt.router.get_model_for_role("orchestrator")
+        util = plan.utility_model if plan else rt.router.get_model_for_role("utility_compactor")
+        rt.onboarding.mark_setup_complete(diag, base_url, primary, util)
+        return {"setup_completed": True, "state": rt.onboarding.load_setup_state()}
+
+    # --- Missions & Live Orchestrator Controls ---
+    @app.get("/api/missions")
+    async def list_missions():
+        items = []
+        for mid, orch in rt.missions.items():
+            m = orch.store.get_mission(mid) or {}
+            items.append(
+                {
+                    "mission_id": mid,
+                    "target": m.get("target", orch.target),
+                    "status": orch.status.value,
+                    "autonomy_mode": orch.gate.mode.value,
+                    "findings_count": len(orch.store.list_findings(mid)),
+                    "tries_count": len(orch.store.list_tries(mid)),
+                }
+            )
+        return {"missions": items}
+
+    @app.post("/api/missions")
+    async def create_and_start_mission(req: StartMissionRequest):
+        mission_id = f"m-{uuid.uuid4().hex[:8]}"
+        hosts = list(req.hosts)
+        urls = list(req.urls)
+        if req.target.startswith(("http://", "https://")) and req.target not in urls:
+            urls.append(req.target)
+        elif not req.cidrs and not req.domains and not req.ssids and not req.local_paths and req.target not in hosts:
+            hosts.append(req.target)
+
+        try:
+            allowlist = Allowlist(
+                mission_id=mission_id,
+                owner_type=req.owner_type,
+                written_authorization_ref=req.written_authorization_ref,
+                non_destructive_only=True,
+                cidrs=req.cidrs,
+                hosts=hosts,
+                domains=req.domains,
+                urls=urls,
+                ssids=req.ssids,
+                local_paths=req.local_paths,
+                excluded_hosts=req.excluded_hosts,
+                max_rps=rt.config.runner.default_rate_limit_rps,
+            )
+            orch = MissionOrchestrator(
+                mission_id=mission_id,
+                prompt=req.prompt,
+                target=req.target,
+                allowlist=allowlist,
+                config=rt.config,
+                mission_dir=rt.missions_dir / mission_id,
+                autonomy_mode=req.autonomy_mode,
+                max_hours=req.max_hours,
+                router=rt.router,
+                playbook_store=rt.playbook_store,
+                event_logger=rt.event_logger,
+                resource_guard=rt.resource_guard,
+                custom_executor=rt.custom_executor,
+                on_ui_event=rt.hub.broadcast,
+            )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        rt.missions[mission_id] = orch
+        task = asyncio.create_task(orch.run(max_steps=req.max_steps))
+        rt.mission_tasks[mission_id] = task
+        return {
+            "mission_id": mission_id,
+            "status": orch.status.value,
+            "autonomy_mode": orch.gate.mode.value,
+        }
+
+    def _get_orch(mission_id: str) -> MissionOrchestrator:
+        orch = rt.missions.get(mission_id)
+        if orch is None:
+            raise HTTPException(status_code=404, detail=f"Mission '{mission_id}' not found")
+        return orch
+
+    @app.get("/api/missions/{mission_id}")
+    async def get_mission(mission_id: str):
+        orch = _get_orch(mission_id)
+        return {
+            "mission": orch.store.get_mission(mission_id),
+            "status": orch.status.value,
+            "autonomy_mode": orch.gate.mode.value,
+            "step_num": orch.step_num,
+            "context_tokens": orch.context_compiler.last_compiled_tokens,
+            "context_window": rt.config.llm.context_window_tokens,
+            "compaction_count": orch.store.count_checkpoints(mission_id),
+            "chat_messages": orch.store.list_chat_messages(mission_id),
+            "hypotheses": orch.store.list_hypotheses(mission_id),
+            "tries": orch.store.list_tries(mission_id),
+            "findings": orch.store.list_findings(mission_id),
+            "approvals": orch.store.list_approvals(mission_id),
+            "lessons": orch.store.list_lessons(mission_id, limit=30),
+            "assets": orch.store.list_assets(mission_id),
+            "report_paths": {k: str(v) for k, v in orch.last_report_paths.items()},
+        }
+
+    @app.post("/api/missions/{mission_id}/steer")
+    async def steer_mission(mission_id: str, req: SteerRequest):
+        orch = _get_orch(mission_id)
+        orch.steer(req.message)
+        await rt.hub.broadcast("chat", {"mission_id": mission_id, "role": "operator", "content": req.message})
+        return {"ok": True}
+
+    @app.post("/api/missions/{mission_id}/mode")
+    async def switch_mode(mission_id: str, req: ModeRequest):
+        orch = _get_orch(mission_id)
+        orch.set_autonomy_mode(req.autonomy_mode)
+        await rt.hub.broadcast("mode_changed", {"mission_id": mission_id, "autonomy_mode": req.autonomy_mode.value})
+        return {"autonomy_mode": orch.gate.mode.value}
+
+    @app.post("/api/missions/{mission_id}/pause")
+    async def pause_mission(mission_id: str):
+        orch = _get_orch(mission_id)
+        orch.pause()
+        await rt.hub.broadcast("status_change", {"mission_id": mission_id, "status": orch.status.value})
+        return {"status": orch.status.value}
+
+    @app.post("/api/missions/{mission_id}/resume")
+    async def resume_mission(mission_id: str):
+        orch = _get_orch(mission_id)
+        orch.resume()
+        await rt.hub.broadcast("status_change", {"mission_id": mission_id, "status": orch.status.value})
+        return {"status": orch.status.value}
+
+    @app.post("/api/missions/{mission_id}/stop")
+    async def stop_mission(mission_id: str):
+        orch = _get_orch(mission_id)
+        orch.stop()
+        return {"status": "STOPPING"}
+
+    @app.post("/api/missions/{mission_id}/approvals/{approval_id}")
+    async def resolve_approval(mission_id: str, approval_id: int, req: ApprovalResolutionRequest):
+        orch = _get_orch(mission_id)
+        res = orch.gate.resolve(
+            approval_id,
+            req.decision,
+            edited_args=req.edited_args,
+            operator_note=req.operator_note,
+        )
+        await rt.hub.broadcast(
+            "approval_resolved",
+            {"mission_id": mission_id, "approval_id": approval_id, "decision": res.decision.value},
+        )
+        return {"approval_id": approval_id, "decision": res.decision.value}
+
+    @app.get("/api/missions/{mission_id}/artifacts/{filename}")
+    async def read_artifact(mission_id: str, filename: str):
+        orch = _get_orch(mission_id)
+        safe = Path(filename).name
+        fpath = orch.evidence_store.dir / safe
+        if not fpath.exists():
+            raise HTTPException(status_code=404, detail="Artifact not found")
+        return PlainTextResponse(fpath.read_text(encoding="utf-8", errors="replace"))
+
+    # --- Live Streaming (WebSocket + SSE) ---
+    @app.websocket("/ws")
+    async def websocket_endpoint(ws: WebSocket):
+        await rt.hub.register_ws(ws)
+        try:
+            while True:
+                await ws.receive_text()
+        except WebSocketDisconnect:
+            rt.hub.unregister_ws(ws)
+
+    @app.get("/api/stream")
+    async def sse_stream():
+        q = rt.hub.register_sse()
+
+        async def _gen():
+            try:
+                while True:
+                    msg = await q.get()
+                    yield f"data: {json.dumps(msg)}\n\n"
+            finally:
+                rt.hub.unregister_sse(q)
+
+        return StreamingResponse(_gen(), media_type="text/event-stream")
+
+    return app

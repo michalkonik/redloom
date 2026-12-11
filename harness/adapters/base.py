@@ -1,0 +1,176 @@
+"""Base ToolAdapter abstraction with cgroup-capped execution & error classification."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+from abc import ABC, abstractmethod
+from pathlib import Path
+from typing import Any
+
+from harness.models import RiskLevel, StructuredToolResult
+
+
+SYNTAX_ERR_PATTERNS = (
+    re.compile(r"unknown flag|unrecognized option|invalid option|usage:|flag provided but not defined|unknown argument", re.IGNORECASE),
+)
+RATE_LIMIT_PATTERNS = (
+    re.compile(r"\b429\b|too many requests|rate limit|waf detected|access denied by waf|cloudflare|blocked by firewall|throttl", re.IGNORECASE),
+)
+AUTH_REQUIRED_PATTERNS = (
+    re.compile(r"\b401\b|\b403\b|unauthorized|authentication required|invalid credentials|access_denied|login required", re.IGNORECASE),
+)
+
+
+class ToolAdapter(ABC):
+    """Normalized wrapper + deterministic parser for one security assessment tool."""
+
+    name: str = "base"
+    aliases: tuple[str, ...] = ()
+    layer: str = "general"
+    default_risk: RiskLevel = RiskLevel.LOW
+    is_heavy: bool = False
+    requires_kali: bool = False
+    binary_name: str = ""
+
+    def resolve_binary(self, tools_root: Path | None = None) -> list[str]:
+        """Resolve local binary in ~/.tools/bin, ~/.tools/venvs, PATH, or kali-run."""
+        root = (tools_root or Path("~/.tools")).expanduser()
+        exe = self.binary_name or self.name
+
+        if self.requires_kali:
+            kali_run = root / "bin" / "kali-run"
+            if kali_run.exists():
+                return [str(kali_run), exe]
+            if shutil.which("kali-run"):
+                return ["kali-run", exe]
+
+        venv_bin = root / "venvs" / self.name.lower() / "bin" / exe
+        if venv_bin.exists():
+            return [str(venv_bin)]
+
+        local_bin = root / "bin" / exe
+        if local_bin.exists():
+            return [str(local_bin)]
+
+        found = shutil.which(exe)
+        if found:
+            return [found]
+
+        if self.requires_kali:
+            return ["kali-run", exe]
+        return [exe]
+
+    def build_command(
+        self,
+        target: str,
+        args: list[str],
+        *,
+        tools_root: Path | None = None,
+        env_overrides: dict[str, str] | None = None,
+    ) -> tuple[list[str], dict[str, str]]:
+        """Return (argv, env) ready for subprocess execution."""
+        cmd = self.resolve_binary(tools_root) + list(args)
+        if target and target not in args:
+            cmd.append(target)
+        env = dict(os.environ)
+        if env_overrides:
+            env.update(env_overrides)
+        return cmd, env
+
+    def to_stealth_args(self, args: list[str]) -> list[str]:
+        """Return a lower-rate/stealth variant of args when WAF/rate-limiting occurs."""
+        return list(args)
+
+    @staticmethod
+    def classify_error(exit_code: int, stdout: str, stderr: str, timed_out: bool = False) -> str:
+        if timed_out:
+            return "TIMEOUT"
+        combined = f"{stdout}\n{stderr}"
+        if any(p.search(combined) for p in RATE_LIMIT_PATTERNS):
+            return "RATE_LIMITED"
+        if exit_code != 0:
+            if any(p.search(combined) for p in SYNTAX_ERR_PATTERNS):
+                return "SYNTAX_ERR"
+            if any(p.search(combined) for p in AUTH_REQUIRED_PATTERNS):
+                return "AUTH_REQUIRED"
+            return "TOOL_CRASH"
+        return ""
+
+    @abstractmethod
+    def parse_output(
+        self,
+        *,
+        target: str,
+        args: list[str],
+        exit_code: int,
+        duration_s: float,
+        stdout: str,
+        stderr: str,
+        timed_out: bool = False,
+    ) -> StructuredToolResult:
+        """Deterministically parse raw stdout/stderr into a StructuredToolResult."""
+
+
+class GenericCliAdapter(ToolAdapter):
+    """Fallback parser for CLI tools that output line-based diagnostics."""
+
+    def __init__(
+        self,
+        name: str,
+        *,
+        layer: str = "general",
+        default_risk: RiskLevel = RiskLevel.LOW,
+        is_heavy: bool = False,
+        requires_kali: bool = False,
+        binary_name: str = "",
+        aliases: tuple[str, ...] = (),
+    ) -> None:
+        self.name = name
+        self.layer = layer
+        self.default_risk = default_risk
+        self.is_heavy = is_heavy
+        self.requires_kali = requires_kali
+        self.binary_name = binary_name or name
+        self.aliases = aliases
+
+    def parse_output(
+        self,
+        *,
+        target: str,
+        args: list[str],
+        exit_code: int,
+        duration_s: float,
+        stdout: str,
+        stderr: str,
+        timed_out: bool = False,
+    ) -> StructuredToolResult:
+        err_kind = self.classify_error(exit_code, stdout, stderr, timed_out=timed_out)
+        cves = sorted(set(re.findall(r"CVE-\d{4}-\d{4,7}", stdout, re.IGNORECASE)))
+        candidate_findings: list[dict[str, Any]] = []
+        for cve in cves:
+            candidate_findings.append(
+                {
+                    "verifier_type": "cve_kev_match",
+                    "cve_cwe": cve.upper(),
+                    "title": f"{self.name} reported {cve.upper()}",
+                    "severity": "HIGH",
+                    "affected_asset": target,
+                    "proof_summary": f"Deterministic output from {self.name} matched {cve.upper()} on {target}.",
+                }
+            )
+        lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+        return StructuredToolResult(
+            tool_name=self.name,
+            target=target,
+            args=args,
+            exit_code=exit_code,
+            duration_s=duration_s,
+            raw_stdout=stdout,
+            raw_stderr=stderr,
+            candidate_findings=candidate_findings,
+            signals={"line_count": len(lines), "cves": cves},
+            error_kind=err_kind,
+            summary_text=f"{self.name} completed in {duration_s:.1f}s (rc={exit_code}, lines={len(lines)}, cves={len(cves)})",
+        )

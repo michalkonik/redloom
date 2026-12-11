@@ -1,0 +1,69 @@
+"""Registry mapping every Section 7 tool name and alias to its ToolAdapter."""
+
+from __future__ import annotations
+
+from harness.adapters.base import GenericCliAdapter, ToolAdapter
+from harness.adapters.code_and_host import (
+    DatabaseClientAdapter,
+    GitleaksAdapter,
+    SemgrepAdapter,
+    TrivyAdapter,
+)
+from harness.adapters.network import NetExecAdapter, NmapAdapter, TestSSLAdapter
+from harness.adapters.web import HttpProbeAdapter, NucleiAdapter, ReconWebAdapter, SqlmapAdapter
+from harness.adapters.wireless_and_social import (
+    SocialPostureAdapter,
+    SubHarnessAdapter,
+    WifiAdapter,
+)
+from harness.models import RiskLevel
+
+
+class AdapterRegistry:
+    def __init__(self) -> None:
+        self._adapters: dict[str, ToolAdapter] = {}
+        self._register_defaults()
+
+    def register(self, adapter: ToolAdapter) -> None:
+        self._adapters[adapter.name.lower()] = adapter
+        for alias in adapter.aliases:
+            self._adapters[alias.lower()] = adapter
+
+    def _register_defaults(self) -> None:
+        for adapter in (
+            NmapAdapter(),
+            TestSSLAdapter(),
+            NetExecAdapter(),
+            NucleiAdapter(),
+            ReconWebAdapter(),
+            SqlmapAdapter(),
+            HttpProbeAdapter(),
+            SemgrepAdapter(),
+            GitleaksAdapter(),
+            TrivyAdapter(),
+            DatabaseClientAdapter(),
+            WifiAdapter(),
+            SocialPostureAdapter(),
+            SubHarnessAdapter("strix", "strix", default_risk=RiskLevel.INTRUSIVE),
+            SubHarnessAdapter("shannon", "shannon", default_risk=RiskLevel.INTRUSIVE),
+            SubHarnessAdapter("stride_gpt", "stride_gpt", default_risk=RiskLevel.PASSIVE),
+            SubHarnessAdapter("vulnhuntr", "vulnhuntr", default_risk=RiskLevel.PASSIVE),
+            GenericCliAdapter("routersploit", layer="router", default_risk=RiskLevel.INTRUSIVE, requires_kali=True),
+            GenericCliAdapter("binwalk", layer="firmware", default_risk=RiskLevel.PASSIVE, requires_kali=True),
+            GenericCliAdapter("emba", layer="firmware", default_risk=RiskLevel.PASSIVE, is_heavy=True),
+            GenericCliAdapter("arp-scan", layer="network", default_risk=RiskLevel.LOW, requires_kali=True),
+            GenericCliAdapter("avahi-browse", layer="network", default_risk=RiskLevel.PASSIVE, requires_kali=True),
+            GenericCliAdapter("hexstrike_mcp", layer="mcp", default_risk=RiskLevel.LOW),
+            GenericCliAdapter("promptfoo", layer="llm_target", default_risk=RiskLevel.LOW),
+            GenericCliAdapter("garak", layer="llm_target", default_risk=RiskLevel.INTRUSIVE),
+        ):
+            self.register(adapter)
+
+    def get(self, tool_name: str) -> ToolAdapter:
+        key = tool_name.strip().lower()
+        if key in self._adapters:
+            return self._adapters[key]
+        return GenericCliAdapter(key)
+
+    def list_tools(self) -> list[str]:
+        return sorted(self._adapters.keys())
