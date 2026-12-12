@@ -29,6 +29,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from harness.core.autoresearch import ResultsLedger
+from harness.core.markdown_brain import MarkdownBrain
 from harness.core.profile_library import BOUNTY_ID_RE, SECONDARY_HARNESS_NAMES
 from harness.llm.router import LlamaSwapRouter
 
@@ -644,8 +645,14 @@ class AssessmentPlan:
 class BountyPlanRefiner:
     """Karpathy Keep/Discard ratchet loop for iterative pre-execution planning & tool selection."""
 
-    def __init__(self, router: LlamaSwapRouter | None = None) -> None:
+    def __init__(
+        self,
+        router: LlamaSwapRouter | None = None,
+        *,
+        brain: MarkdownBrain | None = None,
+    ) -> None:
         self.router = router
+        self.brain = brain or MarkdownBrain()
 
     def _compute_exclusions(self, bounty_ctx: BountyBriefContext) -> list[dict[str, str]]:
         combined_rules = " \n ".join(bounty_ctx.must_not_do + bounty_ctx.non_qualifying).lower()
@@ -848,37 +855,58 @@ class BountyPlanRefiner:
         available_tools: set[str],
         excluded_layers: set[str],
         prior_discards: list[str],
+        tool_catalog_text: str = "",
+        workflow: str = "",
     ) -> tuple[list[dict[str, Any]], list[str], list[str]] | None:
         if self.router is None:
             return None
         try:
             cand = copy.deepcopy(layers)
+            strategy_md = self.brain.compose_strategy_prompt(
+                workflow=workflow,
+                playbooks=("bounty-strategy", "tool-selection", "finding-chaining"),
+                max_chars=4500,
+            )
             prompt = (
-                "You are running a Karpathy autoresearch Keep/Discard planning ratchet for a bug bounty assessment.\n"
+                f"{strategy_md}\n\n"
+                f"{tool_catalog_text or ('Installed Tools: ' + json.dumps(sorted(available_tools)[:40]))}\n\n"
+                "--- PLANNING RATCHET STATE ---\n"
                 f"Planning Round: {round_num}\n"
-                f"Bounty Program: {bounty_ctx.bounty_id} {bounty_ctx.program_name} ({bounty_ctx.reward_summary})\n"
-                f"Qualifying Findings: {json.dumps(bounty_ctx.qualifying_findings[:10])}\n"
-                f"Must-Not-Do Rules: {json.dumps(bounty_ctx.must_not_do[:10])}\n"
+                f"Bounty Program: {bounty_ctx.bounty_id} {bounty_ctx.program_name} (Reward: {bounty_ctx.reward_summary})\n"
+                f"Qualifying Findings (END GOAL): {json.dumps(bounty_ctx.qualifying_findings[:12])}\n"
+                f"Reward Table: {json.dumps(bounty_ctx.reward_table[:6])}\n"
+                f"Must-Not-Do Rules (STRICT): {json.dumps(bounty_ctx.must_not_do[:10])}\n"
                 f"Test Accounts Available: {len(bounty_ctx.test_accounts)}\n"
                 f"Phase-0 Target Profile: tech_stack={initial_profile.get('tech_stack')}, "
-                f"open_ports={initial_profile.get('open_ports')}, waf={initial_profile.get('waf')}\n"
-                f"Installed Tools: {sorted(available_tools)[:40]}\n"
+                f"open_ports={initial_profile.get('open_ports')}, waf={initial_profile.get('waf')}, "
+                f"endpoints={initial_profile.get('endpoints', [])[:10]}\n"
                 f"Excluded Layers (NEVER RE-ADD): {sorted(excluded_layers)}\n"
                 f"Previously Discarded Plan Mutations (DO NOT REPEAT): {json.dumps(prior_discards[-5:])}\n"
                 f"Current Best Plan: {json.dumps(cand[:10])}\n\n"
-                "Propose a targeted mutation that improves reward probability, tool fit, or WAF/policy compliance. "
+                "Reason over ALL accessible tools and secondary harnesses above to improve our chances of winning "
+                "the financial bounty reward through smart tool selection and finding chaining. "
                 "Return ONLY valid JSON with keys:\n"
                 '{"critique_points": ["..."], "improvements_applied": ["..."], '
-                '"priority_adjustments": {"<layer_name>": <float 60..99>}}'
+                '"priority_adjustments": {"<layer_name>": <float 60..99>}, '
+                '"tool_selections": {"<layer_name>": ["<ready_tool>", ...]}, '
+                '"harness_selections": {"<layer_name>": ["<ready_harness>", ...]}, '
+                '"rationale_updates": {"<layer_name>": "<chaining & bounty ROI rationale>"}}'
             )
             resp = await self.router.chat(
                 role="orchestrator",
                 messages=[
-                    {"role": "system", "content": "Return compact valid JSON only. Never weaken program exclusions."},
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are an autonomous bug bounty strategist running a Karpathy Keep/Discard planning ratchet. "
+                            "Your end goal is earning legitimate financial bounty rewards strictly within scope and policy. "
+                            "Return compact valid JSON only. Never weaken program exclusions or pick unavailable tools."
+                        ),
+                    },
                     {"role": "user", "content": prompt},
                 ],
                 temperature=0.2,
-                max_tokens=700,
+                max_tokens=850,
             )
             raw = resp.content.strip()
             m = re.search(r"\{.*\}", raw, re.DOTALL)
@@ -890,14 +918,37 @@ class BountyPlanRefiner:
             critique = [str(x).strip()[:240] for x in (data.get("critique_points") or []) if str(x).strip()][:5]
             improvements = [str(x).strip()[:240] for x in (data.get("improvements_applied") or []) if str(x).strip()][:5]
             adjustments = data.get("priority_adjustments") or {}
-            if isinstance(adjustments, dict):
-                for entry in cand:
-                    lname = str(entry["layer"])
-                    if lname in adjustments and lname not in excluded_layers:
-                        try:
-                            entry["priority"] = max(55.0, min(99.0, float(adjustments[lname])))
-                        except (TypeError, ValueError):
-                            pass
+            tool_sels = data.get("tool_selections") or {}
+            harn_sels = data.get("harness_selections") or {}
+            rat_updates = data.get("rationale_updates") or {}
+            for entry in cand:
+                lname = str(entry["layer"])
+                if lname in excluded_layers:
+                    continue
+                if isinstance(adjustments, dict) and lname in adjustments:
+                    try:
+                        entry["priority"] = max(55.0, min(99.0, float(adjustments[lname])))
+                    except (TypeError, ValueError):
+                        pass
+                if isinstance(tool_sels, dict) and isinstance(tool_sels.get(lname), list):
+                    valid_tools = [
+                        str(t).strip()
+                        for t in tool_sels[lname]
+                        if str(t).strip() and (not available_tools or str(t).strip() in available_tools)
+                    ]
+                    if valid_tools:
+                        entry["tools"] = list(dict.fromkeys(valid_tools))[:6]
+                if isinstance(harn_sels, dict) and isinstance(harn_sels.get(lname), list):
+                    valid_h = [
+                        str(h).strip()
+                        for h in harn_sels[lname]
+                        if str(h).strip() in SECONDARY_HARNESS_NAMES
+                        and (not available_tools or str(h).strip() in available_tools)
+                    ]
+                    if valid_h:
+                        entry["harnesses"] = list(dict.fromkeys(valid_h))[:4]
+                if isinstance(rat_updates, dict) and str(rat_updates.get(lname) or "").strip():
+                    entry["rationale"] = str(rat_updates[lname]).strip()[:260]
             cand.sort(key=lambda x: float(x["priority"]), reverse=True)
             return cand, critique, improvements
         except Exception:
@@ -912,6 +963,8 @@ class BountyPlanRefiner:
         bounty_ctx: BountyBriefContext,
         existing_profile: dict[str, Any] | None = None,
         available_tools: set[str] | None = None,
+        tool_catalog_text: str = "",
+        workflow: str = "",
         profile_id: str = "",
         mission_dir: Path | None = None,
         rounds: int = 3,
@@ -993,6 +1046,8 @@ class BountyPlanRefiner:
                 available_tools=avail,
                 excluded_layers=excluded_set,
                 prior_discards=prior_discards,
+                tool_catalog_text=tool_catalog_text,
+                workflow=workflow,
             )
             base_for_det = llm_out[0] if llm_out is not None else best_layers
             cand_layers, det_crit, det_imp = self._propose_deterministic_mutation(

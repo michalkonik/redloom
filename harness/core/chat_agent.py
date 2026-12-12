@@ -32,6 +32,7 @@ from harness.core.bounty_docs import BountyProgramLibrary, parse_account_details
 from harness.core.dossier import TargetDossierStore
 from harness.core.event_log import EventCategory, EventLogger
 from harness.core.host_doctor import HostDoctor
+from harness.core.markdown_brain import MarkdownBrain, format_tool_catalog_for_prompt
 from harness.core.planner import detect_command_type
 from harness.core.profile_library import BOUNTY_ID_RE, PROFILE_ID_RE, ProfileLibrary
 from harness.core.resource_guard import ResourceGuard
@@ -352,6 +353,7 @@ class OperatorChatAgent:
             auto_discover=bool(getattr(config.offensive, "auto_discover_installed_tools", True)),
             tools_root=self.tools_root,
         )
+        self.brain = MarkdownBrain(program_md_path=config.paths.resolve_program_md())
         self.offensive_mode: str = str(getattr(config.offensive, "default_mode", "posture"))
         self.event_logger = event_logger
         self.on_ui_event = on_ui_event
@@ -1196,7 +1198,17 @@ class OperatorChatAgent:
             "6. Adapt iteratively to previous tool outputs and stderr_excerpt: if a tool fails with SYNTAX_ERR, fix the flags or pivot to another tool.\n"
             "7. Never repeat an identical (tool, target, args) call that already ran in OBSERVATIONS.\n"
             "8. Choose action='final_answer' ONLY when you have thoroughly assessed the target across multiple relevant tools and include a detailed, evidence-backed final_report.\n"
-            "9. Output STRICT JSON matching the AgentStep schema."
+            "9. Output STRICT JSON matching the AgentStep schema.\n\n"
+            + self.brain.compose_strategy_prompt(
+                playbooks=("bounty-strategy", "tool-selection", "finding-chaining"),
+                max_chars=3000,
+            )
+        )
+        live_catalog_md = format_tool_catalog_for_prompt(
+            self.adapters,
+            target_kind="url" if (target or self.last_detected_target).startswith(("http://", "https://")) else "host",
+            check_availability=self.custom_executor is None,
+            max_tools=40,
         )
         user_payload = {
             "operator_request": message,
@@ -1204,6 +1216,7 @@ class OperatorChatAgent:
             "step": step,
             "max_steps": self.max_iterations,
             "available_tools": tool_catalog,
+            "live_tool_and_harness_catalog": live_catalog_md,
             "observations_so_far": observations,
             "host_summary": {
                 "os": ctx["host"]["os"],

@@ -25,6 +25,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 from harness.core.bounty_planner import BountyBriefContext
+from harness.core.markdown_brain import MarkdownBrain
 from harness.core.profile_library import ProfileLibrary
 from harness.llm.router import LlamaSwapRouter
 
@@ -237,6 +238,7 @@ class BountyReportLibrary:
     ) -> None:
         self.profile_library = profile_library
         self.router = router
+        self.brain = MarkdownBrain()
         self._lock = threading.Lock()
         if profile_library is not None and profile_library.repo_dir is not None:
             self.dir = profile_library.repo_dir / "reports"
@@ -289,7 +291,9 @@ class BountyReportLibrary:
         if self.router is None:
             return None
         try:
+            reporting_md = self.brain.load_playbook("bounty-reporting")
             prompt = (
+                f"{reporting_md[:2200]}\n\n"
                 "Write concise, professional bug bounty triage sections for a verified security finding.\n"
                 f"Program: {bounty_ctx.program_name if bounty_ctx else 'Authorized Assessment'} "
                 f"({bounty_ctx.bounty_id if bounty_ctx else 'Standalone'})\n"

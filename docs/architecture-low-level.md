@@ -359,6 +359,7 @@ erDiagram
 | `GET /api/profiles` · `GET /api/profiles/{id}` · `GET /api/profiles/{id}/raw` · `POST /api/profiles/{id}/retest` · `POST /api/profiles/sync` | List, view, download, re-test, and GitHub-sync permanent target `.md` profiles (`profiles/BP-XXXX-APP-NN-*.md`). |
 | `GET /api/bounties` · `POST /api/bounties/create` · `GET /api/bounties/{id}` · `POST /api/bounties/{id}/accounts` | Manage bug bounty program briefs (`bounties/BP-XXXX-*.md`) and operator-provided test accounts. |
 | `GET /api/reports` · `GET /api/reports/{id}` · `GET /api/reports/{id}/raw` | List, view, and download submission-ready qualifying bounty finding reports (`reports/BP-XXXX-RPT-NN-*.md`). |
+| `GET /api/brain` | Inspect the dynamically loaded Markdown brain (`program.md`, `playbooks/*.md`, `skills/*/SKILL.md`) and live READY/missing Tool & Secondary Harness Catalog. |
 | `WS /ws` · `GET /api/stream` | Real-time WebSocket and SSE streams for activity heartbeats, planning ratchet rounds, tool runs, tries, findings, dossier/vault updates, and RAM alerts. |
 
 ---
@@ -389,6 +390,7 @@ erDiagram
 | `harness/core/learner.py` | Deterministic outcome classification, info-gain scoring, Keep/Discard ratchet, typed negative constraints, lesson distillation. |
 | `harness/core/verifiers.py` | `EvidenceStore` (`SHA256SUMS`) and 14 deterministic Tier A / Tier B finding verifiers. |
 | `harness/core/orchestrator.py` | Outer multi-hour bounded (50–60 iter) campaign state machine, watchdogs, live steering, pause/resume checkpoints. |
+| `harness/core/markdown_brain.py` | Dynamic mtime-cached loader for `program.md`, `playbooks/*.md`, and `skills/*/SKILL.md` + `build_live_tool_catalog()` / `format_tool_catalog_for_prompt()` giving the AI live capability awareness. |
 | `harness/core/bounty_docs.py` | `/create-bounty-document` analyzer & `/add-bounty-account` store (`bounties/BP-XXXX-*.md` in private vault). |
 | `harness/core/profile_library.py` | Persistent per-target Markdown profile library (`profiles/BP-XXXX-APP-NN-*.md`) with private GitHub vault sync (`profiles/`, `bounties/`, `reports/`). |
 | `harness/core/bounty_planner.py` | Phase 0a bounty/attachment `.md` intake + Phase 0c `BountyPlanRefiner` Karpathy Keep/Discard planning ratchet (`plan_results.tsv`, 6-axis `score_assessment_plan()`). |
