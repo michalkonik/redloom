@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Bounties Hunter — Local Security Assessment Harness</title>
-  <link rel="stylesheet" href="/static/styles.css?v=8" />
+  <link rel="stylesheet" href="/static/styles.css?v=9" />
 </head>
 <body>
   <header class="topbar">
@@ -59,6 +59,7 @@
           <button onclick="applyTemplate('/pen-test-network-and-router ')">Router</button>
           <button onclick="applyTemplate('/pen-test-device ')">Device</button>
           <button onclick="applyTemplate('/pen-test-social-media-account ')">Social</button>
+          <button onclick="applyTemplate('/create-bounty-document ')">Bounty Doc</button>
           <label style="font-size:12px; color:var(--muted);" for="offensive-mode">Offensive mode:</label>
           <select id="offensive-mode" onchange="setOffensiveMode(this.value)" title="posture: passive 3rd-party checks · aggressive: active scanning/exploits on allowlisted targets incl. 3rd-party platforms · full-spectrum: aggressive + destructive (needs written authorization)">
             <option value="posture" selected>posture</option>
@@ -205,6 +206,13 @@
             <input id="profiles-filter" placeholder="Filter profiled applications by target, stack, tool..." oninput="renderProfilesList()" style="width:100%; padding:5px 8px; font-size:12px;" />
           </div>
           <div id="profiles-list" class="profiles-list">No profiled applications yet. Trigger a pen-test to create a permanent target profile.</div>
+          <div id="bounties-section" style="margin-top:14px;">
+            <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+              <strong style="font-size:12px;">Bug Bounty Program Briefs (<span id="cnt-bounties">0</span>)</strong>
+              <button class="small" onclick="applyTemplate('/create-bounty-document ')">+ Create Bounty Doc</button>
+            </div>
+            <div id="bounties-list" class="profiles-list">No bounty program briefs yet. Run <code>/create-bounty-document &lt;url&gt;</code> in chat.</div>
+          </div>
           <div id="profile-detail-view" class="profile-detail" style="display:none;">
             <div class="row" style="justify-content:space-between; margin-bottom:8px; flex-wrap:wrap; gap:6px;">
               <div>
@@ -306,6 +314,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=8"></script>
+  <script src="/static/app.js?v=9"></script>
 </body>
 </html>

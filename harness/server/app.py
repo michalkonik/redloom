@@ -16,6 +16,7 @@ from pydantic import BaseModel, Field
 
 from harness.config import HarnessConfig, REPO_ROOT, load_config
 from harness.core.autoresearch import ResultsLedger
+from harness.core.bounty_docs import BountyProgramLibrary
 from harness.core.chat_agent import OperatorChatAgent
 from harness.core.dossier import TargetDossierStore
 from harness.core.event_log import EventCategory, EventLogger
@@ -87,6 +88,12 @@ class ApprovalResolutionRequest(BaseModel):
     decision: ApprovalStatus
     edited_args: list[str] | None = None
     operator_note: str = ""
+
+
+class CreateBountyDocumentRequest(BaseModel):
+    url: str
+    pasted_text: str = ""
+    attachments: list[AttachmentPayload] = Field(default_factory=list)
 
 
 class ChatMessageRequest(BaseModel):
@@ -212,6 +219,11 @@ class HarnessRuntime:
                 auto_sync=self.config.paths.profiles_auto_sync,
                 event_logger=self.event_logger,
             )
+        self.bounty_library = BountyProgramLibrary(
+            self.runtime_dir / "bounties",
+            profile_library=self.profile_library,
+            router=self.router,
+        )
         self.chat_agent = OperatorChatAgent(
             config=self.config,
             router=self.router,
@@ -222,6 +234,7 @@ class HarnessRuntime:
             custom_executor=custom_executor,
             dossier=self.dossier,
             profile_library=self.profile_library,
+            bounty_library=self.bounty_library,
             max_iterations=self.config.mission.chat_max_iterations,
         )
         self.custom_executor = custom_executor
@@ -503,8 +516,12 @@ def create_app(
             # Start a mission automatically from the target detected in chat!
             extra_cidrs = [x.strip() for x in req.extra_allowlist if "/" in x]
             extra_hosts = [x.strip() for x in req.extra_allowlist if x.strip() and "/" not in x]
+            mission_attachments = list(req.attachments[:5])
+            bounty_att = (turn.metadata or {}).get("bounty_attachment")
+            if isinstance(bounty_att, dict) and bounty_att.get("content"):
+                mission_attachments.append(AttachmentPayload(**bounty_att))
             start_req = StartMissionRequest(
-                prompt=req.message,
+                prompt=req.message if not bounty_att else f"/pen-test-app {turn.detected_target} (bounty brief attached)",
                 target=turn.detected_target,
                 autonomy_mode=req.autonomy_mode,
                 offensive_mode=(req.offensive_mode or rt.config.offensive.default_mode),
@@ -512,7 +529,7 @@ def create_app(
                 cidrs=list(dict.fromkeys(turn.detected_cidrs + extra_cidrs)),
                 hosts=list(dict.fromkeys(turn.detected_hosts + extra_hosts)),
                 urls=turn.detected_urls,
-                attachments=req.attachments[:5],
+                attachments=mission_attachments[:5],
             )
             started = await create_and_start_mission(start_req)
             started_mission_id = started["mission_id"]
@@ -581,7 +598,52 @@ def create_app(
             "push": push_res,
             "repo": rt.profile_library.get_repo_status(),
             "profiles": rt.profile_library.list_profiles(),
+            "bounties": rt.bounty_library.list_bounties(),
         }
+
+    # --- Bug Bounty Program Documents (/create-bounty-document) ---
+    @app.get("/api/bounties")
+    async def list_bounty_documents():
+        return {
+            "bounties": rt.bounty_library.list_bounties(),
+            "repo": rt.profile_library.get_repo_status(),
+        }
+
+    @app.post("/api/bounties/create")
+    async def create_bounty_document(req: CreateBountyDocumentRequest):
+        res = await rt.bounty_library.create_from_url(
+            req.url,
+            pasted_text=req.pasted_text,
+            attachments=[a.model_dump() for a in req.attachments[:5]],
+        )
+        if not res.get("ok"):
+            status = 422 if res.get("blocked_by_antibot") else 400
+            raise HTTPException(status_code=status, detail=res.get("error") or "Failed to create bounty document")
+        b = res["bounty"]
+        await rt.hub.broadcast(
+            "bounty_document_created",
+            {
+                "slug": b["slug"],
+                "program_name": b["program_name"],
+                "source_url": b["source_url"],
+                "last_updated": b["last_updated"],
+            },
+        )
+        return res
+
+    @app.get("/api/bounties/{slug}")
+    async def get_bounty_document(slug: str):
+        b = rt.bounty_library.get_bounty(slug)
+        if b is None:
+            raise HTTPException(status_code=404, detail=f"Bounty document '{slug}' not found")
+        return {"bounty": b, "repo": rt.profile_library.get_repo_status()}
+
+    @app.get("/api/bounties/{slug}/raw")
+    async def get_bounty_document_raw(slug: str):
+        b = rt.bounty_library.get_bounty(slug)
+        if b is None:
+            raise HTTPException(status_code=404, detail=f"Bounty document '{slug}' not found")
+        return PlainTextResponse(str(b.get("markdown", "")), media_type="text/markdown; charset=utf-8")
 
     @app.get("/api/profiles/{slug}")
     async def get_profiled_application(slug: str):
