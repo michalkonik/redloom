@@ -33,6 +33,9 @@ ALL_ASSESSMENT_LAYERS: tuple[str, ...] = (
     "lan_shares",
     "wifi",
     "account_takeover",
+    "surface_exposure",
+    "side_door",
+    "api_exhaustion",
 )
 
 # Compact fingerprints used to tag tech stack markers found in structured tool output.
@@ -350,7 +353,8 @@ class TargetProfile:
         http = bool({80, 443, 8000, 8080, 8443, 3000, 5000} & ports) or self.kind == "url" or target_kind == "url"
         layers = ["network"]
         if http or self.kind == "url":
-            layers += ["tls", "web_recon", "web_cve", "web_probe", "web_sqli", "api_surface"]
+            layers += ["tls", "web_recon", "web_cve", "web_probe", "web_sqli", "api_surface",
+                       "surface_exposure", "side_door", "api_exhaustion"]
         if ports & {5432, 3306, 6379, 27017, 1433}:
             layers.append("database")
         if ports & {445, 139, 111, 2049}:

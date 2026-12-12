@@ -282,6 +282,9 @@ class HttpProbeAdapter(ToolAdapter):
     default_risk = RiskLevel.LOW
     binary_name = "python3"
 
+    def binary_available(self, tools_root: Path | None = None) -> bool:
+        return True  # runs on the harness interpreter itself; always available.
+
     def build_command(
         self,
         target: str,
