@@ -4,12 +4,12 @@ A **localhost-served (`127.0.0.1` only), multi-hour, self-improving penetration 
 
 ```mermaid
 flowchart LR
-    Op["Operator Browser\n127.0.0.1:8787\nChat + 3-Mode Autonomy\n+ Offensive Mode + 6 Live Tabs"] <--> CP["FastAPI Control Plane\nOperatorChatAgent (ReAct)\n+ MissionOrchestrator (50-60 iter)\n+ TargetProfiler + CoverageMatrix"]
+    Op["Operator Browser\n127.0.0.1:8787\nChat + Attach .md + 3-Mode Autonomy\n+ Offensive Mode + 7 Live Tabs"] <--> CP["FastAPI Control Plane\nOperatorChatAgent (ReAct + Skills)\n+ MissionOrchestrator (Phase 0a/0b/0c + OODA)\n+ Karpathy Plan Ratchet + CoverageMatrix"]
     CP <--> LLM["Local llama-swap (:8080)\nqwen3.8-flash-next-uncensored\n+ gemma-4-26b-a4b-pool"]
-    CP --> Policy["Hard Policy Boundary\nScopeGuard + OffensiveMode\n+ RateLimit + audit.jsonl"]
+    CP --> Policy["Hard Policy Boundary\nScopeGuard + Bounty Exclusions\n+ RateLimit + audit.jsonl"]
     Policy --> Exec["Execution Plane\nBuilt-in Python Probes\n+ Host Tools (~/.tools + PATH)\n+ cybersec-kali + Sub-Harnesses"]
-    Exec --> Ver["Deterministic Verifiers\n9 Tier A (PoC) + 5 Tier B (Exposure)\n+ SHA256SUMS + TargetDossier"]
-    Ver --> Out["Persistent State & Reports\ntarget_profile.md + results.tsv\n+ report.md + SARIF 2.1.0 + JSON"]
+    Exec --> Ver["Deterministic Verifiers\n9 Tier A (PoC) + 5 Tier B (Exposure)\n+ Bounty Qualification Engine"]
+    Ver --> Out["Private GitHub Vault & Reports\nbounties/BP-XXXX + profiles/BP-XXXX-APP-NN\n+ reports/BP-XXXX-RPT-NN + plan_results.tsv"]
     CP <--> Guard["ResourceGuard (RAM Watchdog)\n& StartupDiagnostics (events.jsonl)"]
 ```
 
@@ -30,9 +30,17 @@ flowchart LR
 
 ## Core Capabilities
 
-1. **Dual Execution Engines — Conversational ReAct + Multi-Hour Campaign Loop:**
-   - **`OperatorChatAgent`:** Interactive Reason → Act → Observe loop (`chat_max_iterations: 30`) for host/tool Q&A, LAN/WiFi device discovery, and targeted live investigations, automatically highlighting detected session targets.
-   - **`MissionOrchestrator`:** Bounded Karpathy-style deep assessment loop (`min_iterations: 50`, `max_iterations: 60`, up to `6.0h` default) with **Phase 0 Target Profiling** (`target_profile.md` / `target_profile.json`), a **19-area / 17-layer `CoverageMatrix`**, escalating `TECHNIQUE_TIERS`, cross-seeding follow-up synthesis, and strategy escalation when layers stagnate.
+1. **Bounty-Driven Pre-Execution Pipeline & Karpathy Iterative Planning Ratchet:**
+   - **Phase 0a — Intelligence & Guardrail Intake (`bounty_planner.py`):** Consolidates the linked `BP-XXXX` bounty brief, any operator-attached `.md` policy/instruction file, existing vault profiles, and operator test accounts; enforces out-of-scope exclusions in `ScopeGuard` and records `BOUNTY_PROHIBITED` constraints *before* any probe runs.
+   - **Phase 0b — Initial Target Profiling (`TargetProfiler` + `ProfileLibrary`):** Profiles the target architecture/tech stack and creates/updates the initial permanent target `.md` profile (`profiles/BP-XXXX-APP-NN-<slug>.md`) in the private vault.
+   - **Phase 0c — Karpathy Keep/Discard Planning Ratchet (`BountyPlanRefiner`):** Iterates over the assessment plan and tool/secondary-harness selection (`planning_iterations: 3`, logged in `plan_results.tsv` via `ResultsLedger`) using a deterministic 6-axis objective rubric (policy compliance, qualifying reward alignment, host tool realism, test-account/WAF leverage, secondary harness staging, breadth). Strictly higher-scoring mutations are kept (`KEEP`); regressions are discarded (`DISCARD`) so execution begins only with a top-quality, reward-optimized plan.
+2. **Private GitHub Vault (`michalkonik/bounties-hunter-vault`) & Submission-Ready Qualifying Reports:**
+   - **Bug Bounty Program Briefs (`/create-bounty-document <url>`, `bounties/BP-XXXX-<slug>.md`):** Fetches and documents scope, qualifying reward matrices, non-qualifying exclusions, and legal/disqualification guardrails; `/add-bounty-account` attaches operator test accounts directly to the brief.
+   - **Incremental Target Profiles (`profiles/BP-XXXX-APP-NN-<slug>.md`):** Unambiguously linked to `BP-XXXX`, incremented after every counted iteration, viewable and re-testable from the **Profiled Applications** tab.
+   - **Submission-Ready Qualifying Finding Reports (`bounty_reports.py`, `reports/BP-XXXX-RPT-NN-<slug>.md`):** Whenever a verified finding qualifies for a bounty reward, the harness automatically evaluates policy compliance, argues why it qualifies against the program's published criteria and reward tier, writes a vendor/triager-ready `.md` report with safe reproduction steps and remediation, commits & pushes it to the private vault, and exposes one-click **Copy .md** / **Download .md** in the UI.
+3. **Dual Execution Engines — Conversational ReAct + Multi-Hour Campaign Loop:**
+   - **`OperatorChatAgent`:** Interactive Reason → Act → Observe loop (`chat_max_iterations: 30`) for host/tool Q&A, LAN/WiFi device discovery, `BP-XXXX` / `APP-NN` ID resolution, file attachments, and targeted live investigations.
+   - **`MissionOrchestrator`:** Bounded Karpathy-style deep assessment loop (`min_iterations: 50`, `max_iterations: 60`, up to `6.0h` default) with a **19-area / 17-layer `CoverageMatrix`**, escalating `TECHNIQUE_TIERS`, cross-seeding follow-up synthesis, and strategy escalation when layers stagnate.
 2. **Built-in Zero-Dependency Probes + Full Host Tool & Sub-Harness Orchestration:**
    - **Always-available Python probes** (`http_probe`, `surface_intel`, `side_door_probe`, `api_exhaustion`, `auth_fuzz`) ensure campaigns never stall when optional binaries are absent.
    - **Detached Strix orchestration (`strixctl`)** runs multi-agent Docker-sandboxed deep exploitation outside the 120 s one-shot tool timeout, alongside sub-harness adapters for `shannon`, `stride_gpt`, `vulnhuntr`, `hexstrike_mcp`, `promptfoo`, and `garak`.
@@ -84,6 +92,6 @@ docker compose -f docker/lab/docker-compose.yml up -d
 # Solo-test installed tools -> ~/.tools/versions.txt
 python3 scripts/solo_test_tools.py
 
-# Run full test suite (110 tests: unit, API, deep loop, Tier-1/Tier-2, Strix, dress rehearsal)
+# Run full test suite (unit, API, deep loop, Karpathy planning ratchet, bounty reports, Tier-1/Tier-2, Strix, dress rehearsal)
 .venv/bin/python3 -m pytest -v
 ```

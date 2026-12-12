@@ -1594,8 +1594,12 @@ class OperatorChatAgent:
                 self.history.append({"role": "assistant", "content": reply})
                 return ChatTurnResult(reply=reply, intent="question")
 
-        # 1. Explicit request to launch a multi-hour background MissionOrchestrator campaign
-        if target and self._wants_full_mission(combined_message):
+        # 1. Explicit request OR attached .md bounty/instruction file -> launch full structured MissionOrchestrator
+        has_md_attachment = any(
+            str(a.get("filename") or "").strip().lower().endswith(".md") and str(a.get("content") or "").strip()
+            for a in att_list
+        )
+        if target and (self._wants_full_mission(combined_message) or (has_md_attachment and not has_active)):
             cmd_type = detect_command_type(combined_message)
             meta_out: dict[str, Any] = {
                 "command_type": cmd_type,
@@ -1612,7 +1616,8 @@ class OperatorChatAgent:
             id_note = f" (linked to `{resolved_bounty_id}`)" if resolved_bounty_id else ""
             reply = (
                 f"Target detected: `{target}`{id_note} (workflow: `{cmd_type}`). "
-                f"Launching multi-hour background mission with Phase-0 deep profiling in `{autonomy_mode.value}` mode."
+                f"Launching structured mission: Phase 0a Intake → Phase 0b Initial Profiling → "
+                f"Phase 0c Karpathy Iterative Plan Refinement → Execution → Qualifying Bounty Reports (`{autonomy_mode.value}` mode)."
             )
             self.history.append({"role": "assistant", "content": reply})
             return ChatTurnResult(

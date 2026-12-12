@@ -17,6 +17,7 @@ from pydantic import BaseModel, Field
 from harness.config import HarnessConfig, REPO_ROOT, load_config
 from harness.core.autoresearch import ResultsLedger
 from harness.core.bounty_docs import BountyProgramLibrary
+from harness.core.bounty_reports import BountyReportLibrary
 from harness.core.chat_agent import OperatorChatAgent
 from harness.core.dossier import TargetDossierStore
 from harness.core.event_log import EventCategory, EventLogger
@@ -233,6 +234,11 @@ class HarnessRuntime:
             )
         self.bounty_library = BountyProgramLibrary(
             self.runtime_dir / "bounties",
+            profile_library=self.profile_library,
+            router=self.router,
+        )
+        self.bounty_report_library = BountyReportLibrary(
+            self.runtime_dir / "reports",
             profile_library=self.profile_library,
             router=self.router,
         )
@@ -612,7 +618,30 @@ def create_app(
             "repo": rt.profile_library.get_repo_status(),
             "profiles": rt.profile_library.list_profiles(),
             "bounties": rt.bounty_library.list_bounties(),
+            "reports": rt.bounty_report_library.list_reports(),
         }
+
+    # --- Submission-Ready Qualifying Bounty Finding Reports ---
+    @app.get("/api/reports")
+    async def list_bounty_reports():
+        return {
+            "reports": rt.bounty_report_library.list_reports(),
+            "repo": rt.profile_library.get_repo_status(),
+        }
+
+    @app.get("/api/reports/{identifier}")
+    async def get_bounty_report(identifier: str):
+        rpt = rt.bounty_report_library.get_report(identifier)
+        if rpt is None:
+            raise HTTPException(status_code=404, detail=f"Bounty report '{identifier}' not found")
+        return {"report": rpt, "repo": rt.profile_library.get_repo_status()}
+
+    @app.get("/api/reports/{identifier}/raw")
+    async def get_bounty_report_raw(identifier: str):
+        rpt = rt.bounty_report_library.get_report(identifier)
+        if rpt is None:
+            raise HTTPException(status_code=404, detail=f"Bounty report '{identifier}' not found")
+        return PlainTextResponse(str(rpt.get("markdown", "")), media_type="text/markdown; charset=utf-8")
 
     # --- Bug Bounty Program Documents (/create-bounty-document) ---
     @app.get("/api/bounties")
@@ -863,6 +892,8 @@ def create_app(
                 custom_executor=rt.custom_executor,
                 on_ui_event=rt.hub.broadcast,
                 profile_library=rt.profile_library,
+                bounty_library=rt.bounty_library,
+                bounty_report_library=rt.bounty_report_library,
                 operator_attachments=[a.model_dump() for a in req.attachments[:5]],
                 additional_context=req.additional_context,
                 bounty_id=resolved_bid,
@@ -897,6 +928,11 @@ def create_app(
             "context_tokens": orch.context_compiler.last_compiled_tokens,
             "context_window": rt.config.llm.context_window_tokens,
             "compaction_count": orch.store.count_checkpoints(mission_id),
+            "assessment_plan": orch.assessment_plan.to_dict() if orch.assessment_plan is not None else None,
+            "bounty_reports": [
+                {k: v for k, v in r.items() if k != "markdown"}
+                for r in orch.bounty_reports_created
+            ],
             "chat_messages": orch.store.list_chat_messages(mission_id),
             "hypotheses": orch.store.list_hypotheses(mission_id),
             "tries": orch.store.list_tries(mission_id),

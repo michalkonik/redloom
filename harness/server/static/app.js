@@ -1248,6 +1248,9 @@ function connectWS() {
         openBounty(activeProfileSlug, false);
       }
     }
+    if (msg.type === "bounty_report_created") {
+      loadReports();
+    }
     if (msg.type === "wave_synthesized") {
       appendChat("system", `Wave ${p.wave} synthesized: ${p.hypothesis_ids.length} new hypothesis(es) — ${p.reason}`);
     }
@@ -1297,8 +1300,10 @@ let pendingAttachments = [];
 let retestAttachments = [];
 let profilesState = { profiles: [], repo: {} };
 let bountiesState = { bounties: [], repo: {} };
+let reportsState = { reports: [], repo: {} };
 let activeProfileSlug = null;
-let activeVaultKind = "profile"; // "profile" | "bounty"
+let activeVaultKind = "profile"; // "profile" | "bounty" | "report"
+let activeVaultRawMd = "";
 
 function readFilesAsAttachments(fileList, maxFiles = 5, maxBytes = 200000) {
   const files = Array.from(fileList || []).slice(0, maxFiles);
@@ -1496,8 +1501,10 @@ async function syncProfilesRepo() {
     const data = await resp.json();
     profilesState = { profiles: data.profiles || [], repo: data.repo || {} };
     bountiesState = { bounties: data.bounties || [], repo: data.repo || {} };
+    reportsState = { reports: data.reports || [], repo: data.repo || {} };
     renderProfilesList();
     renderBountiesList();
+    renderReportsList();
     if (repoEl) {
       const r = data.repo || {};
       repoEl.textContent = `Vault repo: ${r.repo_url || r.repo_dir} [${r.last_sync_status || "done"}]`;
@@ -1569,15 +1576,101 @@ async function openBounty(slug, scrollTop = true) {
     document.getElementById("profiles-list").style.display = "none";
     const bSec = document.getElementById("bounties-section");
     if (bSec) bSec.style.display = "none";
+    const rSec = document.getElementById("reports-section");
+    if (rSec) rSec.style.display = "none";
     const detail = document.getElementById("profile-detail-view");
     detail.style.display = "block";
     document.getElementById("retest-panel").style.display = "none";
+    const btnRetest = document.getElementById("btn-retest-profile");
+    if (btnRetest) btnRetest.style.display = "none";
+    activeVaultRawMd = b.markdown || "";
     document.getElementById("profile-detail-title").textContent = b.program_name || slug;
     document.getElementById("profile-detail-meta").textContent = `Bounty Brief | ${b.platform || ""} | Reward: ${b.reward_summary || "-"} | Last Updated: ${b.last_updated || "-"}`;
     document.getElementById("profile-md-render").innerHTML = renderMarkdownToHtml(b.markdown || "");
     if (scrollTop) detail.scrollTop = 0;
   } catch (err) {
     appendChat("error", "Failed to load bounty brief: " + String(err));
+  }
+}
+
+async function loadReports() {
+  try {
+    const resp = await fetch("/api/reports");
+    if (!resp.ok) return;
+    reportsState = await resp.json();
+    const cnt = document.getElementById("cnt-reports");
+    if (cnt) cnt.textContent = String((reportsState.reports || []).length);
+    renderReportsList();
+  } catch (err) {
+    // ignore transient poll errors
+  }
+}
+
+function renderReportsList() {
+  const listEl = document.getElementById("reports-list");
+  if (!listEl) return;
+  const q = String((document.getElementById("profiles-filter") || {}).value || "").trim().toLowerCase();
+  const items = (reportsState.reports || []).filter((r) => {
+    if (!q) return true;
+    const hay = [r.report_id, r.bounty_id, r.profile_id, r.finding_title, r.severity, r.affected_asset, r.qualification_status].join(" ").toLowerCase();
+    return hay.includes(q);
+  });
+  if (!items.length) {
+    listEl.innerHTML = `<div class="msg system">No qualifying finding reports yet. Verified findings that qualify for a bounty reward are automatically drafted here.</div>`;
+    return;
+  }
+  listEl.innerHTML = items
+    .map((r) => {
+      const idKey = r.report_id || r.file_stem;
+      return `
+      <div class="profile-row" onclick="openReport('${escapeHtml(idKey)}')">
+        <div class="row" style="justify-content:space-between; align-items:center; gap:6px;">
+          <div class="row" style="gap:6px; align-items:center;">
+            <span class="badge badge-info mono">${escapeHtml(r.report_id || "RPT")}</span>
+            <strong class="mono">${escapeHtml(r.finding_title || r.slug)}</strong>
+          </div>
+          <div class="row" style="gap:4px;">
+            <span class="badge badge-GREEN">${escapeHtml(r.qualification_status || "QUALIFIES")}</span>
+            <span class="badge badge-muted">${escapeHtml(r.severity || "MEDIUM")}</span>
+          </div>
+        </div>
+        <div class="row" style="gap:10px; margin-top:4px; font-size:11px; color:var(--muted); flex-wrap:wrap;">
+          <span>Reward Tier: <strong class="mono">${escapeHtml(r.estimated_reward_tier || "-")}</strong></span>
+          <span>Asset: <strong class="mono">${escapeHtml(r.affected_asset || "-")}</strong></span>
+          ${r.bounty_id ? `<span>Program: <strong class="mono">${escapeHtml(r.bounty_id)}</strong></span>` : ""}
+          <span>Generated: <strong class="mono">${escapeHtml(r.created_at || "-")}</strong></span>
+        </div>
+      </div>
+    `;
+    })
+    .join("");
+}
+
+async function openReport(identifier, scrollTop = true) {
+  try {
+    const resp = await fetch(`/api/reports/${encodeURIComponent(identifier)}`);
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const r = data.report;
+    activeProfileSlug = r.report_id || identifier;
+    activeVaultKind = "report";
+    activeVaultRawMd = r.markdown || "";
+    document.getElementById("profiles-list").style.display = "none";
+    const bSec = document.getElementById("bounties-section");
+    if (bSec) bSec.style.display = "none";
+    const rSec = document.getElementById("reports-section");
+    if (rSec) rSec.style.display = "none";
+    const detail = document.getElementById("profile-detail-view");
+    detail.style.display = "block";
+    document.getElementById("retest-panel").style.display = "none";
+    const btnRetest = document.getElementById("btn-retest-profile");
+    if (btnRetest) btnRetest.style.display = "none";
+    document.getElementById("profile-detail-title").textContent = `[${r.report_id}] ${r.finding_title || identifier}`;
+    document.getElementById("profile-detail-meta").textContent = `Submission Report | ${r.qualification_status} | Severity: ${r.severity} | Est. Reward: ${r.estimated_reward_tier || "-"} | Asset: ${r.affected_asset || "-"}`;
+    document.getElementById("profile-md-render").innerHTML = renderMarkdownToHtml(r.markdown || "");
+    if (scrollTop) detail.scrollTop = 0;
+  } catch (err) {
+    appendChat("error", "Failed to load bounty finding report: " + String(err));
   }
 }
 
@@ -1638,6 +1731,11 @@ async function openProfile(slug, scrollTop = true) {
     if (bSec) bSec.style.display = "none";
     const detail = document.getElementById("profile-detail-view");
     detail.style.display = "block";
+    const rSec = document.getElementById("reports-section");
+    if (rSec) rSec.style.display = "none";
+    const btnRetest = document.getElementById("btn-retest-profile");
+    if (btnRetest) btnRetest.style.display = "inline-block";
+    activeVaultRawMd = prof.markdown || "";
     document.getElementById("profile-detail-title").textContent = prof.target || slug;
     document.getElementById("profile-detail-meta").textContent = `Last Updated: ${prof.last_updated || "-"} | Runs: ${prof.assessment_count || 1} | Findings: ${(prof.findings || []).length}`;
     document.getElementById("profile-md-render").innerHTML = renderMarkdownToHtml(prof.markdown || "");
@@ -1654,11 +1752,28 @@ function closeProfileDetail() {
   document.getElementById("profiles-list").style.display = "flex";
   const bSec = document.getElementById("bounties-section");
   if (bSec) bSec.style.display = "block";
+  const rSec = document.getElementById("reports-section");
+  if (rSec) rSec.style.display = "block";
+}
+
+async function copyActiveProfileMd() {
+  if (!activeVaultRawMd) return;
+  try {
+    await navigator.clipboard.writeText(activeVaultRawMd);
+    appendChat("system", `Copied Markdown for ${activeProfileSlug || "document"} to clipboard.`);
+  } catch (err) {
+    appendChat("error", "Clipboard copy failed: " + String(err));
+  }
 }
 
 function downloadActiveProfileMd() {
   if (!activeProfileSlug) return;
-  const base = activeVaultKind === "bounty" ? "/api/bounties/" : "/api/profiles/";
+  const base =
+    activeVaultKind === "bounty"
+      ? "/api/bounties/"
+      : activeVaultKind === "report"
+      ? "/api/reports/"
+      : "/api/profiles/";
   window.open(`${base}${encodeURIComponent(activeProfileSlug)}/raw`, "_blank");
 }
 
@@ -1729,6 +1844,7 @@ loadArchitecture();
 loadFindingsDossier();
 loadProfiles();
 loadBounties();
+loadReports();
 loadModels();
 loadStartupDiagnostics();
 loadEvents();

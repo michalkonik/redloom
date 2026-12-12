@@ -10,19 +10,21 @@ Every component runs strictly on the local workstation (`127.0.0.1`). Zero telem
 
 ```mermaid
 flowchart TB
-    Browser["Operator Browser UI (http://127.0.0.1:8787)<br/>Chat + Auto-Target Detection, 3-Mode Autonomy Slider, Offensive Mode Selector,<br/>6 Live Tabs (Architecture, Models, Hypotheses, Try Ledger, Findings Dossier, Events)"]
+    Browser["Operator Browser UI (http://127.0.0.1:8787)<br/>Chat + Attach .md + Auto-Target & BP/APP ID Resolution, 3-Mode Autonomy Slider,<br/>7 Live Tabs (Architecture, Models, Hypotheses, Try Ledger, Findings, Profiled Apps/Vault, Events)"]
 
     subgraph ControlPlane["Local Control Plane (FastAPI + Python Async Runtime)"]
         API["REST / WebSocket / SSE API (harness/server/app.py)"]
-        ChatAgent["OperatorChatAgent (Interactive ReAct Loop, <=30 steps)"]
-        Orch["MissionOrchestrator (Bounded 50-60 Iter Campaign Engine)"]
-        Profiler["TargetProfiler (Phase 0 -> target_profile.md/.json)"]
-        Coverage["CoverageMatrix (19 Areas / 17 Layers)"]
+        ChatAgent["OperatorChatAgent (Interactive ReAct + /create-bounty-document + /add-bounty-account)"]
+        Orch["MissionOrchestrator (Phase 0a Intake -> 0b Profile -> 0c Karpathy Plan Ratchet -> OODA)"]
+        PlanRefiner["BountyPlanRefiner (Karpathy Keep/Discard Planning Ratchet + plan_results.tsv)"]
+        Profiler["TargetProfiler (Phase 0b -> target_profile.md/.json + Vault Profile)"]
+        Coverage["CoverageMatrix (19 Areas / 17 Layers + Policy Exclusions)"]
         Planner["HypothesisPlanner (TECHNIQUE_TIERS + Priors + Novelty & Binary Gate)"]
         Learner["LearningRatchet (Keep/Discard + Typed Negative Constraints + results.tsv)"]
         Runner["ToolRunner (Inner 1..3 Retry + Anti-Loop + Heartbeat)"]
         Memory["ContextCompiler & MissionStore (Context Window as RAM)"]
         Dossier["TargetDossierStore (Incremental Findings Dossier)"]
+        Vault["Private GitHub Vault Libraries<br/>BountyProgramLibrary (BP-XXXX) + ProfileLibrary (APP-NN) + BountyReportLibrary (RPT-NN)"]
         ResGuard["ResourceGuard (4-Tier Host RAM Watchdog)"]
         Gate["ApprovalGate (interactive / semi-autonomous / autonomous)"]
         Verifier["DeterministicVerifier (9 Tier A PoC + 5 Tier B Exposure)"]
@@ -69,6 +71,10 @@ flowchart TB
     ChatAgent --> Scope
     ChatAgent --> Dossier
     Orch --> Profiler
+    Orch --> PlanRefiner
+    Orch <--> Vault
+    ChatAgent <--> Vault
+    PlanRefiner <--> Router
     Orch <--> Coverage
     Orch <--> Planner
     Orch <--> Runner
