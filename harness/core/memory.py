@@ -51,6 +51,10 @@ class MissionStore:
         schema_sql = (REPO_ROOT / "schemas" / "mission.sql").read_text(encoding="utf-8")
         with self._connect() as conn:
             conn.executescript(schema_sql)
+            # Migration: technique-tier column for deep iterative loop hypotheses (safe on re-run).
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(hypotheses)").fetchall()}
+            if "tier" not in cols:
+                conn.execute("ALTER TABLE hypotheses ADD COLUMN tier INTEGER NOT NULL DEFAULT 1")
 
     # --- Missions ---
     def create_mission(
@@ -202,6 +206,123 @@ class MissionStore:
             ).fetchall()
             return [dict(r) for r in rows]
 
+    # --- Coverage matrix (deep iterative loop) ---
+    def upsert_coverage_area(
+        self,
+        mission_id: str,
+        *,
+        area_key: str,
+        layer: str,
+        title: str,
+        priority: float = 50.0,
+        status: str = "APPLICABLE",
+        reason: str = "",
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO coverage_areas (mission_id, area_key, layer, title, priority, status, reason, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(mission_id, area_key) DO UPDATE SET
+                    layer = excluded.layer,
+                    title = excluded.title,
+                    priority = excluded.priority,
+                    status = excluded.status,
+                    reason = excluded.reason,
+                    updated_at = excluded.updated_at
+                """,
+                (mission_id, area_key, layer, title, priority, status, reason, utc_now_iso()),
+            )
+
+    def update_coverage_area(
+        self,
+        mission_id: str,
+        area_key: str,
+        *,
+        status: str | None = None,
+        tier_tested: int | None = None,
+        tries: int | None = None,
+        reason: str | None = None,
+    ) -> None:
+        updates = ["updated_at = ?"]
+        params: list[Any] = [utc_now_iso()]
+        if status is not None:
+            updates.append("status = ?")
+            params.append(status)
+        if tier_tested is not None:
+            updates.append("tier_tested = ?")
+            params.append(tier_tested)
+        if tries is not None:
+            updates.append("tries = ?")
+            params.append(tries)
+        if reason is not None:
+            updates.append("reason = ?")
+            params.append(reason)
+        params.extend([mission_id, area_key])
+        with self._connect() as conn:
+            conn.execute(
+                f"UPDATE coverage_areas SET {', '.join(updates)} WHERE mission_id = ? AND area_key = ?",
+                params,
+            )
+
+    def list_coverage_areas(self, mission_id: str) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM coverage_areas WHERE mission_id = ? ORDER BY priority DESC, id ASC",
+                (mission_id,),
+            ).fetchall()
+            return [dict(r) for r in rows]
+
+    # --- Typed negative constraints (Karpathy DISCARD ratchet) ---
+    def add_constraint(
+        self,
+        mission_id: str,
+        *,
+        scope_key: str,
+        constraint_type: str,
+        pattern: str = "",
+        remediation: str = "",
+    ) -> bool:
+        """Store a typed negative constraint. Returns True when it is genuinely new."""
+        with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT id FROM constraints WHERE mission_id = ? AND scope_key = ? AND constraint_type = ? AND pattern = ?",
+                (mission_id, scope_key, constraint_type, pattern),
+            ).fetchone()
+            if existing:
+                return False
+            conn.execute(
+                "INSERT INTO constraints (mission_id, scope_key, constraint_type, pattern, remediation, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+                (mission_id, scope_key, constraint_type, pattern, remediation, utc_now_iso()),
+            )
+            return True
+
+    def list_constraints(self, mission_id: str, scope_key: str | None = None) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if scope_key:
+                rows = conn.execute(
+                    "SELECT * FROM constraints WHERE mission_id = ? AND scope_key = ? ORDER BY id ASC",
+                    (mission_id, scope_key),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM constraints WHERE mission_id = ? ORDER BY id ASC",
+                    (mission_id,),
+                ).fetchall()
+            return [dict(r) for r in rows]
+
+    # --- Command-hash dedup helpers (zero wasted iterations) ---
+    def has_command_hash(self, mission_id: str, command_hash: str) -> bool:
+        return self.find_try_by_hash(mission_id, command_hash) is not None
+
+    def list_command_hashes(self, mission_id: str) -> set[str]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT DISTINCT command_hash FROM tries WHERE mission_id = ? AND command_hash IS NOT NULL",
+                (mission_id,),
+            ).fetchall()
+            return {str(r[0]) for r in rows if r[0]}
+
     # --- Hypotheses ---
     def add_hypothesis(
         self,
@@ -214,12 +335,13 @@ class MissionStore:
         max_attempts: int = 3,
         rationale: str = "",
         parent_evidence_ids: list[int] | None = None,
+        tier: int = 1,
     ) -> int:
         with self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO hypotheses (mission_id, title, component, layer, priority, status, attempts, max_attempts, rationale, parent_evidence_ids)
-                VALUES (?, ?, ?, ?, ?, 'PENDING', 0, ?, ?, ?)
+                INSERT INTO hypotheses (mission_id, title, component, layer, priority, status, attempts, max_attempts, rationale, parent_evidence_ids, tier)
+                VALUES (?, ?, ?, ?, ?, 'PENDING', 0, ?, ?, ?, ?)
                 """,
                 (
                     mission_id,
@@ -230,6 +352,7 @@ class MissionStore:
                     max_attempts,
                     rationale,
                     json.dumps(parent_evidence_ids or []),
+                    max(1, int(tier)),
                 ),
             )
             return int(cur.lastrowid)
@@ -249,6 +372,7 @@ class MissionStore:
         status: str | None = None,
         attempts: int | None = None,
         priority: float | None = None,
+        tier: int | None = None,
     ) -> None:
         updates: list[str] = []
         params: list[Any] = []
@@ -261,6 +385,9 @@ class MissionStore:
         if priority is not None:
             updates.append("priority = ?")
             params.append(priority)
+        if tier is not None:
+            updates.append("tier = ?")
+            params.append(max(1, int(tier)))
         if not updates:
             return
         params.append(hypothesis_id)
@@ -576,6 +703,11 @@ class PlaybookMemoryStore:
         schema_sql = (REPO_ROOT / "schemas" / "playbook_memory.sql").read_text(encoding="utf-8")
         with self._connect() as conn:
             conn.executescript(schema_sql)
+            # Safe migration for pre-existing playbook_memory.db files (deep loop v2 keys).
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(technique_priors)").fetchall()}
+            for col in ("target_kind", "tech_tag", "variation_id"):
+                if col not in cols:
+                    conn.execute(f"ALTER TABLE technique_priors ADD COLUMN {col} TEXT NOT NULL DEFAULT ''")
 
     def record_prior(
         self,
@@ -589,10 +721,16 @@ class PlaybookMemoryStore:
         duration_s: float,
         info_gain: float,
         distilled_tip: str,
+        target_kind: str = "",
+        tech_tag: str = "",
+        variation_id: str = "",
     ) -> None:
         safe_stack = anonymize_text(tech_stack)[:80] or "generic"
         safe_args = anonymize_text(profile_args_pattern)[:120]
         safe_tip = anonymize_text(distilled_tip)[:240]
+        safe_kind = anonymize_text(target_kind)[:32]
+        safe_tag = anonymize_text(tech_tag)[:40]
+        safe_var = anonymize_text(variation_id)[:40]
         now = utc_now_iso()
 
         with self._connect() as conn:
@@ -608,16 +746,20 @@ class PlaybookMemoryStore:
                     """
                     INSERT INTO technique_priors (
                         tech_stack, layer, tool_name, profile_args_pattern,
+                        target_kind, tech_tag, variation_id,
                         runs_count, success_count, block_count, avg_duration_s, avg_info_gain,
                         distilled_tip, updated_at
                     )
-                    VALUES (?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         safe_stack,
                         layer,
                         tool_name,
                         safe_args,
+                        safe_kind,
+                        safe_tag,
+                        safe_var,
                         1 if succeeded else 0,
                         1 if blocked else 0,
                         duration_s,
@@ -636,10 +778,25 @@ class PlaybookMemoryStore:
                     """
                     UPDATE technique_priors
                     SET runs_count = ?, success_count = ?, block_count = ?,
-                        avg_duration_s = ?, avg_info_gain = ?, distilled_tip = ?, updated_at = ?
+                        avg_duration_s = ?, avg_info_gain = ?, distilled_tip = ?, updated_at = ?,
+                        target_kind = CASE WHEN target_kind = '' THEN ? ELSE target_kind END,
+                        tech_tag = CASE WHEN tech_tag = '' THEN ? ELSE tech_tag END,
+                        variation_id = CASE WHEN variation_id = '' THEN ? ELSE variation_id END
                     WHERE id = ?
                     """,
-                    (runs, succ, blk, round(avg_d, 2), round(avg_ig, 4), safe_tip or row["distilled_tip"], now, row["id"]),
+                    (
+                        runs,
+                        succ,
+                        blk,
+                        round(avg_d, 2),
+                        round(avg_ig, 4),
+                        safe_tip or row["distilled_tip"],
+                        now,
+                        safe_kind,
+                        safe_tag,
+                        safe_var,
+                        row["id"],
+                    ),
                 )
 
     def query_priors(self, *, layer: str | None = None, limit: int = 10) -> list[dict[str, Any]]:
@@ -662,6 +819,27 @@ class PlaybookMemoryStore:
                     (limit,),
                 ).fetchall()
             return [dict(r) for r in rows]
+
+    def best_prior_score(self, *, layer: str | None = None, tool_name: str | None = None, tech_tag: str | None = None) -> float:
+        """Best avg_info_gain among matching anonymized priors (bandit B_playbook term)."""
+        sql = "SELECT avg_info_gain FROM technique_priors"
+        where: list[str] = []
+        params: list[Any] = []
+        if layer:
+            where.append("layer = ?")
+            params.append(layer)
+        if tool_name:
+            where.append("tool_name = ?")
+            params.append(tool_name)
+        if tech_tag:
+            where.append("(tech_tag = ? OR tech_stack LIKE ?)")
+            params.extend([tech_tag, f"%{tech_tag}%"])
+        if where:
+            sql += " WHERE " + " AND ".join(where)
+        sql += " ORDER BY avg_info_gain DESC LIMIT 1"
+        with self._connect() as conn:
+            row = conn.execute(sql, params).fetchone()
+            return float(row[0]) if row else 0.0
 
 
 class ContextCompiler:
@@ -691,6 +869,9 @@ class ContextCompiler:
         *,
         active_hypothesis: dict[str, Any] | None = None,
         ratio_override: float | None = None,
+        extra_sections: list[str] | None = None,
+        target_profile_summary: str | None = None,
+        results_tail: list[dict[str, Any]] | None = None,
     ) -> tuple[str, int, float]:
         """Return (compiled_prompt_context, token_estimate, usage_ratio)."""
         ratio = ratio_override if ratio_override is not None else self.max_context_ratio
@@ -726,6 +907,18 @@ class ContextCompiler:
             "# OPEN HYPOTHESES\n"
             + ("\n".join(f"- #{h['id']} [{h['status']}] (prio={h['priority']}, tries={h['attempts']}/{h['max_attempts']}) {h['title']}" for h in hypotheses) or "None."),
         ]
+        for section in extra_sections or []:
+            if section.strip():
+                sections.append(section)
+        if target_profile_summary and target_profile_summary.strip():
+            sections.append("# TARGET PROFILE (live architecture map)\n" + target_profile_summary[:1600])
+        if results_tail:
+            tail_lines = [
+                f"- it={r.get('iteration')} w={r.get('wave')} [{r.get('layer')}/{r.get('tool')}/{r.get('variation')}] "
+                f"{r.get('outcome')} gain={r.get('info_gain')} {r.get('decision')} :: {str(r.get('lesson', ''))[:120]}"
+                for r in results_tail[-15:]
+            ]
+            sections.append("# RESULTS.LEDGER (recent experiments)\n" + "\n".join(tail_lines))
 
         compiled = "\n\n".join(sections)
         tokens = estimate_tokens(compiled)

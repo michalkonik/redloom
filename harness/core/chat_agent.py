@@ -128,6 +128,22 @@ FULL_CAMPAIGN_HINTS = (
     "background mission",
 )
 
+# Deep-investigation requests route to the bounded deep-assessment loop (the mission
+# engine) instead of a quick ephemeral ReAct turn; budget: mission.min/max_iterations.
+DEEP_INVESTIGATION_HINTS = (
+    "deep investigation",
+    "deep investigate",
+    "deep dive",
+    "deep-dive",
+    "deep assessment",
+    "deep scan",
+    "exhaustive",
+    "thorough",
+    "full audit",
+    "full assessment",
+    "leave no stone",
+)
+
 HTTP_PORTS = {80, 443, 8000, 8008, 8080, 8081, 8443, 8888, 3000, 5000, 9000, 9443}
 TLS_PORTS = {443, 8443, 9443}
 SMB_PORTS = {139, 445}
@@ -607,7 +623,11 @@ class OperatorChatAgent:
     @staticmethod
     def _wants_full_mission(message: str) -> bool:
         low = message.strip().lower()
-        return low.startswith("/pen-test-") or any(h in low for h in FULL_CAMPAIGN_HINTS)
+        return (
+            low.startswith("/pen-test-")
+            or any(h in low for h in FULL_CAMPAIGN_HINTS)
+            or any(h in low for h in DEEP_INVESTIGATION_HINTS)
+        )
 
     def _build_ephemeral_scope_guard(
         self,

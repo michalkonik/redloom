@@ -9,11 +9,14 @@ from typing import Any, Awaitable, Callable
 
 from harness.adapters.registry import AdapterRegistry
 from harness.config import HarnessConfig
+from harness.core.autoresearch import ResultsLedger, TargetProfile, derive_negative_constraint
+from harness.core.coverage import CoverageMatrix, classify_target_kind
 from harness.core.event_log import EventCategory, EventLogger
 from harness.core.gate import ApprovalGate
 from harness.core.learner import LearningRatchet
 from harness.core.memory import ContextCompiler, MissionStore, PlaybookMemoryStore
 from harness.core.planner import HypothesisPlanner, detect_command_type
+from harness.core.profiler import TargetProfiler
 from harness.core.resource_guard import MemorySnapshot, ResourceGuard
 from harness.core.runner import ToolExecutorFn, ToolRunner
 from harness.core.verifiers import DeterministicVerifier, EvidenceStore
@@ -105,6 +108,7 @@ class MissionOrchestrator:
             playbook_store=playbook_store,
             router=router,
             offensive_mode=allowlist.offensive_mode,
+            breadth_first_tries=config.mission.min_tries_per_area,
         )
         self.learner = LearningRatchet(
             self.store,
@@ -132,6 +136,13 @@ class MissionOrchestrator:
         self.started_monotonic = 0.0
         self.synthesis_rounds = 0
         self.global_zero_signal_streak = 0
+        self.iterations_counted = 0  # counted campaign iterations (excl. DUPLICATE_TRY/DEFERRED_RAM)
+        self.coverage = CoverageMatrix(self.store)
+        # Karpathy autoresearch loop state: results.tsv ledger + live target profile + waves.
+        self.ledger = ResultsLedger(self.mission_dir / "results.tsv")
+        self.target_profile = TargetProfile.load_existing(self.target, self.mission_dir)
+        self.current_wave = 1
+        self._layer_discard_streak: dict[str, int] = {}
         self._pause_event = asyncio.Event()
         self._pause_event.set()  # set == running, clear == paused
         self._stop_requested = False
@@ -165,17 +176,24 @@ class MissionOrchestrator:
                 allowlist.model_dump_json(indent=2), encoding="utf-8"
             )
             self.store.add_chat_message(mission_id, "operator", prompt)
-            self.planner.seed_initial_hypotheses(
-                mission_id,
-                command_type=cmd_type,
-                target=target,
-                max_attempts=config.mission.max_hypothesis_attempts,
-            )
+            if not config.mission.profiling_enabled:
+                # Without Phase 0 profiling there is no coverage seeding; fall back to
+                # the command-type template hypotheses (legacy behavior).
+                self.planner.seed_initial_hypotheses(
+                    mission_id,
+                    command_type=cmd_type,
+                    target=target,
+                    max_attempts=config.mission.max_hypothesis_attempts,
+                )
         else:
             ckpt = self.store.get_latest_checkpoint(mission_id)
             if ckpt:
                 self.step_num = int(ckpt["step_num"])
                 self.context_compiler.rolling_brief = str(ckpt["rolling_summary"])
+
+        mission_row = self.store.get_mission(mission_id) or {}
+        self.command_type = str(mission_row.get("command_type") or detect_command_type(prompt))
+        self.target_kind = classify_target_kind(target, self.command_type)
 
     async def _emit_ui(self, event_type: str, payload: dict[str, Any]) -> None:
         if self.on_ui_event is None:
@@ -240,6 +258,10 @@ class MissionOrchestrator:
             **self.current_activity,
             "status": self.status.value,
             "step_num": self.step_num,
+            "iterations": self.iterations_counted,
+            "iteration_floor": self.config.mission.min_iterations,
+            "iteration_ceiling": self.config.mission.max_iterations,
+            "wave": self.current_wave,
             "phase_elapsed_s": round(max(0.0, time.monotonic() - self._activity_started_mono), 1),
             "mission_elapsed_s": mission_elapsed,
         }
@@ -367,9 +389,231 @@ class MissionOrchestrator:
             await self._emit_ui("mission_error", {"status": "FAILED", "error": str(exc)})
             return {"mission_id": self.mission_id, "status": "FAILED", "error": str(exc)}
 
+    async def _phase0_profile_and_cover(self) -> None:
+        """Phase 0: document target architecture/tech stack, then build the coverage matrix.
+
+        Skipped entirely on resume (valid ``target_profile.json`` is the marker) and when
+        ``mission.profiling_enabled`` is false. Runs through the ToolRunner so ScopeGuard,
+        ResourceGuard and evidence hashing remain enforced.
+        """
+        if not self.config.mission.profiling_enabled:
+            return
+        if TargetProfiler.load_existing(self.mission_dir) is not None:
+            self.target_profile = TargetProfile.load_existing(self.target, self.mission_dir) or self.target_profile
+            if not self.coverage.rows(self.mission_id):
+                profile = TargetProfiler.load_existing(self.mission_dir) or {}
+                self.coverage.initialize(
+                    self.mission_id,
+                    target_kind=str(profile.get("kind", "host")),
+                    command_type=self.command_type,
+                    evidence={"ports": profile.get("open_ports") or []},
+                )
+                self.planner.seed_from_coverage(self.mission_id, target=self.target)
+            return
+        await self._set_activity(
+            "PROFILING",
+            f"Phase 0: profiling target {self.target} (architecture + tech stack) before any hypothesis test...",
+        )
+        profiler = TargetProfiler(
+            store=self.store,
+            runner=self.runner,
+            adapters=self.adapters,
+            router=self.router,
+            event_logger=self.event_logger,
+            on_ui_event=self.on_ui_event,
+        )
+
+        def _next_step() -> int:
+            self.step_num += 1
+            return self.step_num
+
+        profile, steps_used = await profiler.profile(
+            mission_id=self.mission_id,
+            target=self.target,
+            target_kind=self.target_kind,
+            mission_dir=self.mission_dir,
+            next_step=_next_step,
+        )
+        self.target_profile = TargetProfile.load_existing(self.target, self.mission_dir)
+        self.coverage.initialize(
+            self.mission_id,
+            target_kind=self.target_kind,
+            command_type=self.command_type,
+            evidence={"ports": profile.get("open_ports") or []},
+        )
+        seeded = self.planner.seed_from_coverage(self.mission_id, target=self.target)
+        snap = self.coverage.snapshot(self.mission_id)
+        msg = (
+            f"Phase 0 complete in {steps_used} step(s): coverage matrix initialized with "
+            f"{snap['counts']['total']} area(s) ({snap['counts']['open']} applicable, "
+            f"{snap['counts']['not_applicable']} not applicable with reason), {len(seeded)} area hypothesis(ies) seeded."
+        )
+        self.store.add_chat_message(self.mission_id, "system", msg)
+        await self._emit_ui("chat", {"role": "system", "content": msg})
+        await self._emit_ui(
+            "coverage_update",
+            {"mission_id": self.mission_id, **snap},
+        )
+
+    def _record_ledger(self, *, hypothesis: dict[str, Any], action_tool: str, action_args: list[str], result: Any, eval_rep: Any) -> None:
+        """Append one Karpathy-style results.tsv row per counted iteration."""
+        self.ledger.append(
+            iteration=self.iterations_counted,
+            wave=self.current_wave,
+            phase="WAVE" if self.current_wave > 1 else "BASELINE",
+            layer=str(hypothesis.get("layer") or ""),
+            component=str(hypothesis.get("component") or ""),
+            tool=action_tool,
+            variation=" ".join(action_args)[:60],
+            outcome=eval_rep.outcome_class.value,
+            info_gain=eval_rep.info_gain_score,
+            decision=eval_rep.ratchet_decision.value,
+            duration_s=float(getattr(result, "duration_s", 0.0) or 0.0),
+            lesson=eval_rep.lesson_learned or "",
+        )
+
+    def _absorb_iteration(
+        self,
+        *,
+        hypothesis: dict[str, Any],
+        action_tool: str,
+        action_args: list[str],
+        result: Any,
+        eval_rep: Any,
+    ) -> None:
+        """KEEP => enrich TargetProfile; DISCARD => remember the failure as a typed constraint."""
+        layer = str(hypothesis.get("layer") or "")
+        decision = eval_rep.ratchet_decision.value
+        if self.target_profile is not None:
+            new_labels = self.target_profile.update_from_result(
+                result,
+                layer=layer,
+                variation_id=" ".join(action_args)[:60],
+                decision=decision,
+            )
+            self.target_profile.save()
+            if new_labels:
+                asyncio.ensure_future(
+                    self._emit_ui(
+                        "profile_updated",
+                        {"new_discoveries": new_labels[:12], "wave": self.current_wave, "iteration": self.iterations_counted},
+                    )
+                )
+
+        if decision == "KEEP":
+            self._layer_discard_streak[layer] = 0
+            return
+
+        streak = self._layer_discard_streak.get(layer, 0) + 1
+        self._layer_discard_streak[layer] = streak
+        derived = derive_negative_constraint(
+            outcome_class=eval_rep.outcome_class.value,
+            error_kind=str(getattr(result, "error_kind", "") or ""),
+            args=action_args,
+            summary=str(getattr(result, "summary_text", "") or ""),
+            tool=action_tool,
+        )
+        if derived is not None:
+            ctype, pattern, remediation = derived
+            is_new = self.store.add_constraint(
+                self.mission_id,
+                scope_key=str(hypothesis.get("component") or "*"),
+                constraint_type=ctype,
+                pattern=pattern,
+                remediation=remediation,
+            )
+            if is_new and self.event_logger:
+                self.event_logger.info(
+                    EventCategory.LEARNING,
+                    "NEGATIVE_CONSTRAINT_ADDED",
+                    f"{ctype} [{pattern}] :: {remediation}",
+                    mission_id=self.mission_id,
+                    component=str(hypothesis.get("component") or ""),
+                )
+            if is_new:
+                asyncio.ensure_future(
+                    self._emit_ui(
+                        "constraint_added",
+                        {"constraint_type": ctype, "pattern": pattern, "remediation": remediation, "iteration": self.iterations_counted},
+                    )
+                )
+        # Layer pivot: N straight discards on one layer => mark it DEAD_VECTOR so the
+        # planner deprioritizes it and the loop pivots to the next coverage area.
+        if streak >= self.config.mission.layer_stagnation_pivot_tries:
+            self.store.add_constraint(
+                self.mission_id,
+                scope_key="*",
+                constraint_type="DEAD_VECTOR",
+                pattern=layer,
+                remediation=f"{streak} straight discards on layer '{layer}'; pivot to another coverage area/tier.",
+            )
+            self._layer_discard_streak[layer] = 0
+            if self.event_logger:
+                self.event_logger.info(
+                    EventCategory.LEARNING,
+                    "LAYER_PIVOT",
+                    f"Layer '{layer}' pivoted after {streak} straight discards (DEAD_VECTOR).",
+                    mission_id=self.mission_id,
+                    component="orchestrator",
+                )
+            asyncio.ensure_future(
+                self._emit_ui("layer_pivot", {"layer": layer, "streak": streak, "iteration": self.iterations_counted})
+            )
+
+    def _deep_loop_sections(self) -> list[str]:
+        """Coverage matrix + iteration counter injected into every compiled context."""
+        sections: list[str] = []
+        floor = self.config.mission.min_iterations
+        lines = self.coverage.context_lines(self.mission_id)
+        if lines:
+            sections.append(
+                "## Coverage Matrix (check areas one by one; escalate tiers when shallow)\n"
+                + lines
+                + f"\nIterations: {self.iterations_counted}/{floor} (floor), wave {self.current_wave}. "
+                "Every area must reach >=3 tries at escalating technique tiers before being called covered."
+            )
+        constraints = self.store.list_constraints(self.mission_id)
+        if constraints:
+            sections.append(
+                "## Typed Negative Constraints (violations waste iterations)\n"
+                + "\n".join(f"- [{c['constraint_type']}] {c['pattern'] or c['scope_key']}: {c['remediation']}" for c in constraints[:12])
+            )
+        return sections
+
+    async def _escalate_wave(self, *, reason: str) -> list[int]:
+        """Adaptive wave: synthesize the next hypothesis batch from everything learned so far."""
+        self.current_wave += 1
+        under: list[str] = []
+        for row in self.coverage.rows(self.mission_id):
+            if str(row["status"]) in ("COVERED", "NOT_APPLICABLE", "CLOSED"):
+                continue
+            layer = str(row["layer"])
+            if layer not in under:
+                under.append(layer)
+        ids = await self.planner.synthesize_wave(
+            self.mission_id,
+            target=self.target,
+            wave=self.current_wave,
+            profile_summary=self.target_profile.to_prompt_summary() if self.target_profile is not None else "",
+            ledger_tail=self.ledger.top_keeps(5),
+            undercovered_layers=under,
+            min_tries_per_area=self.config.mission.min_tries_per_area,
+            max_tier=self.config.mission.max_technique_tiers,
+        )
+        msg = (
+            f"Wave {self.current_wave} synthesized ({reason}): {len(ids)} new/queued hypothesis(ies), "
+            f"{self.iterations_counted}/{self.config.mission.min_iterations} iterations so far."
+        )
+        self.store.add_chat_message(self.mission_id, "system", msg)
+        await self._emit_ui("wave_synthesized", {"wave": self.current_wave, "reason": reason, "hypothesis_ids": ids})
+        return ids
+
     async def _run_loop(self, *, max_steps: int | None, max_seconds: float) -> dict[str, Any]:
         steps_executed = 0
         waiting_for_ram = False
+
+        # ---- Phase 0: Target profiling + coverage matrix (deterministic prerequisite) ----
+        await self._phase0_profile_and_cover()
 
         while not self._stop_requested:
             # Wait if paused (operator pause or PAUSED_LOW_RAM)
@@ -425,8 +669,15 @@ class MissionOrchestrator:
                     new_ids = self.planner.synthesize_followup_hypotheses(self.mission_id, self.synthesis_rounds)
                     if new_ids:
                         continue
-                    break
-                else:
+                if hyp is None and self.iterations_counted < self.config.mission.min_iterations:
+                    # Strategy escalation (Karpathy loop): below the iteration floor the
+                    # queue never drains into "no issues found" — synthesize a new wave
+                    # from the target profile, top keeps, constraints, and under-covered layers.
+                    requeued = await self._escalate_wave(reason="queue drained below iteration floor")
+                    if requeued:
+                        self.global_zero_signal_streak = 0
+                        continue
+                if hyp is None:
                     break
 
             hid = int(hyp["id"])
@@ -443,6 +694,9 @@ class MissionOrchestrator:
                 self.mission_id,
                 active_hypothesis=hyp,
                 ratio_override=ratio_cap,
+                extra_sections=self._deep_loop_sections(),
+                target_profile_summary=self.target_profile.to_prompt_summary() if self.target_profile is not None else None,
+                results_tail=self.ledger.read_rows(limit=15),
             )
 
             # 3. PLAN NEXT TRY
@@ -550,7 +804,34 @@ class MissionOrchestrator:
             )
 
             attempts = int(hyp["attempts"]) + 1
-            if eval_rep.outcome_class in (OutcomeClass.PROOF_A, OutcomeClass.PROOF_B):
+            proven = eval_rep.outcome_class in (OutcomeClass.PROOF_A, OutcomeClass.PROOF_B)
+            self.iterations_counted += 1
+            self.coverage.register_try(
+                self.mission_id,
+                layer=str(hyp["layer"]),
+                tier=int(hyp.get("tier") or 1),
+                proven=proven,
+            )
+            self._record_ledger(
+                hypothesis=hyp,
+                action_tool=action.tool,
+                action_args=list(action.args),
+                result=result,
+                eval_rep=eval_rep,
+            )
+            self._absorb_iteration(
+                hypothesis=hyp,
+                action_tool=action.tool,
+                action_args=list(action.args),
+                result=result,
+                eval_rep=eval_rep,
+            )
+            if self.iterations_counted % 5 == 0:
+                await self._emit_ui(
+                    "coverage_update",
+                    {"mission_id": self.mission_id, "iterations": self.iterations_counted, **self.coverage.snapshot(self.mission_id)},
+                )
+            if proven:
                 self.store.update_hypothesis(hid, attempts=attempts, status="PROVEN")
                 self.global_zero_signal_streak = 0
                 for vf in verified:
@@ -613,7 +894,22 @@ class MissionOrchestrator:
                 f.tier.value == "TIER_A" for f in verified
             ):
                 break
+            if self.iterations_counted >= self.config.mission.max_iterations:
+                self.store.add_chat_message(
+                    self.mission_id,
+                    "agent",
+                    f"Bounded-loop ceiling reached ({self.iterations_counted} iterations, max "
+                    f"{self.config.mission.max_iterations}); moving to reporting.",
+                )
+                break
             if self.global_zero_signal_streak >= self.config.mission.global_stagnation_tries:
+                if self.iterations_counted < self.config.mission.min_iterations:
+                    # Strategy escalation instead of stopping: synthesize a better-informed
+                    # wave (never "no issues found" below the floor).
+                    requeued = await self._escalate_wave(reason=f"global stagnation at {self.global_zero_signal_streak} zero-signal tries")
+                    if requeued:
+                        self.global_zero_signal_streak = 0
+                        continue
                 self.store.add_chat_message(
                     self.mission_id,
                     "agent",
@@ -646,7 +942,8 @@ class MissionOrchestrator:
         self.store.update_mission(self.mission_id, status=self.status.value)
         summary_msg = (
             f"Assessment {self.status.value}: {len(findings_rows)} verified finding(s) "
-            f"across {len(tries_rows)} tries. Report exported to {self.last_report_paths['markdown']}."
+            f"across {len(tries_rows)} tries ({self.iterations_counted} counted iterations vs floor "
+            f"{self.config.mission.min_iterations}). Report exported to {self.last_report_paths['markdown']}."
         )
         await self._set_activity(self.status.value, summary_msg)
         self.store.add_chat_message(self.mission_id, "agent", summary_msg)
@@ -671,6 +968,9 @@ class MissionOrchestrator:
         return {
             "mission_id": self.mission_id,
             "status": self.status.value,
+            "iterations": self.iterations_counted,
+            "iteration_floor": self.config.mission.min_iterations,
+            "coverage": self.coverage.snapshot(self.mission_id),
             "findings": findings_rows,
             "tries": tries_rows,
             "lessons": lessons_rows,

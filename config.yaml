@@ -34,10 +34,19 @@ mission:
   default_autonomy_mode: "semi-autonomous"  # interactive | semi-autonomous | autonomous
   default_max_hours: 6.0
   compaction_interval_tries: 8
-  max_hypothesis_attempts: 3
-  max_synthesis_rounds: 3
-  global_stagnation_tries: 9
+  max_hypothesis_attempts: 5
+  max_synthesis_rounds: 15
+  global_stagnation_tries: 25
   stop_on_objective_proof: false
+  # Karpathy-style bounded deep assessment loop (see program.md Section 7):
+  min_iterations: 50            # iteration floor before any stagnation exit is allowed
+  max_iterations: 60            # hard ceiling (never infinite; raise for overnight runs)
+  min_tries_per_area: 3         # coverage-matrix tries per area before "covered"
+  max_technique_tiers: 4        # escalating tool/config genealogy tiers per area
+  layer_stagnation_pivot_tries: 4   # pivot away from a layer after 4 straight discards
+  profiling_enabled: true       # Phase 0 target architecture/tech-stack profiling
+  profiling_iterations: 5       # Phase 0 step budget (auto-shrinks for short max_steps runs)
+  chat_max_iterations: 30       # OperatorChatAgent deep-investigation step budget
 
 offensive:
   # posture = passive/local-only vs third-party platforms, no destructive flags (legacy default)

@@ -15,12 +15,14 @@ from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from harness.config import HarnessConfig, REPO_ROOT, load_config
+from harness.core.autoresearch import ResultsLedger
 from harness.core.chat_agent import OperatorChatAgent
 from harness.core.dossier import TargetDossierStore
 from harness.core.event_log import EventCategory, EventLogger
 from harness.core.memory import PlaybookMemoryStore
 from harness.core.onboarding import OnboardingOrchestrator
 from harness.core.orchestrator import MissionOrchestrator
+from harness.core.profiler import TargetProfiler
 from harness.core.resource_guard import ResourceGuard
 from harness.models import OFFENSIVE_MODE_POLICY, OffensiveMode
 from harness.core.runner import ToolExecutorFn
@@ -184,6 +186,7 @@ class HarnessRuntime:
             on_ui_event=self.hub.broadcast,
             custom_executor=custom_executor,
             dossier=self.dossier,
+            max_iterations=self.config.mission.chat_max_iterations,
         )
         self.custom_executor = custom_executor
         self.missions: dict[str, MissionOrchestrator] = {}
@@ -442,6 +445,11 @@ def create_app(
                 "step_num": active_orch.step_num,
                 "findings_count": len(active_orch.store.list_findings(active_orch.mission_id)),
                 "tries_count": len(active_orch.store.list_tries(active_orch.mission_id)),
+                "iterations": active_orch.iterations_counted,
+                "iteration_floor": rt.config.mission.min_iterations,
+                "iteration_ceiling": rt.config.mission.max_iterations,
+                "wave": active_orch.current_wave,
+                "coverage": active_orch.coverage.snapshot(active_orch.mission_id),
             }
 
         turn = await rt.chat_agent.handle_message(
@@ -672,6 +680,29 @@ def create_app(
             "assets": orch.store.list_assets(mission_id),
             "report_paths": {k: str(v) for k, v in orch.last_report_paths.items()},
         }
+
+    @app.get("/api/missions/{mission_id}/coverage")
+    async def get_mission_coverage(mission_id: str):
+        orch = _get_orch(mission_id)
+        snap = orch.coverage.snapshot(mission_id)
+        return {
+            "mission_id": mission_id,
+            "iterations": orch.iterations_counted,
+            "iteration_floor": rt.config.mission.min_iterations,
+            "iteration_ceiling": rt.config.mission.max_iterations,
+            "wave": orch.current_wave,
+            **snap,
+        }
+
+    @app.get("/api/missions/{mission_id}/profile")
+    async def get_mission_profile(mission_id: str):
+        orch = _get_orch(mission_id)
+        profile = TargetProfiler.load_existing(orch.mission_dir)
+        constraints = orch.store.list_constraints(mission_id)
+        ledger_tail = ResultsLedger(orch.mission_dir / "results.tsv").read_rows(limit=40)
+        if profile is None and not constraints and not ledger_tail:
+            return {"mission_id": mission_id, "profile": None, "constraints": [], "results": []}
+        return {"mission_id": mission_id, "profile": profile, "constraints": constraints, "results": ledger_tail}
 
     @app.post("/api/missions/{mission_id}/steer")
     async def steer_mission(mission_id: str, req: SteerRequest):
