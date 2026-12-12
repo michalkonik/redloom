@@ -1,6 +1,6 @@
 # Low-Level Architecture — Bounties Hunter
 
-This document details the internal state machines, execution sequences, learning ratchet mechanics, RAM watchdog transitions, startup diagnostics loop, AI-orchestrated onboarding flow, and SQLite data model.
+This document details the internal state machines, Phase 0 profiling and outer/inner OODA execution sequences, Keep/Discard learning ratchet with typed negative constraints, `ResourceGuard` transitions, Startup Diagnostics loop, AI-orchestrated onboarding sequence, SQLite data model, REST/WebSocket API, and complete module map.
 
 ---
 
@@ -9,34 +9,40 @@ This document details the internal state machines, execution sequences, learning
 ```mermaid
 stateDiagram-v2
     [*] --> INTAKE : Operator submits prompt + target + allowlist
-    INTAKE --> RUNNING : Seed hypotheses & persist mission.db
+    INTAKE --> PROFILING : Persist mission.db (skip if target_profile.json exists on resume)
+    PROFILING --> RUNNING : Write target_profile.md/.json + init 19-area CoverageMatrix + seed hypotheses
 
     RUNNING --> PAUSED : Operator clicks Pause (checkpoint saved)
     PAUSED --> RUNNING : Operator clicks Resume (restores latest checkpoint)
 
-    RUNNING --> PAUSED_LOW_RAM : ResourceGuard RED (heaviest child terminated + checkpoint)
+    RUNNING --> WAITING_RAM : ResourceGuard RED (checkpoint + SIGTERM/SIGKILL heaviest child + report top RAM holders)
+    WAITING_RAM --> RUNNING : RAM recovers above hysteresis + cooldown (or operator resumes)
+    RUNNING --> PAUSED_LOW_RAM : Manual/emergency low-RAM pause
     PAUSED_LOW_RAM --> RUNNING : Operator clicks Resume once RAM recovers
 
-    RUNNING --> REPORTING : Time budget, global stagnation, objective proof, or queue exhausted
+    RUNNING --> REPORTING : max_iterations (60) reached, time budget hit, stop_on_objective_proof, or stagnation/queue drained AFTER min_iterations (50)
     RUNNING --> STOPPED : Operator clicks Stop
     PAUSED --> STOPPED : Operator clicks Stop
+    WAITING_RAM --> STOPPED : Operator clicks Stop
     PAUSED_LOW_RAM --> STOPPED : Operator clicks Stop
 
-    REPORTING --> COMPLETE : Promote anonymized priors + export MD/SARIF/JSON
+    REPORTING --> COMPLETE : Promote anonymized priors -> playbook_memory.db + export report.md / report.sarif / handoff.json
     STOPPED --> [*]
     COMPLETE --> [*]
 ```
 
 ---
 
-## 2. Outer OODA Loop & Inner Tool Execution Sequence
+## 2. Phase 0 Profiling & Outer/Inner OODA Execution Sequence
 
-Every step executes deterministically through `Planner -> ApprovalGate -> ToolRunner -> ScopeGuard -> ResourceGuard -> Adapter -> EvidenceStore -> Verifier -> LearningRatchet`:
+Every counted iteration executes deterministically through `TargetProfiler (Phase 0) -> CoverageMatrix -> HypothesisPlanner -> ApprovalGate -> ToolRunner -> ScopeGuard -> ResourceGuard -> Adapter -> EvidenceStore -> DeterministicVerifier -> LearningRatchet -> ResultsLedger + TargetDossierStore`:
 
 ```mermaid
 sequenceDiagram
     autonumber
     participant Orch as MissionOrchestrator
+    participant Prof as TargetProfiler (Phase 0)
+    participant Cov as CoverageMatrix (19 areas)
     participant Mem as ContextCompiler / MissionStore
     participant Plan as HypothesisPlanner
     participant Gate as ApprovalGate
@@ -45,44 +51,61 @@ sequenceDiagram
     participant RG as ResourceGuard
     participant Adp as ToolAdapter + EvidenceStore
     participant Ver as DeterministicVerifier
-    participant Learn as LearningRatchet
+    participant Learn as LearningRatchet + ResultsLedger
 
-    Orch->>RG: check_and_enforce()
-    Orch->>Plan: select_next_hypothesis(mission_id)
-    Orch->>Mem: compile(program.md, brief, top-K lessons, stats, assets, <=60% RAM)
-    Orch->>Plan: plan_next_action(hypothesis, compiled_context, steering_hints)
-    Plan-->>Orch: PlannedAction (strict JSON)
-
-    Orch->>Gate: check_or_request(action, has_other_safe_hypotheses)
-    Gate-->>Orch: APPROVED / EDITED / SKIPPED / parked_non_blocking
-
-    loop Inner Recovery Loop (attempt 1..3)
-        Orch->>Run: execute(mission_id, step_num, action)
-        Run->>Scope: authorize(tool, target, args, intrusive)
-        Scope-->>Run: ALLOW (logged to audit.jsonl) or ScopeViolationError
-        Run->>Mem: find_try_by_hash(sha256(tool, target, normalized_args))
-        Run->>RG: can_launch_tool(tool)
-        Run->>Adp: subprocess exec (with timeout + 15s heartbeat + child PID tracking)
-        Adp-->>Run: StructuredToolResult + artifact_path + SHA256SUMS
-        alt error_kind == SYNTAX_ERR (once)
-            Run->>Run: Repair CLI flags & retry
-        else error_kind == RATE_LIMITED (once)
-            Run->>Run: Switch rate limiter & args to stealth profile & retry
-        end
+    opt target_profile.json absent & profiling_enabled=true
+        Orch->>Prof: profile(target, target_kind, budget<=5)
+        Prof->>Run: Deterministic baseline recon (http_probe / testssl / nmap / wifi / dns)
+        Prof->>Mem: Write target_profile.md + target_profile.json + upsert assets
+        Orch->>Cov: initialize(target_kind, profile_evidence)
+        Orch->>Plan: seed_initial_hypotheses(coverage_areas, templates)
     end
 
-    Orch->>Ver: verify_result(StructuredToolResult)
-    Ver-->>Orch: list[VerifiedFinding] (Tier A / Tier B only)
-    Orch->>Learn: evaluate_and_commit(result, verified_findings)
-    Learn->>Mem: record_try (mission.db + tries.jsonl) + upsert assets + add_lesson + add_finding
-    opt Every N tries OR >60% context OR ResourceGuard >= YELLOW
-        Orch->>Mem: compact() + save_checkpoint()
+    loop Bounded Campaign (min_iterations=50 .. max_iterations=60)
+        Orch->>RG: check_and_enforce()
+        Orch->>Plan: select_next_hypothesis(breadth-first min_tries_per_area, priority, priors)
+        Orch->>Mem: compile(program.md, brief, TargetProfile, CoverageMatrix, lessons, constraints, <=60% RAM)
+        Orch->>Plan: plan_next_action(hypothesis, compiled_context, steering_hints)
+        Note over Plan: Enforces binary_available() gate, novelty hash check,<br/>and negative-constraint filtering before returning PlannedAction
+        Plan-->>Orch: PlannedAction (strict JSON or TECHNIQUE_TIERS fallback)
+
+        Orch->>Gate: check_or_request(action, has_other_safe_hypotheses)
+        Gate-->>Orch: APPROVED / EDITED / SKIPPED / parked_non_blocking
+
+        loop Inner Recovery Loop (attempt 1..3)
+            Orch->>Run: execute(mission_id, step_num, action)
+            Run->>Scope: authorize(tool, target, args, intrusive)
+            Scope-->>Run: ALLOW (hash-chained audit.jsonl) or ScopeViolationError
+            Run->>Mem: find_try_by_hash(sha256(tool, target, normalized_args))
+            Run->>RG: can_launch_tool(tool)
+            Run->>Adp: subprocess exec (timeout + 15s heartbeat + child PID tracking)
+            Adp-->>Run: StructuredToolResult + artifact_path + SHA256SUMS
+            alt error_kind == SYNTAX_ERR (once)
+                Run->>Run: Repair CLI flags & retry
+            else error_kind == RATE_LIMITED (once)
+                Run->>Run: Switch rate limiter & args to stealth profile & retry
+            end
+        end
+
+        Orch->>Ver: verify_result(StructuredToolResult)
+        Ver-->>Orch: list[VerifiedFinding] (Tier A / Tier B only)
+        Orch->>Learn: evaluate_and_commit(result, verified_findings)
+        Learn->>Mem: record_try (mission.db + tries.jsonl + results.tsv) + upsert assets/endpoints/params
+        Learn->>Mem: add_lesson + derive_negative_constraint() + add_finding + update TargetProfile & TargetDossier
+        Orch->>Cov: register_try(layer, tier, proven)
+
+        opt Layer stagnates (>=4 discards) OR queue drains below min_iterations
+            Orch->>Plan: synthesize_followup_hypotheses() / requeue_for_deepening(tier + 1)
+        end
+        opt Every 8 tries OR >60% context OR ResourceGuard >= YELLOW
+            Orch->>Mem: compact() + save_checkpoint()
+        end
     end
 ```
 
 ---
 
-## 3. Keep / Discard Learning Ratchet (`harness/core/learner.py`)
+## 3. Keep / Discard Learning Ratchet & Negative Constraints (`learner.py` + `autoresearch.py`)
 
 ```mermaid
 flowchart LR
@@ -97,11 +120,11 @@ flowchart LR
     Cls -- "Bad Flags / Crash" --> SYN["SYNTAX_OR_ENV_ERR"]
     Cls -- "Timed Out" --> TO["TIMEOUT"]
 
-    PA & PB & SG --> Keep["Ratchet: KEEP\ninfo_gain = weighted_signals / max(duration_s, 0.5)\nCommit to Attack Graph + Boost Technique"]
-    NS & WAF & AUTH & SYN & TO --> Discard["Ratchet: DISCARD\ninfo_gain = 0.0\nEmit Negative Constraint Lesson"]
+    PA & PB & SG --> Keep["Ratchet: KEEP\ninfo_gain = weighted_signals / max(duration_s, 0.5)\nEnrich TargetProfile + TargetDossier + Boost Technique"]
+    NS & WAF & AUTH & SYN & TO --> Discard["Ratchet: DISCARD\ninfo_gain = 0.0\nderive_negative_constraint() -> constraints table\n(WAF_LIMIT | BAD_FLAG | TIMEOUT_SCOPE | AUTH_WALL | DEAD_VECTOR | SCOPE_BOUNDARY)"]
 
     Keep & Discard --> Distill["Distill 1-2 Sentence Lesson\n(Utility LLM with Deterministic Fallback)"]
-    Distill --> Store["Write mission.db + tries.jsonl"]
+    Distill --> Store["Write mission.db + tries.jsonl + results.tsv"]
     Store --> EndMission["At Mission End: Anonymize (Strip IPs/URLs/Emails)\nPromote Technique Priors -> playbook_memory.db"]
 ```
 
@@ -109,20 +132,22 @@ flowchart LR
 
 ## 4. Host RAM Watchdog (`ResourceGuard`) State Machine
 
+Thresholds reflect the current `config.yaml` defaults (`poll_interval_s: 5.0`, `recovery_hysteresis_gb: 2.0`, `recovery_cooldown_s: 120.0`, `sigterm_grace_s: 5.0`):
+
 ```mermaid
 stateDiagram-v2
-    GREEN : GREEN\nAvail >= 12 GB & Used < 80%\nParallel LLMs + Concurrency 2
-    YELLOW : YELLOW (Soft Pressure)\nAvail < 12 GB or Used >= 80%\nCompact Context <=30% + Concurrency 1
-    ORANGE : ORANGE (High Pressure)\nAvail < 8 GB or Used >= 88%\nSingle-Model Mode + GC + Defer Heavy Tools
-    RED : RED (Emergency OOM Guard)\nAvail < 5 GB or Used >= 93%\nCheckpoint + SIGTERM/SIGKILL Heaviest Child + PAUSED_LOW_RAM
+    GREEN : GREEN\nAvail >= 4.5 GB & Used < 92.0%\nParallel LLMs + Concurrency = 2
+    YELLOW : YELLOW (Soft Pressure)\nAvail < 4.5 GB or Used >= 92.0%\nCompact Context <=30% + Concurrency = 1
+    ORANGE : ORANGE (High Pressure)\nAvail < 2.5 GB or Used >= 96.5%\nSingle-Model Mode + GC + Defer Heavy Tools
+    RED : RED (Emergency OOM Guard)\nAvail < 0.45 GB or Used >= 99.4%\nCheckpoint + SIGTERM/SIGKILL Heaviest Child\n-> WAITING_RAM / PAUSED_LOW_RAM (Logs Top RAM Holders)
 
     [*] --> GREEN
-    GREEN --> YELLOW : RAM drops below 12 GB
-    YELLOW --> GREEN : RAM recovers >= 12 GB
-    YELLOW --> ORANGE : RAM drops below 8 GB
-    ORANGE --> YELLOW : RAM recovers >= 8 GB
-    ORANGE --> RED : RAM drops below 5 GB
-    RED --> ORANGE : Child terminated & RAM recovers >= 5 GB
+    GREEN --> YELLOW : Avail < 4.5 GB or Used >= 92.0%
+    YELLOW --> GREEN : Avail >= 4.5 GB + hysteresis & Used < 92.0%
+    YELLOW --> ORANGE : Avail < 2.5 GB or Used >= 96.5%
+    ORANGE --> YELLOW : RAM recovers above ORANGE + hysteresis
+    ORANGE --> RED : Avail < 0.45 GB or Used >= 99.4%
+    RED --> ORANGE : Child terminated + RAM recovers + cooldown
 ```
 
 ---
@@ -175,7 +200,7 @@ sequenceDiagram
 
     Op->>CLI: Provide AI endpoint URL + primary/utility model ID
     CLI->>Doc: diagnose(extra_llm_endpoints)
-    Doc->>Host: Probe OS, RAM, disk, GPUs, WiFi, Docker, Go/Python/uv, 39 tools
+    Doc->>Host: Probe OS, RAM, disk, GPUs, WiFi, Docker, Go/Python/uv, 39 curated tools
     Doc-->>CLI: HostDiagnosis + RAM-calibrated recommended_config
 
     CLI->>Onb: build_setup_plan(llm_base_url, primary_model, utility_model)
@@ -201,7 +226,7 @@ sequenceDiagram
 
 ---
 
-## 7. Persistent Data Model (SQLite Schemas)
+## 7. Persistent Data Model (`schemas/mission.sql` + `schemas/playbook_memory.sql`)
 
 ```mermaid
 erDiagram
@@ -213,6 +238,8 @@ erDiagram
     MISSIONS ||--o{ FINDINGS : verifies
     MISSIONS ||--o{ APPROVALS : gates
     MISSIONS ||--o{ CHECKPOINTS : snapshots
+    MISSIONS ||--o{ COVERAGE_AREAS : tracks
+    MISSIONS ||--o{ CONSTRAINTS : records
     HYPOTHESES ||--o{ TRIES : tested_by
     HYPOTHESES ||--o{ FINDINGS : proven_by
     HYPOTHESES ||--o{ APPROVALS : gated_by
@@ -228,6 +255,26 @@ erDiagram
         text status
         real max_hours
         text config_json
+    }
+    COVERAGE_AREAS {
+        int id PK
+        text mission_id FK
+        text area_key
+        text layer
+        text title
+        real priority
+        text status
+        int tier_tested
+        int tries
+        text reason
+    }
+    CONSTRAINTS {
+        int id PK
+        text mission_id FK
+        text scope_key
+        text constraint_type
+        text pattern
+        text remediation
     }
     HYPOTHESES {
         int id PK
@@ -291,28 +338,57 @@ erDiagram
 
 ---
 
-## 8. Module Map
+## 8. Localhost REST, WebSocket & SSE API (`harness/server/app.py`)
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /` | Serves the single-page operator UI (`index.html`, `styles.css`, `app.js`). |
+| `GET /api/health` | Live host RAM, `ResourceGuard` state, active mission summary, and runtime health. |
+| `GET /api/models` · `POST /api/models/assign` | Discover live `/v1/models` from `llama-swap` and assign models per component role. |
+| `GET /api/architecture` | Returns live tool/sub-harness readiness map, currently active tool, and chronological action plan. |
+| `POST /api/chat` · `POST /api/chat/stop` | Conversational `OperatorChatAgent` prompt turn (auto-detects targets, runs tools, or launches missions) and stop signal. |
+| `GET /api/findings` · `GET /api/findings/export` · `POST /api/findings/clear` | Query, Markdown-export, or clear the incremental `TargetDossierStore`. |
+| `GET /api/missions` · `POST /api/missions` · `GET /api/missions/{id}` | List, launch, or inspect background `MissionOrchestrator` campaigns. |
+| `GET /api/missions/{id}/coverage` · `GET /api/missions/{id}/profile` | Inspect the 19-area `CoverageMatrix` snapshot and Phase 0 `TargetProfile`. |
+| `POST /api/missions/{id}/steer` · `POST /api/missions/{id}/mode` | Inject mid-run steering hints or switch Autonomy Mode live. |
+| `POST /api/missions/{id}/pause` · `/resume` · `/stop` | Pause (checkpoint), resume, or stop a running campaign. |
+| `POST /api/missions/{id}/approvals/{approval_id}` | Resolve pending approval cards (`APPROVED`, `EDITED`, `SKIPPED`). |
+| `GET /api/missions/{id}/artifacts/{filename}` | Download hashed mission artifacts (`target_profile.md`, `results.tsv`, `report.md`, `report.sarif`, `handoff.json`). |
+| `GET /api/events` · `GET /api/diagnostics/startup` · `POST /api/diagnostics/apply` | Query `events.jsonl`, inspect previous-run diagnostics, and apply validated `config.yaml` patches. |
+| `GET /api/onboarding/status` · `POST /api/onboarding/plan` · `/step` · `/complete` | Drive the AI-orchestrated first-run setup wizard. |
+| `WS /ws` · `GET /api/stream` | Real-time WebSocket and SSE streams for activity heartbeats, tool runs, tries, findings, dossier updates, and RAM alerts. |
+
+---
+
+## 9. Module Map
 
 | Package / Module | Responsibility |
 |---|---|
-| `harness/config.py` | Loads & validates `config.yaml`; enforces loopback server bind & local-only LLM URL. |
-| `harness/models.py` | Shared domain enums & Pydantic models (`Allowlist`, `PlannedAction`, `StructuredToolResult`, `VerifiedFinding`). |
-| `harness/policy/scope_guard.py` | Hard CIDR/IP/domain/URL/SSID/path allowlist, offensive-mode policy (posture/aggressive/full-spectrum), destructive-flag filter with operator opt-in, irreversible host-damage block, rate limiter. |
+| `harness/config.py` | Loads & validates `config.yaml`; enforces loopback server bind, local-only LLM URL, offensive mode, and deep-loop parameters. |
+| `harness/models.py` | Shared domain enums & Pydantic models (`Allowlist`, `OffensiveMode`, `PlannedAction`, `StructuredToolResult`, `VerifiedFinding`). |
+| `harness/policy/scope_guard.py` | Hard CIDR/IP/domain/URL/SSID/path allowlist, Offensive Capability Mode (`posture`/`aggressive`/`full-spectrum`), irreversible host-damage block, token-bucket rate limiter. |
 | `harness/policy/audit.py` | Append-only SHA256 hash-chained `audit.jsonl` writer & chain verifier. |
 | `harness/llm/router.py` | `llama-swap` `/v1/models` discovery, per-role routing, JSON-schema calls, refusal fallback, single-model mode. |
-| `harness/core/resource_guard.py` | 4-tier host RAM watchdog (`GREEN/YELLOW/ORANGE/RED`), child tracking, emergency OOM protection. |
+| `harness/core/resource_guard.py` | 4-tier host RAM watchdog (`GREEN/YELLOW/ORANGE/RED`), hysteresis/cooldown, child tracking, top memory holder reporting, emergency OOM protection. |
 | `harness/core/event_log.py` | Structured multi-run JSONL event log (`events.jsonl`) with live subscribers. |
 | `harness/core/startup_diagnostics.py` | Previous-run error analyzer + safe backup-and-apply `config.yaml` tuner. |
 | `harness/core/host_doctor.py` | Host hardware, runtime, LLM endpoint, and 39-tool readiness inspector. |
 | `harness/core/onboarding.py` | AI-orchestrated first-run setup wizard with step execution and AI failure recovery. |
-| `harness/core/memory.py` | `MissionStore` (`mission.db` + `tries.jsonl`), `PlaybookMemoryStore` (anonymized), `ContextCompiler`. |
-| `harness/core/gate.py` | 3-mode Autonomy Slider gate (`interactive`, `semi-autonomous`, `autonomous`) & non-blocking parking. |
-| `harness/core/planner.py` | Mission template seeding, lesson/prior-aware hypothesis scoring, strict JSON action planner. |
-| `harness/core/runner.py` | Inner 1..3 execution & recovery loop (scope check, anti-loop hash, syntax repair, WAF stealth, heartbeats). |
-| `harness/core/learner.py` | Deterministic outcome classification, info-gain scoring, Keep/Discard ratchet, lesson distillation. |
-| `harness/core/verifiers.py` | `EvidenceStore` (`SHA256SUMS`) and deterministic Tier A / Tier B finding verifiers. |
-| `harness/core/orchestrator.py` | Outer multi-hour OODA state machine, watchdogs, live steering, pause/resume checkpoints. |
-| `harness/adapters/` | Normalized tool wrappers & deterministic parsers across all §7 security assessment layers. |
+| `harness/core/tool_discovery.py` | Host-wide discovery and `GenericCliAdapter` registration for 70+ security binaries across `~/.tools` and `PATH`. |
+| `harness/core/autoresearch.py` | Pure state contracts: `TargetProfile` (`target_profile.json`), `ResultsLedger` (`results.tsv`), `ALL_ASSESSMENT_LAYERS` (17 layers), and `derive_negative_constraint()`. |
+| `harness/core/profiler.py` | Phase 0 `TargetProfiler` executing baseline recon and writing `target_profile.md` + `target_profile.json`. |
+| `harness/core/coverage.py` | 19-area `CoverageMatrix` backed by SQLite `coverage_areas` (tracks applicability, tier depth, tries, and saturation). |
+| `harness/core/memory.py` | `MissionStore` (`mission.db` + `tries.jsonl`), `PlaybookMemoryStore` (anonymized priors), `ContextCompiler` (Context Window as RAM). |
+| `harness/core/dossier.py` | Incremental cross-session `TargetDossierStore` (`target_dossier.json`) powering the Findings tab and Markdown export. |
+| `harness/core/gate.py` | 3-mode Autonomy Slider (`interactive`, `semi-autonomous`, `autonomous`) & non-blocking hypothesis parking. |
+| `harness/core/planner.py` | Mission templates, `TECHNIQUE_TIERS` escalating genealogies, `binary_available()` efficiency gate, novelty hash gate, cross-seeding synthesis, and `requeue_for_deepening()`. |
+| `harness/core/runner.py` | Inner 1..3 execution & recovery loop (scope check, anti-loop hash, syntax repair, WAF stealth, 15 s heartbeats). |
+| `harness/core/learner.py` | Deterministic outcome classification, info-gain scoring, Keep/Discard ratchet, typed negative constraints, lesson distillation. |
+| `harness/core/verifiers.py` | `EvidenceStore` (`SHA256SUMS`) and 14 deterministic Tier A / Tier B finding verifiers. |
+| `harness/core/orchestrator.py` | Outer multi-hour bounded (50–60 iter) campaign state machine, watchdogs, live steering, pause/resume checkpoints. |
+| `harness/core/chat_agent.py` | Conversational ReAct `OperatorChatAgent` for live Q&A, LAN discovery, and iterative tool investigations. |
+| `harness/adapters/` | First-class tool adapters (`network.py`, `web.py`, `surface.py`, `auth.py`, `strix.py`, `code_and_host.py`, `wireless_and_social.py`, `registry.py`). |
+| `harness/tools/` | Built-in zero-dependency Python probes and controllers (`http_probe.py`, `tier1_surface.py`, `tier2_auth.py`, `strixctl.py`). |
 | `harness/reporting/exporter.py` | Exports `report.md`, `report.sarif` (SARIF 2.1.0), and `handoff.json`. |
-| `harness/server/` | FastAPI localhost control plane (`127.0.0.1:8787`), WebSocket/SSE hub, and self-contained HTML/CSS/JS UI. |
+| `harness/server/` | FastAPI localhost control plane (`127.0.0.1:8787`), WebSocket/SSE hub, and 6-tab HTML/CSS/JS operator UI. |
 | `harness/cli.py` | CLI commands: `harness serve`, `harness setup`, `harness doctor`, `harness diagnostics`, `harness verify-scope`. |

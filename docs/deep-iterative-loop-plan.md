@@ -1,131 +1,78 @@
-# Deep Iterative Campaign Loop — architecture plan
+# Deep Iterative Campaign Loop — Architecture & Mechanics
 
-Status: approved for implementation by Chief of Staff, 2026-12-12.
-Note: the Claude Code architect lane was unavailable on this rig at plan time
-(`claude -p` returned "Not logged in"); this plan was authored by the coordinator
-and should be re-validated through the Claude lane once it is authorized.
+Bounties Hunter executes multi-hour assessments through a **Karpathy-style bounded iterative loop** (`program.md` + `results.tsv` + Keep/Discard ratchet) designed to profile a target thoroughly, systematically cover every applicable attack surface, escalate test variations across tiers, and learn from every iteration without running infinitely.
 
-## Problem
+---
 
-The harness stops too shallow: one seeded template of 2–5 hypotheses per command
-type (~7–12 tools), `max_hypothesis_attempts = 3`, `max_synthesis_rounds = 3`,
-and a stagnation break at 9 zero-signal tries. There is no target-profiling phase,
-no coverage bookkeeping, and no iteration floor — so a mission can report "no issues
-found" after one shallow pass.
+## 1. Phase 0: Mandatory Target Profiling (`harness/core/profiler.py`)
 
-## Requirements (operator)
+Before hypothesis testing begins, `TargetProfiler` runs a deterministic baseline reconnaissance sequence through `ToolRunner` (preserving `ScopeGuard`, `ResourceGuard`, and `SHA256SUMS` evidence hashing):
 
-1. Phase 0: profile the target, document architecture + tech stack as an artifact.
-2. Enumerate ALL plausibly vulnerable areas and check them one by one (coverage matrix).
-3. Per area: very different test variations, escalating across network layers,
-   sophisticated tools with diverse configurations.
-4. Loop adapted from Karpathy's autoresearch program.md: bounded, **>= 50 iterations**,
-   every iteration smarter via lessons/ledger from previous ones. Persistent ledger
-   (like `results.tsv`), keep/discard ratchet (already exists), no early "nothing
-   found" stop, strategy escalation when ideas run dry.
+- **URL targets:** `http_probe` (recon depth 2 + headers), `testssl` (for `https://`), `nmap -sV -Pn --top-ports 100`.
+- **Host / Subnet targets:** `nmap -sV -Pn --top-ports 100` + `http_probe` (for single hosts).
+- **WiFi targets:** `wifite2` passive audit.
+- **Account targets:** `dns_email_audit` + `local_browser_audit`.
+- **Local path targets:** `trivy fs --format json`.
 
-## Architecture
+### Artifacts & Resume Marker
 
-### New modules
+- Writes **`target_profile.md`** (human-readable architecture narrative, ports/services table, detected tech stack, endpoints) and **`target_profile.json`** (machine-readable `TargetProfile` state) into the mission directory.
+- `TargetProfile` tracks detected stack markers (38+ fingerprints across web servers, CDNs/WAFs, frameworks, BaaS, databases, and infra), auth surfaces, ports, endpoints, and parameters. Every `KEEP` iteration enriches `target_profile.json` so later waves are strictly better informed than earlier ones.
+- Presence of a valid `target_profile.json` acts as the resume marker: restarted missions skip Phase 0 automatically.
 
-- `harness/core/coverage.py`
-  - `AREA_CATALOG`: 14 areas mapped to planner layers: network-l3, ports-services
-    (`network`), tls-posture (`tls`), web-recon (`web_recon`), web-cve (`web_cve`),
-    web-auth (`web_probe`), web-injection (`web_sqli`), api-surface (`api_surface`),
-    db-exposure (`database`), host-os (`host_cve`), lan-shares (`lan_shares`),
-    wireless (`wifi`), account-posture + email-recovery (`account_takeover`).
-    Each area declares `applies_to` target kinds (url/host/subnet/wifi/account).
-  - `CoverageMatrix(store)`: init from target kind + evidence, per-area status
-    (`APPLICABLE / IN_PROGRESS / COVERED / NOT_APPLICABLE / PROVEN`), `tier_tested`,
-    `tries`; `register_try()`, `next_shallow_area()`, `mark_not_applicable(reason)`
-    (revisitable), `snapshot()` for context/API/report. Persisted in SQLite
-    `coverage_areas` (survives restart/resume).
-- `harness/core/profiler.py`
-  - `TargetProfiler.profile(...)`: deterministic Phase 0 executed through the
-    ToolRunner (so ScopeGuard/ResourceGuard/evidence stay enforced):
-    URL -> `http_probe recon` + `testssl` (https) + header/tech fingerprint;
-    host/IP -> `nmap -sV` service discovery; SSID -> passive WiFi audit;
-    domain -> DNS/email audit. Steps count as mission steps.
-  - Outputs: `target_profile.md` (human doc: architecture narrative, ports/services
-    table, tech stack, applicable vs N/A areas with evidence) + `target_profile.json`
-    (machine-readable) in the mission dir; assets + `tech_stack` rows in MissionStore;
-    coverage matrix initialized/evidence-N/A-marked; UI event `target_profiled`.
-  - Optional LLM architecture narrative (router role `orchestrator`), deterministic
-    fallback when the router is absent. Resume skips profiling when the JSON exists.
+---
 
-### Loop changes (`orchestrator.py`)
+## 2. 19-Area Coverage Matrix (`harness/core/coverage.py`)
 
-- New `PROFILING` phase before the hypothesis loop (once; resume-aware).
-- **Iteration floor**: `mission.min_iterations` (default 50). Counter = recorded
-  tries excluding `DUPLICATE_TRY`/`DEFERRED_RAM`. While below the floor:
-  - stagnation never breaks; it emits `STRATEGY_ESCALATED` and re-queues the
-    shallowest coverage areas at technique tier + 1 (`requeue_for_deepening`);
-  - queue drain never breaks; it runs cross-seeding + re-queue instead;
-  - wall-clock budget and operator stop still dominate (floor miss is recorded in
-    the report). `stop_on_objective_proof` keeps its early-stop semantics.
-- **Campaign ledger**: `campaign_ledger.tsv` in the mission dir — one line per try
-  (step, time, area, tool, outcome, info-gain, KEEP/DISCARD, lesson) — the
-  `results.tsv` analogue from Karpathy's program.md; injected summary feeds the
-  final report.
-- Coverage matrix updated after every try; coverage snapshot + iteration counter
-  injected into the compiled planner context ("each loop smarter").
+`CoverageMatrix` persists per-mission area state in SQLite (`coverage_areas` table) across **19 assessment areas spanning 17 layers**:
 
-### Planning depth (`planner.py`)
+- **Network & Transport:** `network-l3` (`network`), `ports-services` (`network`), `tls-posture` (`tls`), `lan-shares` (`lan_shares`), `db-exposure` (`database`)
+- **Web, API & Tier-1/Tier-2 Playbooks:** `web-recon` (`web_recon`), `web-cve` (`web_cve`), `web-auth` (`web_probe`), `web-injection` (`web_sqli`), `api-surface` (`api_surface`), `subdomain-exposure` (`surface_exposure`), `side-door-portals` (`side_door`), `api-exhaustion` (`api_exhaustion`), `auth-logic-abuse` (`auth_fuzz`), `deep-exploitation` (`deep_exploit`)
+- **Host, Wireless & Account:** `host-os` (`host_cve`), `wireless` (`wifi`), `account-posture` (`account_takeover`), `email-recovery` (`account_takeover`)
 
-- `TECHNIQUE_TIERS`: per layer, a flat escalating genealogy (4–7 configs/layer,
-  tier-indexed): e.g. network: top-100 sV -> full TCP sweep -> -sC -sV -O ->
-  vuln scripts -> IPv6 -> UDP top-100 -> discovery+nse broad; web_cve: kev/misconfig
-  -> exposure/default-login -> router/iot -> profile tech-tagsets -> severity
-  critical,high with bypass headers -> websockets/sse; injection tiers move from
-  boolean -> error-based -> time-based -> stacked -> encoding/normalization bypass;
-  auth tiers: headers/auth-diff -> IDOR sequences -> cookie/JWT flags -> method
-  enumeration -> unauth-diff on every discovered endpoint; api-surface: common API
-  paths/openapi/swagger -> GraphQL introspection -> versioned endpoints -> verbose
-  errors. Deterministic plan indexes by `(hyp.tier, attempt_idx)` so variation is
-  mechanical, not opportunistic.
-- Seeds one hypothesis per APPLICABLE coverage area after profiling (tier 1).
-- `requeue_for_deepening(...)`: areas with `tries < min_tries_per_area` or
-  `tier_tested < max_technique_tiers` get fresh tier+1 hypotheses (priority decays
-  by coverage so shallowest uncovered areas always get checked first).
-- Cross-seeding (`synthesize_followup_hypotheses` v2): endpoints -> auth/injection/
-  api-surface hypotheses; tech stack -> stack-tagged CVE + host-OS checks; DB ports ->
-  db-exposure; HTTP(S) ports -> web areas; SMB/NFS -> lan-shares; mail domain ->
-  email-recovery. Learner now also stores discovered endpoints/params as assets
-  (type `endpoint`/`param`) so cross-seeding has durable inputs.
-- Novelty gate: planner rejects an LLM action whose command hash duplicates ANY
-  prior mission try and falls back to the next deterministic tier variation.
+Each area transitions through `APPLICABLE` → `IN_PROGRESS` → `COVERED` / `PROVEN` (or evidence-based `NOT_APPLICABLE`, which can be promoted back to `APPLICABLE` when new HTTP/LAN assets appear). Breadth-first scheduling ensures every applicable area receives at least `min_tries_per_area` (default `3`) before deep drill-down.
 
-### Config (`config.py` / `config.yaml`)
+---
 
-- `mission.min_iterations: 50`, `mission.min_tries_per_area: 3`,
-  `mission.max_technique_tiers: 4`, `mission.profiling_enabled: true`,
-  `mission.chat_max_iterations: 30` (chat-agent deep mode; was hard-coded 10).
-- Legacy knobs stay valid; budget (`default_max_hours`) unchanged.
+## 3. Bounded Iteration Contract (`harness/core/orchestrator.py`)
 
-### Surfaces
+Configured in `config.yaml` under `mission:`:
 
-- `program.md`: new Section 8 "Deep Iterative Campaign Loop" (policy text).
-- `server/app.py`: `GET /api/missions/{id}/profile`, `GET /api/missions/{id}/coverage`,
-  mission detail gains `iterations` / `iteration_floor` / `floor_reached`.
-- `reporting/exporter.py`: report gains Target Architecture Profile, Coverage Matrix,
-  and Campaign Ledger Summary sections (optional args, back-compatible).
-- `chat_agent.py`: default loop raised to 30 with per-tool escalating config
-  rotation in the deterministic fallback.
+| Parameter | Default | Role |
+|---|---|---|
+| `min_iterations` | `50` | Counted-iteration floor before stagnation or queue drain may end the mission. |
+| `max_iterations` | `60` | Hard iteration ceiling (loop is never infinite; raise for overnight campaigns). |
+| `min_tries_per_area` | `3` | Minimum tries per applicable area before marking coverage depth satisfied. |
+| `max_technique_tiers` | `4` | Maximum escalating tool/config genealogy tier per area. |
+| `layer_stagnation_pivot_tries` | `4` | Consecutive discards on one layer before pivoting to another layer. |
+| `global_stagnation_tries` | `25` | Zero-signal streak threshold (only honored once `min_iterations` is met). |
+| `profiling_enabled` / `profiling_iterations` | `true` / `5` | Phase 0 profiling toggle and step budget. |
 
-### Tests (`tests/test_deep_loop.py`, deterministic, no LLM)
+- **Counted iterations** exclude `DUPLICATE_TRY` and `DEFERRED_RAM`.
+- **Below `min_iterations`:** stagnation never stops the mission — instead it emits `STRATEGY_ESCALATED`, runs cross-seeding (`synthesize_followup_hypotheses`), and re-queues the shallowest coverage areas at `tier + 1` (`requeue_for_deepening`).
+- **Hard stop dominators:** `max_iterations`, `default_max_hours` wall-clock cap, operator `Stop`, and `stop_on_objective_proof` (when enabled) always terminate cleanly.
 
-Profiler artifacts + assets; coverage persistence/resume; tier genealogy uniqueness;
-iteration floor forces >= floor tries despite stagnation; ledger line count;
-cross-seeding dedupe; duplicate-command novelty gate not counting toward floor;
-new API endpoints; config defaults.
+---
 
-### Karpathy-loop mapping
+## 4. Escalating Variations, Novelty & Binary-Availability Gates (`harness/core/planner.py`)
 
-| autoresearch principle | harness adaptation |
-|---|---|
-| fixed experiment budget, never stop early | iteration floor >= 50 (bounded, not infinite) |
-| results.tsv ledger | campaign_ledger.tsv |
-| keep/discard ratchet | existing LearningRatchet (kept) |
-| never "nothing found" stop | stagnation => strategy escalation + re-queue |
-| re-read state for new angles | coverage snapshot + lessons in every context |
-| advance on improvement | PROVEN areas mark coverage; priors promoted at end |
+- **`TECHNIQUE_TIERS`:** Every layer defines an ordered, escalating genealogy of distinct tool + flag configurations (e.g., network top-100 → full TCP → `-sC -sV -O` → NSE vuln → IPv6 → UDP; web CVE KEV/misconfig → default-login → stack-tagged templates → bypass headers; auth fuzz bootstrap → GET-only BOLA oracle → mass assignment → logic abuse → stealth; Strix `start` → `status` → escalated standard scan → `collect`).
+- **Binary-Availability Efficiency Gate:** `ToolAdapter.binary_available()` filters out missing binaries (including cached inner checks for `cybersec-kali` wrappers) before planning, eliminating exit-127 waste.
+- **Novelty Gate:** Any LLM-proposed action whose `sha256(tool, target, normalized_args)` duplicates a prior mission try is rejected and replaced with the next unexecuted tier variation; if a layer's tier ceiling produces only duplicates, `CoverageMatrix.mark_layer_saturated()` closes it to prevent livelock.
+- **Cross-Seeding Synthesis:** Discovered endpoints, parameters, open ports, tech-stack tags, and domains dynamically seed targeted follow-up hypotheses across web, API, auth, CVE, database, and LAN layers.
+
+---
+
+## 5. Experiment Ledger (`results.tsv`) & Typed Negative Constraints (`harness/core/autoresearch.py`)
+
+- **`results.tsv` (`ResultsLedger`):** Append-only tab-separated ledger in the mission directory recording every counted iteration (`step`, `timestamp`, `area`, `tool`, `outcome_class`, `info_gain`, `decision`, `lesson`).
+- **Typed Negative Constraints (`constraints` table):** Every `DISCARD` with a diagnosable failure maps via `derive_negative_constraint()` into one of six machine-checkable types — `WAF_LIMIT`, `BAD_FLAG`, `TIMEOUT_SCOPE`, `AUTH_WALL`, `DEAD_VECTOR`, `SCOPE_BOUNDARY` — injected into the planner context so failed patterns are not repeated.
+- **Cross-Mission Priors:** At mission completion, `LearningRatchet` strips target-identifying strings (IPs, URLs, emails) and promotes technique priors to `~/.tools/playbook_memory.db`.
+
+---
+
+## 6. Inspection Endpoints
+
+- `GET /api/missions/{mission_id}/profile` — Returns `TargetProfile` (`target_profile.json`).
+- `GET /api/missions/{mission_id}/coverage` — Returns the live 19-area `CoverageMatrix` snapshot.
+- `GET /api/missions/{mission_id}/artifacts/target_profile.md` & `.../results.tsv` — Downloads the profile report and experiment ledger.

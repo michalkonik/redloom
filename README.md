@@ -1,45 +1,56 @@
 # Bounties Hunter — Local Penetration Testing & Security Assessment Harness
 
-A **localhost-served (`127.0.0.1` only), multi-hour, self-improving penetration test (pen-test) and security assessment harness** powered strictly by local LLMs (`llama-swap`, zero cloud APIs).
+A **localhost-served (`127.0.0.1` only), multi-hour, self-improving penetration testing and security assessment harness** powered strictly by local LLMs (`llama-swap`, zero cloud APIs).
 
 ```mermaid
 flowchart LR
-    Op["Operator Browser\n127.0.0.1:8787\n3-Mode Autonomy Slider"] <--> CP["FastAPI Control Plane\nOrchestrator + Planner +\nLearningRatchet + Gate"]
-    CP <--> LLM["Local llama-swap (:8080)\nqwen3.8 uncensored +\ngemma parallel utility"]
-    CP --> Policy["Hard Policy Boundary\nScopeGuard + RateLimit +\nHash-Chained audit.jsonl"]
-    Policy --> Exec["Isolated Tools\n~/.tools + cybersec-kali\n(cgroup RAM/PID caps)"]
-    Exec --> Ver["Deterministic Verifiers\nTier A PoC / Tier B Exposure\n+ SHA256SUMS"]
-    Ver --> Out["Handoff Reports\nreport.md + SARIF 2.1.0 + JSON"]
+    Op["Operator Browser\n127.0.0.1:8787\nChat + 3-Mode Autonomy\n+ Offensive Mode + 6 Live Tabs"] <--> CP["FastAPI Control Plane\nOperatorChatAgent (ReAct)\n+ MissionOrchestrator (50-60 iter)\n+ TargetProfiler + CoverageMatrix"]
+    CP <--> LLM["Local llama-swap (:8080)\nqwen3.8-flash-next-uncensored\n+ gemma-4-26b-a4b-pool"]
+    CP --> Policy["Hard Policy Boundary\nScopeGuard + OffensiveMode\n+ RateLimit + audit.jsonl"]
+    Policy --> Exec["Execution Plane\nBuilt-in Python Probes\n+ Host Tools (~/.tools + PATH)\n+ cybersec-kali + Sub-Harnesses"]
+    Exec --> Ver["Deterministic Verifiers\n9 Tier A (PoC) + 5 Tier B (Exposure)\n+ SHA256SUMS + TargetDossier"]
+    Ver --> Out["Persistent State & Reports\ntarget_profile.md + results.tsv\n+ report.md + SARIF 2.1.0 + JSON"]
     CP <--> Guard["ResourceGuard (RAM Watchdog)\n& StartupDiagnostics (events.jsonl)"]
 ```
 
 ## Documentation
 
-- **[High-Level Architecture](docs/architecture-high-level.md)** — System context, trust boundaries, 3-mode Autonomy Slider flow, and hardware/LLM lane topology.
-- **[Low-Level Architecture](docs/architecture-low-level.md)** — Mission state machine, outer/inner OODA execution sequence, Keep/Discard Learning Ratchet, `ResourceGuard` RAM transitions, Startup Diagnostics & Event Log flow, AI-orchestrated onboarding sequence, SQLite ER diagram, and module map.
-- **[Operations, Onboarding & Event Log Reference](docs/operations-and-onboarding.md)** — New-machine setup, previous-run diagnostics & automatic `config.yaml` tuning table, deterministic verifier matrix, and Docker lab instructions.
-- **[Agent Strategy Rules (`program.md`)](program.md)** — Declarative Karpathy-style scoring heuristics, Dual-Proof standard, and safety boundaries.
+| Document | Scope |
+|---|---|
+| **[High-Level Architecture](docs/architecture-high-level.md)** | System context, dual-engine design (`OperatorChatAgent` + `MissionOrchestrator`), trust boundaries, 3-mode Autonomy Slider, Offensive Capability Modes, hardware/RAM topology, and 6-tab UI architecture. |
+| **[Low-Level Architecture](docs/architecture-low-level.md)** | Mission state machine, Phase 0 profiling + outer/inner OODA sequence, Keep/Discard Learning Ratchet, `ResourceGuard` transitions, Startup Diagnostics & Event Log flow, AI onboarding sequence, SQLite ER schema, REST/WS API map, and full module inventory. |
+| **[Tools & Sub-Harnesses Reference](docs/tools-and-subharnesses.md)** | Complete inventory of built-in Python probes, first-class tool adapters, orchestrated secondary harnesses (`strixctl`, `shannon`, `stride_gpt`, `vulnhuntr`, `hexstrike_mcp`, `promptfoo`, `garak`), host-wide auto-discovery (70+ binaries), `cybersec-kali` containerization, and 19-area coverage mapping. |
+| **[Deep Iterative Assessment Loop](docs/deep-iterative-loop-plan.md)** | Bounded 50–60 iteration Karpathy-style campaign engine: Phase 0 `TargetProfiler`, 19-area `CoverageMatrix`, escalating `TECHNIQUE_TIERS`, `results.tsv` ledger, typed negative constraints, and strategy escalation. |
+| **[Tier-1 Attack Probes](docs/tier1-2026-ai-attacks.md)** | Built-in zero-dependency probes for surface exposure (CT logs, CDN origin bypass, BaaS key/GraphQL mining), side-door portals, and unbounded API/token exhaustion, plus the `binary_available()` efficiency gate. |
+| **[Tier-2 Authenticated Logic Abuse & BOLA](docs/tier2-auth-fuzzing.md)** | Built-in `auth_fuzz` probes for two-identity bootstrap, GET-only BOLA differential oracle, mass assignment with read-back & restore, and coupon/checkout logic tampering. |
+| **[Strix Sub-Harness Orchestration](docs/strix-orchestration.md)** | Detached `strixctl` control plane (`start` / `status` / `collect` / `stop`), wall-clock capping, local `llama-swap` routing, and strict Tier A `strix_poc_validated` ingestion. |
+| **[Operations, Onboarding & Event Log Reference](docs/operations-and-onboarding.md)** | New-machine setup, previous-run diagnostics & automatic `config.yaml` tuning table, 14-verifier Dual-Proof matrix, configuration reference, and Docker dress-rehearsal lab. |
+| **[Agent Strategy Rules (`program.md`)](program.md)** | Declarative scoring heuristics, Dual-Proof standard, Offensive Capability Mode rules, and bounded campaign discipline. |
+| **[Future Development Plans](docs/plans/)** | Threat assessment architecture roadmap and security bounty portal directory. |
 
 ## Core Capabilities
 
-1. **AI-Orchestrated First-Run Setup (`harness setup` / UI Setup Wizard):**
-   - Diagnoses a new host machine (OS, CPU, RAM, disk, GPUs, WiFi monitor mode, Docker/Kali availability, local LLM servers, and all 39 Section 7 tools — plus every additional security binary auto-discovered on the host).
-   - Uses the operator-provided AI model at step 0 to build a host-calibrated setup plan, calibrate `config.yaml` RAM watermarks, install missing tools, and troubleshoot failures interactively.
-2. **Professional Event Log & Startup Config Diagnostics (`events.jsonl`):**
-   - Records all significant lifecycle events, warnings, errors, and critical failures (local LLM timeouts, context overflows, refusal fallbacks, host RAM pressure/OOM pauses, tool crashes, scope blocks).
-   - On every new start, automatically inspects the previous run for critical errors or unclean shutdowns and proposes concrete `config.yaml` changes (applied safely with automatic timestamped backups).
-3. **Localhost Chat UI & 3-Mode Autonomy Slider (`harness serve`):**
-   - Strictly bound to `127.0.0.1:8787` (non-loopback binds are refused in code).
-   - Switch live between **`interactive`** (component-gated approval), **`semi-autonomous`** (risk-gated; parks intrusive actions while advancing safe hypotheses), and **`autonomous`** (unattended multi-hour loop bounded by `scope-guard`) — plus an **Offensive mode** selector (`posture` / `aggressive` / `full-spectrum`) that pre-authorizes active probing of allowlisted third-party apps/devices and, in full-spectrum, operator-approved destructive actions.
-   - Live side panels for per-role `llama-swap` model assignment, Hypotheses queue, Try Ledger stream, Verified Findings, Event Log, and Host/Context RAM health.
+1. **Dual Execution Engines — Conversational ReAct + Multi-Hour Campaign Loop:**
+   - **`OperatorChatAgent`:** Interactive Reason → Act → Observe loop (`chat_max_iterations: 30`) for host/tool Q&A, LAN/WiFi device discovery, and targeted live investigations, automatically highlighting detected session targets.
+   - **`MissionOrchestrator`:** Bounded Karpathy-style deep assessment loop (`min_iterations: 50`, `max_iterations: 60`, up to `6.0h` default) with **Phase 0 Target Profiling** (`target_profile.md` / `target_profile.json`), a **19-area / 17-layer `CoverageMatrix`**, escalating `TECHNIQUE_TIERS`, cross-seeding follow-up synthesis, and strategy escalation when layers stagnate.
+2. **Built-in Zero-Dependency Probes + Full Host Tool & Sub-Harness Orchestration:**
+   - **Always-available Python probes** (`http_probe`, `surface_intel`, `side_door_probe`, `api_exhaustion`, `auth_fuzz`) ensure campaigns never stall when optional binaries are absent.
+   - **Detached Strix orchestration (`strixctl`)** runs multi-agent Docker-sandboxed deep exploitation outside the 120 s one-shot tool timeout, alongside sub-harness adapters for `shannon`, `stride_gpt`, `vulnhuntr`, `hexstrike_mcp`, `promptfoo`, and `garak`.
+   - **Host-wide auto-discovery (`tool_discovery.py`)** automatically registers 70+ installed security binaries from `~/.tools/bin`, `~/.tools/venvs/*/bin`, and `PATH`, while `ToolAdapter.binary_available()` prevents wasted iterations on missing tools.
+3. **Localhost Chat UI (`127.0.0.1:8787`), Live Architecture & Incremental Findings Dossier:**
+   - Strictly loopback-bound (non-loopback binds are refused in code), with a resizable split workspace and 6 live panels: **Live Architecture** (active tool highlighting + dynamic chronological action plan), **Models** (live per-role `llama-swap` assignment), **Hypotheses**, **Try Ledger**, **Findings** (incremental per-target `TargetDossierStore` with Markdown export), and **Event Log**.
+   - Live mid-session switching across **3 Autonomy Modes** (`interactive`, `semi-autonomous`, `autonomous`) and **3 Offensive Capability Modes** (`posture`, `aggressive`, `full-spectrum`).
 4. **Hard Code-Enforced Security Boundary (`ScopeGuard` + `AuditLogger`):**
-   - Blocks out-of-scope IPv4/IPv6/CIDRs, domains, URLs, SSIDs, local paths, and destructive CLI flags before any binary runs; active third-party platform probing follows the operator's [Offensive Capability Mode](program.md#26-offensive-capability-mode-operator-controlled) (`posture` / `aggressive` / `full-spectrum`).
-   - Hash-chained append-only `audit.jsonl` per mission.
-5. **Dual-Proof Standard & Keep/Discard Learning Ratchet:**
-   - Deterministic Tier A (PoC) and Tier B (Verified Exposure) verifiers — zero LLM self-grading.
-   - Every try logs `outcome_class`, `info_gain_score`, `ratchet_decision` (`KEEP`/`DISCARD`), and distilled `lesson_learned` to `mission.db` and `tries.jsonl`, promoting anonymized priors to `~/.tools/playbook_memory.db`.
-6. **Host RAM Watchdog (`ResourceGuard`):**
-   - Polls `/proc/meminfo` (`psutil`) enforcing `GREEN` / `YELLOW` / `ORANGE` / `RED` watermarks: proactive session compression, concurrency throttling, single-model mode fallback, and graceful child termination (`PAUSED_LOW_RAM`) so `llama-swap` and the host are never OOM-killed.
+   - Validates every invocation against allowlisted IPv4/IPv6/CIDRs, domains, URLs, SSIDs, and local paths before execution; enforces offensive-mode policy, irreversible-host-damage blocks, and token-bucket rate limiting (default + stealth profiles).
+   - Appends every allow/deny decision to a SHA256 hash-chained `audit.jsonl`.
+5. **Dual-Proof Verification & Keep/Discard Learning Ratchet:**
+   - **14 deterministic verifiers** (9 Tier A PoC verifiers + 5 Tier B Verified Exposure verifiers) backed by `SHA256SUMS` evidence artifacts — zero LLM self-grading.
+   - Logs every counted iteration to `mission.db`, `tries.jsonl`, and `results.tsv`, derives typed negative constraints (`WAF_LIMIT`, `BAD_FLAG`, `TIMEOUT_SCOPE`, `AUTH_WALL`, `DEAD_VECTOR`, `SCOPE_BOUNDARY`), and promotes anonymized technique priors to `~/.tools/playbook_memory.db`.
+6. **Host RAM Watchdog (`ResourceGuard`) & Self-Healing Startup Diagnostics:**
+   - Polls `/proc/meminfo` (`psutil`) every 5 s across `GREEN` / `YELLOW` / `ORANGE` / `RED` watermarks with recovery hysteresis and cooldown, protecting `llama-swap` and the host from OOM kills while reporting top memory holders on `WAITING_RAM` / `PAUSED_LOW_RAM`.
+   - `StartupDiagnosticsAnalyzer` inspects the previous run in `events.jsonl` on every launch and proposes validated `config.yaml` fixes (with automatic timestamped backups).
+7. **AI-Orchestrated First-Run Setup (`harness setup` / UI Setup Wizard):**
+   - `HostDoctor` probes OS, CPU, RAM, disk, GPUs, WiFi monitor mode, Docker/`cybersec-kali`, local LLM endpoints, and 39 curated tools; `OnboardingOrchestrator` uses the operator's local AI model to generate a host-calibrated setup plan and troubleshoot failed install steps.
 
 ## Quick Start
 
@@ -48,13 +59,13 @@ flowchart LR
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 
-# 2. Diagnose host machine
+# 2. Diagnose host machine hardware, local LLMs, and installed tools
 .venv/bin/harness doctor
 
-# 3. Run AI-orchestrated first-run setup wizard
+# 3. Run AI-orchestrated first-run setup & tool provisioning wizard
 .venv/bin/harness setup
 
-# 4. Launch localhost Chat UI (127.0.0.1:8787)
+# 4. Launch localhost Chat UI (http://127.0.0.1:8787)
 .venv/bin/harness serve
 
 # 5. Inspect previous-run startup diagnostics & proposed config fixes
@@ -64,15 +75,15 @@ python3 -m venv .venv
 ## Local Lab & Verification
 
 ```bash
-# Provision Section 7 tools into ~/.tools/ and build cybersec-kali
+# Provision curated tools into ~/.tools/ and build cybersec-kali
 bash scripts/provision_tools.sh
 
-# Start isolated 127.0.0.1-only lab targets (DVWA, Juice Shop, Postgres, Redis)
+# Start isolated 127.0.0.1-only lab targets (DVWA, OWASP Juice Shop, Postgres, Redis)
 docker compose -f docker/lab/docker-compose.yml up -d
 
-# Solo-test every tool -> ~/.tools/versions.txt
+# Solo-test installed tools -> ~/.tools/versions.txt
 python3 scripts/solo_test_tools.py
 
-# Run full unit + API + lab dress-rehearsal test suite
+# Run full test suite (110 tests: unit, API, deep loop, Tier-1/Tier-2, Strix, dress rehearsal)
 .venv/bin/python3 -m pytest -v
 ```
