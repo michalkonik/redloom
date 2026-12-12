@@ -51,8 +51,13 @@ CDN_RANGE_SOURCES = (
     ("cloudflare", "https://www.cloudflare.com/ips-v4"),
     ("cloudflare", "https://www.cloudflare.com/ips-v6"),
     ("aws-cloudfront", "https://ip-ranges.amazonaws.com/ip-ranges.json"),
-    ("vercel", "https://vercel.com/ips"),
     ("netlify", "https://api.netlify.com/api/v1/ip_ranges"),
+)
+# Vercel publishes edge ranges only on its docs page (vercel.com/ips and the unauthenticated
+# feeds are dead; verified live 2026-12-12), so the documented set is embedded.
+VERCEL_CIDRS = (
+    "66.241.125.0/24", "66.241.125.164/30", "64.29.16.0/20", "216.198.64.0/18", "216.198.79.0/24",
+    "76.76.21.0/24",
 )
 # Conservative fallback if range feeds are unreachable (Cloudflare published ranges, Dec 2026).
 CDN_FALLBACK_CIDRS = (
@@ -111,6 +116,67 @@ EXPENSIVE_ENDPOINT_MARKERS = (
 
 USER_AGENT = "bounties-hunter-tier1/0.1"
 
+# PaaS host-suffixes: a target like user.github.io makes derived *.github.io sweeps hammer
+# third-party tenants (out of mission scope, noisy for the provider). Reviewer M4.
+PAAS_SUFFIXES = ("github.io", "gitlab.io", "vercel.app", "netlify.app", "azurewebsites.net",
+                 "herokuapp.com", "web.app", "firebaseapp.com", "pages.dev", "workers.dev",
+                 "r2.dev", "ngrok.app", "ngrok-free.app")
+
+
+def _paas_hosted(domain: str) -> str:
+    for suffix in PAAS_SUFFIXES:
+        if domain == suffix or domain.endswith("." + suffix):
+            return suffix
+    return ""
+
+
+def _in_domain_scope(host: str, domain: str) -> bool:
+    host = host.strip().lower().rstrip("/")
+    host = urlparse(host).hostname or host
+    return host == domain or host.endswith("." + domain)
+
+MAX_BODY_BYTES = 2_000_000
+
+
+class _Resp:
+    """Bounded response view: never materializes more than the caller's cap from arbitrary hosts."""
+
+    def __init__(self, status_code: int, headers, content: bytes, url: str = ""):
+        self.status_code = status_code
+        self.headers = headers
+        self.content = content
+        self.url = url
+
+    @property
+    def text(self) -> str:
+        return self.content.decode("utf-8", "replace")
+
+    def json(self):
+        return json.loads(self.content.decode("utf-8", "replace"))
+
+
+def _bounded(client, method: str, url: str, *, cap: int = MAX_BODY_BYTES, **kw) -> _Resp:
+    """HTTP request with a hard read cap: a hostile/derived host cannot OOM the probe."""
+    if not hasattr(client, "stream"):  # test doubles / simple clients
+        fn = client.post if method.upper() == "POST" else client.get
+        r = fn(url, **kw)
+        raw = getattr(r, "content", None)
+        body = raw[:cap] if isinstance(raw, (bytes, bytearray)) else str(r.text or "").encode("utf-8", "replace")[:cap]
+        return _Resp(r.status_code, r.headers, bytes(body), str(getattr(r, "url", url)))
+    with client.stream(method.upper(), url, **kw) as r:
+        chunks: list[bytes] = []
+        total = 0
+        for chunk in r.iter_bytes():
+            chunks.append(chunk)
+            total += len(chunk)
+            if total >= cap:
+                break
+        return _Resp(r.status_code, r.headers, b"".join(chunks)[:cap], str(r.url))
+
+
+def _expired(deadline: float | None) -> bool:
+    return deadline is not None and time.monotonic() >= deadline
+
 
 def _parent_domain(target: str) -> str:
     """Registered-domain guess from a URL or hostname (last two labels, or three for cc.gov/cc.edu)."""
@@ -145,29 +211,35 @@ def _looks_cdn(headers, server: str = "") -> bool:
 
 
 def _fetch_cdn_cidrs(client: httpx.Client) -> list[str]:
-    cidrs: list[str] = []
+    cidrs: list[str] = list(VERCEL_CIDRS)
     try:
         r = client.get("https://ip-ranges.amazonaws.com/ip-ranges.json", timeout=10.0)
         if r.status_code == 200:
             for prefix in r.json().get("prefixes", []):
                 if prefix.get("service") in ("CLOUDFRONT", "ROUTE53_HEALTHCHECKS"):
-                    cidrs.append(prefix["ip_prefix"])
+                    for field in ("ip_prefix", "ipv6_prefix"):
+                        if prefix.get(field):
+                            cidrs.append(prefix[field])
     except Exception:
         pass
-    for _name, url in CDN_RANGE_SOURCES[:3]:
-        try:
-            r = client.get(url, timeout=10.0)
-            if r.status_code == 200:
-                cidrs.extend(ln.strip() for ln in r.text.splitlines() if "/" in ln)
-        except Exception:
-            continue
     try:
-        r = client.get("https://api.netlify.com/api/v1/ip_ranges", timeout=10.0)
-        if r.status_code == 200:
-            cidrs.extend(e.get("ip", "").split("/")[0] + "/32" for e in r.json() if e.get("ip"))
+        with httpx.Client(follow_redirects=True, timeout=10.0) as feeds:
+            for _name, url in CDN_RANGE_SOURCES:
+                if "amazonaws" in url:  # already parsed as JSON above
+                    continue
+                try:
+                    r = feeds.get(url)
+                    if r.status_code != 200:
+                        continue
+                    if "netlify" in url:
+                        cidrs.extend(f"{e.get('ip', '')}/32" for e in r.json() if e.get("ip"))
+                    else:
+                        cidrs.extend(ln.strip() for ln in r.text.splitlines() if "/" in ln)
+                except Exception:
+                    continue
     except Exception:
         pass
-    return cidrs or list(CDN_FALLBACK_CIDRS)
+    return list(dict.fromkeys(cidrs)) or list(CDN_FALLBACK_CIDRS)
 
 
 def _ip_in_cidrs(ip: str, cidrs: list[str]) -> bool:
@@ -196,14 +268,22 @@ def _resolve(host: str) -> list[str]:
 
 # --------------------------------------------------------------------------- modes
 
-def mode_ct_logs(target: str, client: httpx.Client, *, timeout_s: float) -> dict:
+def mode_ct_logs(target: str, client: httpx.Client, *, timeout_s: float,
+                 deadline: float | None = None) -> dict:
     """Angle 1.1: mine Certificate Transparency logs for shadow/dev/staging subdomains."""
     domain = _parent_domain(target)
     endpoints: list[str] = []
     findings: list[dict] = []
     signals: dict = {"mode": "ct_logs", "domain": domain}
+    paas = _paas_hosted(domain)
+    if paas:
+        return {"endpoints": [], "params": [], "assets": [], "candidate_findings": [],
+                "signals": {**signals, "skipped": True,
+                            "note": f"Target sits on shared PaaS suffix {paas}: CT-log mining the shared suffix "
+                                    f"returns third-party tenants, not mission scope."}}
     try:
-        resp = client.get(CT_LOG_URL.format(domain=domain), timeout=max(timeout_s, 20.0))
+        resp = _bounded(client, "GET", CT_LOG_URL.format(domain=domain), cap=8_000_000,
+                        timeout=max(timeout_s, 20.0))
         signals["crtsh_status"] = resp.status_code
         rows = resp.json() if resp.status_code == 200 else []
     except Exception as exc:  # crt.sh is flaky under load: never crash the iteration.
@@ -213,7 +293,8 @@ def mode_ct_logs(target: str, client: httpx.Client, *, timeout_s: float) -> dict
     for row in rows if isinstance(rows, list) else []:
         for name in str(row.get("name_value", "")).splitlines():
             name = name.strip().lower().lstrip("*.")
-            if name.endswith(domain) and name.count(".") >= 1:
+            # Dot boundary required: `evilexample.com` must not pass for `example.com`.
+            if (name == domain or name.endswith("." + domain)) and name.count(".") >= 1:
                 names.add(name)
     interesting = sorted(n for n in names if any(w in n.split(".")[0] for w in
                     ("dev", "stag", "test", "beta", "canary", "admin", "api", "back", "int", "qa", "uat", "support", "help")))
@@ -236,7 +317,8 @@ def mode_ct_logs(target: str, client: httpx.Client, *, timeout_s: float) -> dict
     ], "candidate_findings": findings, "signals": signals}
 
 
-def mode_origin_exposure(target: str, client: httpx.Client, *, timeout_s: float) -> dict:
+def mode_origin_exposure(target: str, client: httpx.Client, *, timeout_s: float,
+                         deadline: float | None = None) -> dict:
     """Angle 1.1: does the origin answer directly, bypassing CDN/WAF protection?"""
     parsed = urlparse(target)
     host = parsed.hostname or ""
@@ -253,7 +335,7 @@ def mode_origin_exposure(target: str, client: httpx.Client, *, timeout_s: float)
     signals["cdn_cidrs_loaded"] = len(cidrs)
     # Baseline: what does the CDN-fronted response look like?
     try:
-        base = client.get(target, timeout=timeout_s)
+        base = _bounded(client, "GET", target, cap=65_536, timeout=timeout_s)
         signals["edge_headers"] = _headers_dict(base.headers)
         edge_behind_cdn = _looks_cdn(base.headers)
     except Exception as exc:
@@ -262,90 +344,120 @@ def mode_origin_exposure(target: str, client: httpx.Client, *, timeout_s: float)
     signals["edge_behind_cdn"] = edge_behind_cdn
 
     endpoints: list[str] = []
-    edge_server = (signals.get("edge_headers") or {}).get("server", "")
-    origin_direct = False
+    edge_server = ((signals.get("edge_headers") or {}).get("server") or "").strip().lower()
+    all_outside_cdn = True
+    edge_identity_seen = False
     for ip in ips:
-        direct_scheme = scheme
-        direct_port = port
-        url = f"{direct_scheme}://{ip}:{direct_port}/" if direct_port not in (80, 443) else f"{direct_scheme}://{ip}/"
-        probes = [{"headers": {"Host": host}, "extensions": {"sni_hostname": host}}]
-        for probe in probes:
-            try:
-                ip_client = httpx.Client(verify=False, follow_redirects=False, timeout=min(timeout_s, 10.0))
-                r = ip_client.get(url, headers={**probe["headers"], "User-Agent": USER_AGENT},
-                                  extensions=probe["extensions"])
-                ip_client.close()
-            except Exception as exc:
-                signals[f"direct_{ip}_error"] = str(exc)[:160]
-                continue
-            entry = {"status_code": r.status_code, **_headers_dict(r.headers)}
-            signals[f"direct_{ip}"] = entry
-            endpoints.append(url)
-            ip_in_cdn = _ip_in_cidrs(ip, cidrs)
-            direct_server = (r.headers.get("server") or "").strip().lower()
-            edge_identity = bool(direct_server) and direct_server == edge_server.strip().lower()
-            origin_direct = not ip_in_cdn
-            origin_no_cdn = not _looks_cdn(r.headers)
-            # True origin exposure: IP outside CDN ranges AND either a genuine CDN bypass
-            # (edge is CDN-fronted but direct answer is not) or a distinct origin identity.
-            bypass = edge_behind_cdn and origin_no_cdn
-            distinct = edge_server.strip().lower() != direct_server
-            if r.status_code < 500 and origin_direct and origin_no_cdn and (bypass or distinct):
-                findings.append({
-                    "verifier_type": "exposed_port_or_service",
-                    "title": f"Origin IP {ip} answers directly for {host} (no CDN in front)",
-                    "severity": "HIGH",
-                    "cve_cwe": "CWE-284",
-                    "affected_asset": url,
-                    "proof_summary": (
-                        f"Direct {r.status_code} response from {ip} without CDN markers while the IP is outside "
-                        f"known CDN ranges — WAF/CDN bypass and direct-attack surface (2026 Angle 1.1)."
-                    ),
-                })
-            elif r.status_code < 500 and not origin_direct:
-                signals[f"direct_{ip}_edge_platform"] = True
-    if not findings and not origin_direct and ips:
-        signals["note"] = ("All resolved IPs belong to CDN/edge platforms or share the edge identity: "
-                           "no unshielded origin discovered by this pass.")
-    if not findings and signals.get("edge_behind_cdn") is False:
-        signals["note"] = "Edge does not present CDN markers; origin exposure check inconclusive without CDN baseline."
+        if _expired(deadline):
+            signals["deadline_partial"] = True
+            break
+        host_ip = f"[{ip}]" if ":" in ip else ip  # IPv6 literals need brackets
+        url = f"{scheme}://{host_ip}:{port}/" if port not in (80, 443) else f"{scheme}://{host_ip}/"
+        ip_client = httpx.Client(verify=False, follow_redirects=False, timeout=min(timeout_s, 10.0))
+        try:
+            r = _bounded(ip_client, "GET", url, cap=65_536,
+                         headers={"Host": host, "User-Agent": USER_AGENT},
+                         extensions={"sni_hostname": host})
+        except Exception as exc:
+            signals[f"direct_{ip}_error"] = str(exc)[:160]
+            continue
+        finally:
+            ip_client.close()
+        entry = {"status_code": r.status_code, **_headers_dict(r.headers)}
+        signals[f"direct_{ip}"] = entry
+        endpoints.append(url)
+        ip_in_cdn = _ip_in_cidrs(ip, cidrs)
+        if ip_in_cdn:
+            all_outside_cdn = False
+        direct_server = (r.headers.get("server") or "").strip().lower()
+        origin_no_cdn = not _looks_cdn(r.headers)
+        if direct_server and direct_server == edge_server:
+            edge_identity_seen = True
+        elif not origin_no_cdn:
+            edge_identity_seen = True  # direct answer itself carries CDN/edge identity
+        # True origin exposure requires CDN evidence at the edge: a genuine bypass (CDN-fronted
+        # edge, direct answer without CDN identity) or a distinct origin identity behind a
+        # CDN-fronted edge. Without a CDN edge baseline this is NOT flagged HIGH (reviewer M3:
+        # plain hosting with a failed/absent edge baseline used to false-positive here).
+        bypass = edge_behind_cdn and origin_no_cdn
+        distinct = bool(edge_behind_cdn) and bool(edge_server) and bool(direct_server) and direct_server != edge_server
+        if r.status_code < 500 and not ip_in_cdn and origin_no_cdn and (bypass or distinct):
+            findings.append({
+                "verifier_type": "exposed_port_or_service",
+                "title": f"Origin IP {ip} answers directly for {host} (no CDN in front)",
+                "severity": "HIGH",
+                "cve_cwe": "CWE-284",
+                "affected_asset": url,
+                "proof_summary": (
+                    f"Direct {r.status_code} response from {ip} without CDN markers while the IP is outside "
+                    f"known CDN ranges and the edge presents CDN identity — WAF/CDN bypass and direct-attack "
+                    f"surface (2026 Angle 1.1)."
+                ),
+            })
+        elif r.status_code < 500 and ip_in_cdn:
+            signals[f"direct_{ip}_edge_platform"] = True
+    if not findings:
+        if not edge_behind_cdn:
+            signals["note"] = ("Edge does not present CDN markers; origin exposure check inconclusive "
+                               "without a CDN baseline (direct answers are expected for plain hosting).")
+        elif not all_outside_cdn or edge_identity_seen:
+            signals["note"] = ("All resolved IPs belong to CDN/edge platforms or share the edge identity: "
+                               "no unshielded origin discovered by this pass.")
     return {"endpoints": sorted(set(endpoints)), "params": [], "assets": [
         {"type": "web_endpoint", "identifier": u, "ports": [{"port": port, "service": scheme}], "tech_stack": []}
         for u in sorted(set(endpoints))
     ], "candidate_findings": findings, "signals": signals}
 
 
-def mode_subdomain_sweep(target: str, client: httpx.Client, *, timeout_s: float, extra_hosts: list[str] | None = None) -> dict:
+def mode_subdomain_sweep(target: str, client: httpx.Client, *, timeout_s: float,
+                         extra_hosts: list[str] | None = None, deadline: float | None = None) -> dict:
     """Angle 1.1/1.2: resolve and HTTP-probe aux hostnames (shadow-subdomain sweep)."""
     domain = _parent_domain(target)
-    candidates = list(dict.fromkeys(list(SIDE_DOOR_HOSTS) + [h.strip().lower() for h in (extra_hosts or []) if h.strip()]))
+    extra = [h.strip().lower() for h in (extra_hosts or []) if h.strip()]
+    skipped = [h for h in extra if not _in_domain_scope(h, domain)]
+    extra = [h for h in extra if _in_domain_scope(h, domain)]
+    candidates = list(dict.fromkeys(list(SIDE_DOOR_HOSTS) + extra))
     names = [f"{sub}.{domain}" for sub in candidates]
     resolved: dict[str, list[str]] = {}
     live: list[dict] = []
     findings: list[dict] = []
     endpoints: list[str] = []
     assets: list[dict] = []
+    paas = _paas_hosted(domain)
+    if paas:
+        return {"endpoints": [], "params": [], "assets": [], "candidate_findings": [],
+                "signals": {"mode": "subdomain_sweep", "domain": domain, "skipped": True,
+                            "note": f"Target sits on shared PaaS suffix {paas}: aux-host sweep would hit "
+                                    f"third-party tenants outside mission scope; skipped."}}
 
     def check(host: str) -> dict | None:
+        if _expired(deadline):
+            return None
         ips = _resolve(host)
         if not ips:
             return None
         for scheme in ("https", "http"):
             try:
                 c = httpx.Client(verify=False, follow_redirects=True, timeout=min(timeout_s, 6.0))
-                r = c.get(f"{scheme}://{host}/", headers={"User-Agent": USER_AGENT})
-                c.close()
+                try:
+                    r = _bounded(c, "GET", f"{scheme}://{host}/", cap=256_000, headers={"User-Agent": USER_AGENT})
+                finally:
+                    c.close()
             except Exception:
                 continue
-            body = r.text[:60_000]
-            return {"host": host, "ips": ips, "url": str(r.url), "status_code": r.status_code,
+            body = r.text
+            return {"host": host, "ips": ips, "url": r.url or f"{scheme}://{host}/", "status_code": r.status_code,
                     "title": _title(body), "server": r.headers.get("server", ""),
                     "behind_cdn": _looks_cdn(r.headers), "content_type": r.headers.get("content-type", "")}
         return {"host": host, "ips": ips, "url": f"https://{host}/", "status_code": 0, "title": "",
                 "server": "", "behind_cdn": False, "content_type": "unreachable"}
 
+    deadline_partial = False
     with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
         for result in pool.map(check, names):
+            if _expired(deadline):
+                deadline_partial = True
+                break
             if result is None:
                 continue
             resolved[result["host"]] = result["ips"]
@@ -358,6 +470,10 @@ def mode_subdomain_sweep(target: str, client: httpx.Client, *, timeout_s: float,
                        "tech_stack": [f"server:{entry['server']}"] if entry["server"] else []})
     signals = {"mode": "subdomain_sweep", "domain": domain, "candidates": len(names),
                "resolved": len(resolved), "http_live": len(live), "live_hosts": live[:40]}
+    if skipped:
+        signals["skipped_out_of_scope_hosts"] = skipped[:20]
+    if deadline_partial:
+        signals["deadline_partial"] = True
     for entry in live:
         if not entry["behind_cdn"] and entry["status_code"] and entry["status_code"] < 500:
             findings.append({
@@ -375,7 +491,8 @@ def mode_subdomain_sweep(target: str, client: httpx.Client, *, timeout_s: float,
             "candidate_findings": findings, "signals": signals}
 
 
-def mode_baas_mining(target: str, client: httpx.Client, *, timeout_s: float) -> dict:
+def mode_baas_mining(target: str, client: httpx.Client, *, timeout_s: float,
+                     deadline: float | None = None) -> dict:
     """Angle 1.1: mine client bundles for BaaS keys, then PROVE data-plane reachability."""
     parsed = urlparse(target)
     origin = f"{parsed.scheme}://{parsed.netloc}"
@@ -384,21 +501,24 @@ def mode_baas_mining(target: str, client: httpx.Client, *, timeout_s: float) -> 
     params: list[str] = []
     signals: dict = {"mode": "baas_mining"}
     try:
-        page = client.get(target, timeout=timeout_s)
+        page = _bounded(client, "GET", target, cap=400_000, timeout=timeout_s)
     except Exception as exc:
         return {"endpoints": [], "params": [], "assets": [], "candidate_findings": [],
                 "signals": {**signals, "error": str(exc)[:200]}}
-    bodies: list[str] = [page.text[:400_000]]
+    bodies: list[str] = [page.text]
     js_urls: list[str] = []
     for ref in JS_SRC_RE.findall(page.text):
         full = httpx.URL(origin).join(ref.strip())
         if (urlparse(str(full)).hostname or "").lower() == (parsed.hostname or "").lower() and full not in js_urls:
             js_urls.append(str(full))
     for js in js_urls[:20]:
+        if _expired(deadline):
+            signals["deadline_partial"] = True
+            break
         try:
-            jsr = client.get(js, timeout=timeout_s)
+            jsr = _bounded(client, "GET", js, cap=400_000, timeout=timeout_s)
             if jsr.status_code == 200:
-                bodies.append(jsr.text[:400_000])
+                bodies.append(jsr.text)
         except Exception:
             continue
 
@@ -425,7 +545,7 @@ def mode_baas_mining(target: str, client: httpx.Client, *, timeout_s: float) -> 
         if anon:
             headers["apikey"] = anon[0]
         try:
-            r = client.get(rest, headers=headers, timeout=10.0)
+            r = _bounded(client, "GET", rest, cap=65_536, headers=headers, timeout=10.0)
         except Exception as exc:
             signals[f"rest_{project}_error"] = str(exc)[:120]
             continue
@@ -459,9 +579,13 @@ def mode_baas_mining(target: str, client: httpx.Client, *, timeout_s: float) -> 
 
     # GraphQL introspection on the origin (documented BaaS/GraphQL exposure test).
     for gql_path in ("/graphql", "/api/graphql", "/v1/graphql"):
+        if _expired(deadline):
+            signals["deadline_partial"] = True
+            break
         try:
-            g = client.post(origin + gql_path, json={"query": "{ __schema { queryType { name } } }"},
-                            headers={"User-Agent": USER_AGENT}, timeout=8.0)
+            g = _bounded(client, "POST", origin + gql_path, cap=400_000,
+                         json={"query": "{ __schema { queryType { name } } }"},
+                         headers={"User-Agent": USER_AGENT}, timeout=8.0)
         except Exception:
             continue
         endpoints.append(origin + gql_path)
@@ -481,22 +605,35 @@ def mode_baas_mining(target: str, client: httpx.Client, *, timeout_s: float) -> 
             "candidate_findings": findings, "signals": signals}
 
 
-def mode_side_door(target: str, client: httpx.Client, *, timeout_s: float, extra_hosts: list[str] | None = None) -> dict:
+def mode_side_door(target: str, client: httpx.Client, *, timeout_s: float,
+                   extra_hosts: list[str] | None = None, deadline: float | None = None) -> dict:
     """Angle 1.2: probe side-door panels, permissive registration, default-credential posture."""
     parsed = urlparse(target)
     origin = f"{parsed.scheme}://{parsed.netloc}"
-    hosts = [origin] + [f"https://{h.strip().lower()}" for h in (extra_hosts or []) if h.strip()]
+    domain = _parent_domain(target)
+    extra = [h.strip().lower() for h in (extra_hosts or []) if h.strip()]
+    skipped = [h for h in extra if not _in_domain_scope(h, domain)]
+    extra = [h for h in extra if _in_domain_scope(h, domain)]
+    hosts = [origin] + [f"https://{h}" for h in extra]
     endpoints: list[str] = []
     findings: list[dict] = []
     signals: dict = {"mode": "side_door", "hosts": hosts}
+    if skipped:
+        signals["skipped_out_of_scope_hosts"] = skipped[:20]
     panel_hits: list[dict] = []
     registration_open: list[str] = []
+    deadline_partial = False
     for base in hosts:
+        if deadline_partial:
+            break
         for path in SIDE_DOOR_PATHS:
+            if _expired(deadline):
+                deadline_partial = True
+                break
             url = base.rstrip("/") + path
             try:
-                r = client.get(url, timeout=min(timeout_s, 8.0), follow_redirects=True,
-                               headers={"User-Agent": USER_AGENT})
+                r = _bounded(client, "GET", url, cap=256_000, timeout=min(timeout_s, 8.0),
+                             follow_redirects=True, headers={"User-Agent": USER_AGENT})
             except Exception:
                 continue
             if r.status_code in (200, 401, 403) and r.status_code != 0:
@@ -505,7 +642,7 @@ def mode_side_door(target: str, client: httpx.Client, *, timeout_s: float, extra
                 if r.status_code == 401:
                     panel_hits.append({"url": url, "status_code": 401, "product": "auth-protected panel"})
                 continue
-            body = r.text[:60_000].lower()
+            body = r.text.lower()
             for product, markers, sev in SIDE_DOOR_FINGERPRINTS:
                 if any(m.lower() in body or m.lower() in path.lower() for m in markers):
                     panel_hits.append({"url": url, "status_code": 200, "product": product, "severity": sev,
@@ -518,6 +655,8 @@ def mode_side_door(target: str, client: httpx.Client, *, timeout_s: float, extra
                 registration_open.append(url)
     signals["panel_hits"] = panel_hits[:30]
     signals["open_registration"] = registration_open[:10]
+    if deadline_partial:
+        signals["deadline_partial"] = True
 
     seen_products: set[str] = set()
     for hit in panel_hits:
@@ -551,7 +690,9 @@ def mode_side_door(target: str, client: httpx.Client, *, timeout_s: float, extra
             "candidate_findings": findings, "signals": signals}
 
 
-def mode_exhaustion(target: str, client: httpx.Client, *, timeout_s: float, endpoints: list[str] | None = None) -> dict:
+def mode_exhaustion(target: str, client: httpx.Client, *, timeout_s: float,
+                    endpoints: list[str] | None = None, stealth: bool = False,
+                    deadline: float | None = None) -> dict:
     """Angle 1.3: bounded burst against expensive endpoints; measure quota/limit posture."""
     parsed = urlparse(target)
     origin = f"{parsed.scheme}://{parsed.netloc}"
@@ -561,8 +702,8 @@ def mode_exhaustion(target: str, client: httpx.Client, *, timeout_s: float, endp
     if not candidates:
         # Auto-detect expensive endpoints from any JSON/API path literals on the page.
         try:
-            page = client.get(target, timeout=timeout_s)
-            blob = page.text[:400_000]
+            page = _bounded(client, "GET", target, cap=400_000, timeout=timeout_s)
+            blob = page.text
         except Exception as exc:
             return {"endpoints": [], "params": [], "assets": [], "candidate_findings": [],
                     "signals": {**signals, "error": str(exc)[:200]}}
@@ -576,17 +717,27 @@ def mode_exhaustion(target: str, client: httpx.Client, *, timeout_s: float, endp
     signals["tested_endpoints"] = candidates
 
     budget = 15
-    spaced_pause = 0.2
+    spaced_pause = 2.5 if stealth else 0.2  # --stealth = documented low-and-slow WAF pacing
+    signals["stealth"] = stealth
+    deadline_partial = False
     results: dict[str, dict] = {}
     for url in candidates:
+        if _expired(deadline):
+            deadline_partial = True
+            break
         codes: list[int] = []
         latencies: list[float] = []
         rate_headers: dict[str, str] = {}
         first_429_at = None
         for i in range(budget):
+            # Stay inside the executor timeout: stop the burst at the deadline and still emit results.
+            if _expired(deadline) and len(codes) >= 3:
+                deadline_partial = True
+                break
             t0 = time.monotonic()
             try:
-                r = client.get(url, timeout=min(max(timeout_s, 5.0), 30.0), headers={"User-Agent": USER_AGENT})
+                r = _bounded(client, "GET", url, cap=16_384, timeout=min(max(timeout_s, 5.0), 30.0),
+                             headers={"User-Agent": USER_AGENT})
                 codes.append(r.status_code)
                 latencies.append(time.monotonic() - t0)
                 for h in ("retry-after", "x-ratelimit-limit", "x-ratelimit-remaining", "x-ratelimit-reset"):
@@ -629,6 +780,8 @@ def mode_exhaustion(target: str, client: httpx.Client, *, timeout_s: float, endp
                                  f"(Aviatrix 2026: runaway token/compute cost vector).",
             })
     signals["burst_results"] = results
+    if deadline_partial:
+        signals["deadline_partial"] = True
     assets = [{"type": "web_endpoint", "identifier": u, "ports": [], "tech_stack": ["expensive_api"]} for u in candidates]
     return {"endpoints": candidates, "params": [], "assets": assets,
             "candidate_findings": findings, "signals": signals}
@@ -645,20 +798,26 @@ MODES = {
 
 
 def run_tier1(target: str, *, mode: str = "ct_logs", timeout_s: float = 15.0,
-              hosts_file: str | None = None, endpoint_list: list[str] | None = None) -> dict:
+              hosts_file: str | None = None, endpoint_list: list[str] | None = None,
+              stealth: bool = False, budget_s: float = 100.0) -> dict:
     if mode not in MODES:
         raise ValueError(f"unknown mode '{mode}' (choose: {', '.join(MODES)})")
     extra_hosts: list[str] = []
     if hosts_file:
         with open(hosts_file, encoding="utf-8") as fh:
             extra_hosts = [ln.strip() for ln in fh if ln.strip() and not ln.startswith("#")]
+    # Monotonic work budget kept under the executor kill timeout (quick_timeout_s=120): modes
+    # stop looping at the deadline and still print their partial findings (reviewer M1).
+    deadline = time.monotonic() + max(15.0, budget_s)
     with httpx.Client(follow_redirects=False, timeout=timeout_s, verify=True) as client:
         fn = MODES[mode]
-        kwargs: dict = {"timeout_s": timeout_s}
+        kwargs: dict = {"timeout_s": timeout_s, "deadline": deadline}
         if mode in ("subdomain_sweep", "side_door"):
             kwargs["extra_hosts"] = extra_hosts
-        if mode == "exhaustion" and endpoint_list:
-            kwargs["endpoints"] = endpoint_list
+        if mode == "exhaustion":
+            if endpoint_list:
+                kwargs["endpoints"] = endpoint_list
+            kwargs["stealth"] = stealth
         return fn(target, client, **kwargs)
 
 
@@ -670,13 +829,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--stealth", action="store_true")
     parser.add_argument("--timeout", type=float, default=15.0)
     parser.add_argument("--hosts-file", default=None)
+    parser.add_argument("--budget-s", type=float, default=100.0,
+                        help="monotonic work budget; probes stop at the deadline and emit partial results")
     parser.add_argument("--endpoints", default=None, help="Comma-separated expensive endpoint URLs (exhaustion mode)")
     parser.add_argument("target", help="Target HTTP/HTTPS URL or hostname")
     args = parser.parse_args(argv)
     endpoint_list = [e.strip() for e in (args.endpoints or "").split(",") if e.strip()] or None
     try:
         result = run_tier1(args.target, mode=args.mode, timeout_s=args.timeout,
-                           hosts_file=args.hosts_file, endpoint_list=endpoint_list)
+                           hosts_file=args.hosts_file, endpoint_list=endpoint_list,
+                           stealth=args.stealth, budget_s=args.budget_s)
         print(json.dumps(result))
         return 0
     except Exception as exc:

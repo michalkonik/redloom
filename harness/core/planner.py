@@ -635,7 +635,7 @@ class HypothesisPlanner:
             "web_probe": "api",
             "web_sqli": "diff",
         }.get(layer, "recon")
-        comp_tag = int(hashlib.sha256(component.encode("utf-8")).hexdigest(), 16) % 97
+        comp_tag = int(hashlib.sha256(f"{component}#{hypothesis['id']}".encode("utf-8")).hexdigest(), 16) % 1_000_003
         return PlannedAction(
             hypothesis_id=int(hypothesis["id"]),
             component=component,

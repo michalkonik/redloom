@@ -56,3 +56,20 @@ sends a small spaced burst (≤15 requests). It records HTTP 429 position, `Retr
   gate and starve a whole layer to EXHAUSTED with zero tries.
 * The planner prompt now receives `AVAILABLE INSTALLED TOOLS` and is instructed to prefer
   built-in probes over missing binaries and to re-target discovered hostnames.
+* Kali-wrapped adapters verify the INNER binary once (cached `kali-run <exe> --version`), so a
+  missing nmap/nuclei inside a present wrapper no longer slips past the gate.
+
+## Reviewer hardening pass (team-reviewer, PR #12)
+
+* Every mode runs against a monotonic `--budget-s` deadline (default 100 s < the 120 s executor
+  kill): bursts/path sweeps stop at the deadline and still emit partial JSON findings.
+* All response bodies from arbitrary/derived hosts go through a capped streaming read (default
+  2 MB) — a hostile host cannot OOM the probe.
+* `origin_exposure` flags HIGH only with CDN evidence at the edge (baseline CDN markers +
+  genuine bypass or distinct identity); without a CDN baseline the pass is recorded as
+  inconclusive instead of a false positive. Vercel edge ranges embedded (its public feeds 404).
+* Derived fan-out is scope-filtered: CT names need a dot-boundary suffix match; extra hosts are
+  filtered to the mission domain; PaaS-suffixed targets (`*.github.io`, `*.vercel.app`, ...) skip
+  aux-host sweeps and CT suffix mining instead of hammering third-party tenants.
+* `--stealth` now paces exhaustion bursts (low-and-slow WAF variant); fallback command salt
+  widened and keyed on component+hypothesis id.

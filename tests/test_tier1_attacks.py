@@ -261,3 +261,82 @@ def test_planner_skips_missing_binaries_and_fallbacks_stay_unique(tmp_path: Path
         assert compute_command_hash(a.tool, a.target, a.args) != compute_command_hash(b.tool, b.target, b.args)
     finally:
         TECHNIQUE_TIERS.pop("ghost_layer", None)
+
+
+def test_origin_exposure_requires_cdn_edge_baseline(monkeypatch) -> None:
+    """Reviewer M3 regression: without CDN markers at the edge, direct answers must NOT
+    flag HIGH (plain hosting answers directly), and IPv6 literals must be bracketed."""
+    from harness.tools import tier1_surface
+
+    monkeypatch.setattr(tier1_surface, "_fetch_cdn_cidrs", lambda client: ["1.2.3.0/24"])
+    monkeypatch.setattr(tier1_surface, "_resolve", lambda host: ["2001:db8::1"])
+
+    seen_urls: list[str] = []
+
+    class SpyIpClient:
+        def get(self, url, **kwargs):
+            seen_urls.append(url)
+            return FakeResponse(200, "", {"server": "nginx"})
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("httpx.Client", lambda **kw: SpyIpClient())
+    nginx_edge = FakeResponse(200, "", {"server": "nginx"})  # no CDN markers at all
+    out = tier1_surface.mode_origin_exposure("https://app.example.com", FakeClient({"app.example": nginx_edge}),
+                                             timeout_s=5)
+    assert out["candidate_findings"] == []  # no false-positive HIGH without CDN evidence
+    assert "inconclusive" in out["signals"].get("note", "")
+    assert any("[2001:db8::1]" in u for u in seen_urls)  # IPv6 bracketed
+
+
+def test_ct_logs_suffix_boundary() -> None:
+    from harness.tools import tier1_surface
+
+    rows = json.dumps([
+        {"name_value": "admin.intothecryptoverse.com"},
+        {"name_value": "evilintothecryptoverse.com"},  # suffix without dot boundary -> excluded
+    ])
+    out = tier1_surface.mode_ct_logs("https://app.intothecryptoverse.com", FakeClient({"/crt.sh": (200, rows)}),
+                                     timeout_s=5)
+    assert "evilintothecryptoverse.com" not in out["signals"]["subdomains_exposed_names"]
+    assert out["signals"]["subdomains_total"] == 1
+
+
+def test_ct_logs_and_sweep_skip_paas_suffix_targets() -> None:
+    """Reviewer M4: *.github.io-style targets must not trigger third-party fan-out."""
+    from harness.tools import tier1_surface
+
+    probe = FakeClient()
+    out = tier1_surface.mode_ct_logs("https://user.github.io/app", probe, timeout_s=5)
+    assert out["signals"].get("skipped") is True
+    assert out["candidate_findings"] == [] and probe.gets == []
+
+    probe = FakeClient()
+    out = tier1_surface.mode_subdomain_sweep("https://user.github.io/app", probe, timeout_s=5)
+    assert out["signals"].get("skipped") is True
+    assert probe.gets == []  # no HTTP requests burned
+
+
+def test_side_door_and_sweep_filter_out_of_scope_extra_hosts() -> None:
+    from harness.tools import tier1_surface
+
+    out = tier1_surface.mode_side_door("https://app.example.com", FakeClient(), timeout_s=5,
+                                       extra_hosts=["cdn.evilthirdparty.com"])
+    assert out["signals"]["skipped_out_of_scope_hosts"] == ["cdn.evilthirdparty.com"]
+    assert all("evilthirdparty" not in h for h in out["signals"]["hosts"])
+
+
+def test_exhaustion_respects_deadline_and_emits_partial_results(monkeypatch) -> None:
+    """Reviewer M1: a burst that hits the work budget still returns findings, not a killed run."""
+    from harness.tools import tier1_surface
+
+    monkeypatch.setattr(tier1_surface.time, "sleep", lambda s: None)
+    monkeypatch.setattr(tier1_surface.time, "monotonic", lambda: 1_000.0)
+    client = FakeClient({"slow.example": (200, "{}")})
+    out = tier1_surface.mode_exhaustion("https://slow.example.com", client, timeout_s=5,
+                                        endpoints=["https://slow.example.com/api/generate",
+                                                   "https://slow.example.com/api/chat"],
+                                        deadline=999.0)  # already expired
+    assert out["signals"].get("deadline_partial") is True
+    assert out["signals"]["burst_results"] == {}  # clean partial output, not a crash

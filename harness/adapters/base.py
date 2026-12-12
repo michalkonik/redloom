@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import subprocess
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,9 @@ RATE_LIMIT_PATTERNS = (
 AUTH_REQUIRED_PATTERNS = (
     re.compile(r"\b401\b|\b403\b|unauthorized|authentication required|invalid credentials|access_denied|login required", re.IGNORECASE),
 )
+
+# kali-run <inner> --version probe results, cached per harness process.
+_KALI_INNER_CACHE: dict[str, bool] = {}
 
 
 class ToolAdapter(ABC):
@@ -70,7 +74,24 @@ class ToolAdapter(ABC):
         if not cmd:
             return False
         exe = cmd[0]
-        return Path(exe).exists() or shutil.which(exe) is not None
+        if not (Path(exe).exists() or shutil.which(exe) is not None):
+            return False
+        # Kali-wrapped tools resolve to ["kali-run", "<exe>"]: the wrapper existing does not
+        # mean the inner binary exists, so probe it once (cached) or the gate misses the
+        # exact exit-127 class it exists to prevent (reviewer Minor 6).
+        if len(cmd) == 2 and Path(exe).name == "kali-run":
+            inner = cmd[1]
+            cached = _KALI_INNER_CACHE.get(inner)
+            if cached is not None:
+                return cached
+            try:
+                probe = subprocess.run([exe, inner, "--version"], capture_output=True, timeout=25)
+                ok = probe.returncode == 0
+            except Exception:
+                ok = False
+            _KALI_INNER_CACHE[inner] = ok
+            return ok
+        return True
 
     def build_command(
         self,
