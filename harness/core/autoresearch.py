@@ -37,6 +37,7 @@ ALL_ASSESSMENT_LAYERS: tuple[str, ...] = (
     "side_door",
     "api_exhaustion",
     "auth_fuzz",
+    "deep_exploit",
 )
 
 # Compact fingerprints used to tag tech stack markers found in structured tool output.
