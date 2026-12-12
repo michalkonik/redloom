@@ -21,8 +21,46 @@ from urllib.parse import urlparse
 
 import httpx
 
-from harness.core.profile_library import ProfileLibrary
+from harness.core.profile_library import BOUNTY_ID_RE, PROFILE_ID_RE, ProfileLibrary, normalize_profile_target
 from harness.llm.router import LlamaSwapRouter
+
+
+def parse_account_details_from_text(text: str) -> dict[str, str]:
+    """Extract structured test-account fields from key=value or natural-language operator input."""
+    raw = (text or "").strip()
+    out: dict[str, str] = {
+        "email": "",
+        "username": "",
+        "password": "",
+        "token": "",
+        "role": "standard",
+        "login_url": "",
+        "target_asset": "",
+        "notes": "",
+    }
+    kv_patterns = {
+        "email": r"(?i)\b(?:email|e-mail|mail)\s*[:=]\s*([^\s,;]+)",
+        "username": r"(?i)\b(?:user|username|login)\s*[:=]\s*([^\s,;]+)",
+        "password": r"(?i)\b(?:pass|password|pwd)\s*[:=]\s*([^\s,;]+)",
+        "token": r"(?i)\b(?:token|api[_-]?key|jwt|bearer|cookie|session)\s*[:=]\s*([^\s,;]+)",
+        "role": r"(?i)\b(?:role|tier|plan|level)\s*[:=]\s*([^\s,;]+)",
+        "login_url": r"(?i)\b(?:login[_-]?url|auth[_-]?url)\s*[:=]\s*(https?://[^\s,;]+)",
+        "target_asset": r"(?i)\b(?:target|app|asset|url)\s*[:=]\s*(https?://[^\s,;]+|[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})",
+    }
+    for field, pat in kv_patterns.items():
+        m = re.search(pat, raw)
+        if m:
+            out[field] = m.group(1).strip().strip("\"'")
+
+    # Fallback: detect email address if not explicitly prefixed
+    if not out["email"]:
+        em = re.search(r"\b[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}\b", raw)
+        if em:
+            out["email"] = em.group(0)
+    if not out["username"] and out["email"]:
+        out["username"] = out["email"]
+    out["notes"] = raw[:500]
+    return out
 
 
 def _utc_now() -> str:
@@ -461,9 +499,80 @@ class BountyProgramLibrary:
             self.dir = Path(bounties_dir).expanduser()
         self.dir.mkdir(parents=True, exist_ok=True)
 
-    def _paths(self, slug: str) -> tuple[Path, Path]:
-        safe = re.sub(r"[^a-zA-Z0-9._\-]", "-", slug).strip("-") or "bounty"
+    def _paths(self, file_stem: str) -> tuple[Path, Path]:
+        safe = re.sub(r"[^a-zA-Z0-9._\-]", "-", file_stem).strip("-") or "bounty"
         return self.dir / f"{safe}.md", self.dir / f"{safe}.meta.json"
+
+    def _file_stem_for(self, bounty_id: str, slug: str) -> str:
+        bid = (bounty_id or "").strip().upper()
+        if bid and not slug.upper().startswith(bid + "-"):
+            return f"{bid}-{slug}"
+        return slug
+
+    def _next_bounty_id(self) -> str:
+        max_n = 0
+        for mp in self.dir.glob("*.meta.json"):
+            try:
+                m = json.loads(mp.read_text(encoding="utf-8"))
+                bid = str(m.get("bounty_id") or "").upper()
+            except Exception:
+                continue
+            match = re.match(r"^BP-(\d+)$", bid)
+            if match:
+                max_n = max(max_n, int(match.group(1)))
+        return f"BP-{max_n + 1:04d}"
+
+    def _find_meta_file(self, identifier: str) -> tuple[Path | None, dict[str, Any] | None]:
+        """Resolve a bounty brief by BP-XXXX ID, BP-XXXX-APP-NN prefix, slug, file_stem, or URL."""
+        key = (identifier or "").strip()
+        if not key:
+            return None, None
+        # If given a linked profile ID like BP-0001-APP-01, extract BP-0001
+        bp_m = BOUNTY_ID_RE.search(key)
+        bp_key = bp_m.group(1).upper() if bp_m else ""
+        key_low = key.lower()
+        norm_key = normalize_profile_target(key)
+
+        for mp in sorted(self.dir.glob("*.meta.json")):
+            try:
+                raw = json.loads(mp.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    continue
+            except Exception:
+                continue
+            bid = str(raw.get("bounty_id") or "").upper()
+            slug = str(raw.get("slug") or "").lower()
+            stem = mp.stem.replace(".meta", "").lower()
+            src = str(raw.get("source_url") or "")
+            if (
+                (bp_key and bid == bp_key)
+                or slug == key_low
+                or stem == key_low
+                or (src and src.rstrip("/").lower() == key.rstrip("/").lower())
+            ):
+                return mp, raw
+        # Fallback: match against an in-scope target URL/host
+        for mp in sorted(self.dir.glob("*.meta.json")):
+            try:
+                raw = json.loads(mp.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    continue
+            except Exception:
+                continue
+            for item in raw.get("in_scope_targets") or []:
+                asset = str(item.get("asset", "") if isinstance(item, dict) else item).strip()
+                if not asset:
+                    continue
+                if normalize_profile_target(asset) == norm_key or (norm_key in asset.lower()):
+                    return mp, raw
+        return None, None
+
+    def find_bounty_for_target(self, target: str) -> dict[str, Any] | None:
+        """Find the bounty program brief whose in-scope targets cover `target`."""
+        mp, raw = self._find_meta_file(target)
+        if mp is None or raw is None:
+            return None
+        return self.get_bounty(str(raw.get("bounty_id") or raw.get("slug") or ""))
 
     def list_bounties(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
@@ -474,9 +583,17 @@ class BountyProgramLibrary:
                     continue
             except Exception:
                 continue
+            bid = str(meta.get("bounty_id") or "").upper()
+            linked_profiles = (
+                [p["profile_id"] for p in self.profile_library.get_profiles_for_bounty(bid) if p.get("profile_id")]
+                if (self.profile_library is not None and bid)
+                else []
+            )
             out.append(
                 {
+                    "bounty_id": bid,
                     "slug": meta.get("slug", meta_path.stem.replace(".meta", "")),
+                    "file_stem": meta.get("file_stem", meta_path.stem.replace(".meta", "")),
                     "program_name": meta.get("program_name", ""),
                     "organization": meta.get("organization", ""),
                     "platform": meta.get("platform", ""),
@@ -485,23 +602,138 @@ class BountyProgramLibrary:
                     "in_scope_count": len(meta.get("in_scope_targets") or []),
                     "qualifying_count": len(meta.get("qualifying_findings") or []),
                     "must_not_do_count": len(meta.get("must_not_do") or []),
+                    "accounts_count": len(meta.get("test_accounts") or []),
+                    "linked_profile_ids": linked_profiles,
                     "last_updated": meta.get("last_updated", ""),
-                    "md_path": str(self._paths(str(meta.get("slug", "")))[0]),
+                    "md_path": str(meta.get("md_path") or self._paths(meta_path.stem.replace(".meta", ""))[0]),
                 }
             )
         out.sort(key=lambda x: str(x.get("last_updated", "")), reverse=True)
         return out
 
-    def get_bounty(self, slug: str) -> dict[str, Any] | None:
-        md_path, meta_path = self._paths(slug)
-        if not meta_path.exists():
+    def get_bounty(self, identifier: str) -> dict[str, Any] | None:
+        meta_path, meta = self._find_meta_file(identifier)
+        if meta is None or meta_path is None:
             return None
-        try:
-            meta = json.loads(meta_path.read_text(encoding="utf-8"))
-        except Exception:
-            return None
+        md_path = meta_path.with_name(meta_path.name.replace(".meta.json", ".md"))
         md_text = md_path.read_text(encoding="utf-8") if md_path.exists() else self.render_markdown(meta)
         return {**meta, "markdown": md_text}
+
+    def add_account(
+        self,
+        identifier: str,
+        *,
+        email: str = "",
+        username: str = "",
+        password: str = "",
+        token: str = "",
+        role: str = "standard",
+        login_url: str = "",
+        target_asset: str = "",
+        notes: str = "",
+        sync_remote: bool = True,
+    ) -> dict[str, Any]:
+        """Add or update an operator-provided test account inside the bounty program `.md` brief."""
+        meta_path, meta = self._find_meta_file(identifier)
+        if meta is None or meta_path is None:
+            return {"ok": False, "error": f"Bounty program '{identifier}' not found."}
+
+        acct_user = (username or email).strip()
+        if not acct_user and not token.strip():
+            return {"ok": False, "error": "Provide at least an email/username or auth token for the account."}
+
+        now = _utc_now()
+        accounts: list[dict[str, Any]] = list(meta.get("test_accounts") or [])
+        entry = {
+            "role": (role or "standard").strip(),
+            "target_asset": target_asset.strip() or (
+                str((meta.get("in_scope_targets") or [{}])[0].get("asset", ""))
+                if meta.get("in_scope_targets") and isinstance(meta["in_scope_targets"][0], dict)
+                else ""
+            ),
+            "email": email.strip(),
+            "username": acct_user,
+            "password": password.strip(),
+            "token": token.strip(),
+            "login_url": login_url.strip(),
+            "notes": notes.strip()[:400],
+            "added_at": now,
+        }
+        # Update existing account if same username + role + target_asset
+        replaced = False
+        for idx, prev in enumerate(accounts):
+            if (
+                prev.get("username") == entry["username"]
+                and prev.get("role") == entry["role"]
+                and prev.get("target_asset") == entry["target_asset"]
+            ):
+                accounts[idx] = entry
+                replaced = True
+                break
+        if not replaced:
+            accounts.append(entry)
+
+        meta["test_accounts"] = accounts
+        meta["last_updated"] = now
+        if not meta.get("bounty_id"):
+            meta["bounty_id"] = self._next_bounty_id()
+        bid = str(meta["bounty_id"]).upper()
+        slug = str(meta.get("slug") or meta_path.stem.replace(".meta", ""))
+        stem = self._file_stem_for(bid, slug)
+        md_path, new_meta_path = self._paths(stem)
+        meta["file_stem"] = stem
+        meta["md_path"] = str(md_path)
+        md_text = self.render_markdown(meta)
+        md_path.write_text(md_text, encoding="utf-8")
+        new_meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        sync_info: dict[str, Any] = {"ok": False, "last_sync_status": "local_only"}
+        if (
+            sync_remote
+            and self.profile_library is not None
+            and self.profile_library.auto_sync
+            and self.profile_library.repo_dir is not None
+            and (self.profile_library.repo_dir / ".git").exists()
+        ):
+            sync_info = self.profile_library.sync_to_remote(bid, f"add test account ({entry['role']}) to {bid}")
+
+        return {
+            "ok": True,
+            "bounty": {**meta, "markdown": md_text},
+            "account": entry,
+            "git_sync": sync_info,
+        }
+
+    def migrate_legacy_ids(self) -> list[str]:
+        """Assign BP-XXXX IDs and prefixed filenames to any legacy bounty docs missing an ID."""
+        migrated: list[str] = []
+        for mp in sorted(self.dir.glob("*.meta.json")):
+            try:
+                meta = json.loads(mp.read_text(encoding="utf-8"))
+                if not isinstance(meta, dict):
+                    continue
+            except Exception:
+                continue
+            if meta.get("bounty_id") and mp.name.startswith(str(meta["bounty_id"]) + "-"):
+                continue
+            bid = str(meta.get("bounty_id") or self._next_bounty_id()).upper()
+            slug = str(meta.get("slug") or mp.stem.replace(".meta", ""))
+            stem = self._file_stem_for(bid, slug)
+            new_md, new_meta = self._paths(stem)
+            old_md = mp.with_name(mp.name.replace(".meta.json", ".md"))
+            meta["bounty_id"] = bid
+            meta["slug"] = slug
+            meta["file_stem"] = stem
+            meta["md_path"] = str(new_md)
+            meta["last_updated"] = _utc_now()
+            new_md.write_text(self.render_markdown(meta), encoding="utf-8")
+            new_meta.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+            if mp.resolve() != new_meta.resolve():
+                mp.unlink(missing_ok=True)
+            if old_md.exists() and old_md.resolve() != new_md.resolve():
+                old_md.unlink(missing_ok=True)
+            migrated.append(bid)
+        return migrated
 
     async def create_from_url(
         self,
@@ -560,15 +792,24 @@ class BountyProgramLibrary:
         # Enrich with local LLM (orchestrator role) if router is available
         spec = await self._llm_extract_spec(url, platform, combined_text, base_spec)
         slug = bounty_url_to_slug(url, spec.get("program_name", ""))
+        existing_mp, existing_meta = self._find_meta_file(url)
+        if existing_meta is None:
+            existing_mp, existing_meta = self._find_meta_file(slug)
+        bounty_id = str((existing_meta or {}).get("bounty_id") or self._next_bounty_id()).upper()
+        existing_accounts = list((existing_meta or {}).get("test_accounts") or [])
+        stem = self._file_stem_for(bounty_id, slug)
         now = _utc_now()
-        md_path, meta_path = self._paths(slug)
+        md_path, meta_path = self._paths(stem)
 
         meta: dict[str, Any] = {
             **spec,
+            "bounty_id": bounty_id,
             "slug": slug,
+            "file_stem": stem,
             "platform": platform,
             "source_url": url,
             "fetch_source": fetched.get("source", "operator_input"),
+            "test_accounts": existing_accounts,
             "last_updated": now,
             "md_path": str(md_path),
         }
@@ -585,7 +826,7 @@ class BountyProgramLibrary:
         ):
             threading.Thread(
                 target=self.profile_library.sync_to_remote,
-                args=(f"bounty-{slug}", f"update bounty program {meta['program_name']}"),
+                args=(bounty_id, f"update bounty program {meta['program_name']}"),
                 daemon=True,
             ).start()
 
@@ -671,9 +912,13 @@ class BountyProgramLibrary:
         rec_tools = meta.get("recommended_tools") or []
         rec_harnesses = meta.get("recommended_harnesses") or []
 
+        bid = str(meta.get("bounty_id") or "").upper()
+        title_prefix = f"[{bid}] " if bid else ""
+        accounts = meta.get("test_accounts") or []
         lines: list[str] = [
-            f"# Bug Bounty Program Brief — {meta.get('program_name') or meta.get('slug')}",
+            f"# {title_prefix}Bug Bounty Program Brief — {meta.get('program_name') or meta.get('slug')}",
             "",
+            f"- **Bounty Program ID:** `{bid or 'unassigned'}`",
             f"- **Last Updated:** `{meta.get('last_updated', '')}`",
             f"- **Organization:** `{meta.get('organization', '')}`",
             f"- **Platform:** `{meta.get('platform', '')}`",
@@ -769,9 +1014,32 @@ class BountyProgramLibrary:
             "",
         ]
 
-        # Section 6: Submission & PoC Checklist
+        # Section 6: Operator-Provided Test Accounts
+        lines += ["## 6. Test Accounts (Operator-Provided)", ""]
+        if accounts:
+            lines.append("| Role / Tier | Target Asset | Username / Email | Login URL | Credential / Token | Added |")
+            lines.append("|---|---|---|---|---|---|")
+            for acc in accounts:
+                role = str(acc.get("role", "standard")).replace("|", "\\|")
+                asset = str(acc.get("target_asset", "")).replace("|", "\\|")
+                user = str(acc.get("username") or acc.get("email") or "").replace("|", "\\|")
+                lurl = str(acc.get("login_url", "")).replace("|", "\\|")
+                cred_bits = []
+                if acc.get("password"):
+                    cred_bits.append(f"password: `{acc['password']}`")
+                if acc.get("token"):
+                    cred_bits.append(f"token: `{acc['token']}`")
+                cred_str = " / ".join(cred_bits) or "_see notes_"
+                added = str(acc.get("added_at", ""))
+                lines.append(f"| `{role}` | `{asset}` | `{user}` | {lurl or '—'} | {cred_str} | `{added}` |")
+            lines.append("")
+        else:
+            lines.append("_No test accounts recorded yet. Use `/add-bounty-account " + (bid or "<BP-ID>") + " email=... password=... role=...` to add one._")
+            lines.append("")
+
+        # Section 7: Submission & PoC Checklist
         if sub_reqs:
-            lines += ["## 6. Submission & PoC Checklist", ""]
+            lines += ["## 7. Submission & PoC Checklist", ""]
             for req in sub_reqs:
                 lines.append(f"- [ ] {req}")
             lines.append("")

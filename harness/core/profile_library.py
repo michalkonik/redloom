@@ -45,6 +45,10 @@ SECONDARY_HARNESS_NAMES: frozenset[str] = frozenset(
 )
 
 
+BOUNTY_ID_RE = re.compile(r"\b(BP-\d{4})\b", re.IGNORECASE)
+PROFILE_ID_RE = re.compile(r"\b((?:BP-\d{4}-)?APP-\d{2,4})\b", re.IGNORECASE)
+
+
 def _utc_now() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -349,23 +353,102 @@ class ProfileLibrary:
             self._last_sync_error = (err_p or out_p)[:240]
             return {"ok": False, "error": self._last_sync_error, **self.get_repo_status()}
 
-    def _paths(self, slug: str) -> tuple[Path, Path]:
-        safe = re.sub(r"[^a-zA-Z0-9._\-]", "-", slug).strip("-") or "target"
+    def _paths(self, file_stem: str) -> tuple[Path, Path]:
+        safe = re.sub(r"[^a-zA-Z0-9._\-]", "-", file_stem).strip("-") or "target"
         return self.dir / f"{safe}.md", self.dir / f"{safe}.meta.json"
 
-    def _load_meta(self, slug: str) -> dict[str, Any] | None:
-        _, meta_path = self._paths(slug)
-        if not meta_path.exists():
-            return None
-        try:
-            raw = json.loads(meta_path.read_text(encoding="utf-8"))
-            return raw if isinstance(raw, dict) else None
-        except Exception:
-            return None
+    def _file_stem_for(self, profile_id: str, slug: str) -> str:
+        pid = (profile_id or "").strip().upper()
+        if pid and not slug.upper().startswith(pid + "-"):
+            return f"{pid}-{slug}"
+        return slug
+
+    def _next_profile_id(self, bounty_id: str = "") -> str:
+        bid = bounty_id.strip().upper()
+        max_n = 0
+        for mp in self.dir.glob("*.meta.json"):
+            try:
+                m = json.loads(mp.read_text(encoding="utf-8"))
+                pid = str(m.get("profile_id") or "").upper()
+            except Exception:
+                continue
+            if bid:
+                match = re.match(rf"^{re.escape(bid)}-APP-(\d+)$", pid)
+            else:
+                match = re.match(r"^APP-(\d+)$", pid)
+            if match:
+                max_n = max(max_n, int(match.group(1)))
+        if bid:
+            return f"{bid}-APP-{max_n + 1:02d}"
+        return f"APP-{max_n + 1:04d}"
+
+    def _find_meta_file(self, identifier: str) -> tuple[Path | None, dict[str, Any] | None]:
+        """Locate a profile by profile_id (BP-0001-APP-01 / APP-0001), slug, file stem, or target."""
+        key = (identifier or "").strip()
+        if not key:
+            return None, None
+        key_up = key.upper()
+        key_low = key.lower()
+        norm_target = normalize_profile_target(key)
+        target_slug = target_to_slug(norm_target)
+
+        # Direct stem match first
+        _, direct = self._paths(key)
+        if direct.exists():
+            try:
+                raw = json.loads(direct.read_text(encoding="utf-8"))
+                if isinstance(raw, dict):
+                    return direct, raw
+            except Exception:
+                pass
+
+        for mp in sorted(self.dir.glob("*.meta.json")):
+            try:
+                raw = json.loads(mp.read_text(encoding="utf-8"))
+                if not isinstance(raw, dict):
+                    continue
+            except Exception:
+                continue
+            pid = str(raw.get("profile_id") or "").upper()
+            slug = str(raw.get("slug") or "").lower()
+            tgt = str(raw.get("target") or "")
+            stem = mp.stem.replace(".meta", "").lower()
+            if (
+                (pid and pid == key_up)
+                or slug == key_low
+                or stem == key_low
+                or slug == target_slug
+                or normalize_profile_target(tgt) == norm_target
+            ):
+                return mp, raw
+        return None, None
+
+    def _load_meta(self, identifier: str) -> dict[str, Any] | None:
+        _, raw = self._find_meta_file(identifier)
+        return raw
 
     def _save_profile(self, meta: dict[str, Any], *, sync_reason: str = "update profile") -> dict[str, Any]:
         slug = str(meta["slug"])
-        md_path, meta_path = self._paths(slug)
+        bounty_id = str(meta.get("bounty_id") or "").strip().upper()
+        if not meta.get("profile_id"):
+            meta["profile_id"] = self._next_profile_id(bounty_id)
+        profile_id = str(meta["profile_id"]).upper()
+        meta["profile_id"] = profile_id
+        meta["bounty_id"] = bounty_id
+
+        stem = self._file_stem_for(profile_id, slug)
+        md_path, meta_path = self._paths(stem)
+        # If migrating from an older filename (e.g. standalone -> BP-linked), clean up old path
+        old_md = Path(str(meta.get("md_path") or "")) if meta.get("md_path") else None
+        if old_md and old_md.exists() and old_md.resolve() != md_path.resolve():
+            old_meta = old_md.with_suffix(".meta.json")
+            try:
+                old_md.unlink(missing_ok=True)
+                old_meta.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        meta["file_stem"] = stem
         meta["last_updated"] = _utc_now()
         meta["md_path"] = str(md_path)
         md_text = self.render_markdown(meta)
@@ -375,22 +458,34 @@ class ProfileLibrary:
             # Non-blocking background sync so tool loops never stall on network latency
             threading.Thread(
                 target=self.sync_to_remote,
-                args=(slug, sync_reason),
+                args=(profile_id, sync_reason),
                 daemon=True,
             ).start()
         return {**meta, "markdown": md_text}
 
-    def _ensure_meta(self, target: str, *, kind: str = "host") -> dict[str, Any]:
+    def _ensure_meta(self, target: str, *, kind: str = "host", bounty_id: str = "") -> dict[str, Any]:
         canon = normalize_profile_target(target)
         slug = target_to_slug(canon)
+        bid = (bounty_id or "").strip().upper()
         existing = self._load_meta(slug)
         if existing is not None:
             if kind and existing.get("kind") in ("", "host") and kind != "host":
                 existing["kind"] = kind
+            if bid and not existing.get("bounty_id"):
+                existing["bounty_id"] = bid
+                # Upgrade standalone APP-XXXX to BP-XXXX-APP-NN so ID unambiguously matches the bounty program
+                if not str(existing.get("profile_id") or "").startswith(f"{bid}-"):
+                    existing["profile_id"] = self._next_profile_id(bid)
+            elif not existing.get("profile_id"):
+                existing["profile_id"] = self._next_profile_id(str(existing.get("bounty_id") or ""))
             return existing
         now = _utc_now()
+        pid = self._next_profile_id(bid)
         return {
+            "profile_id": pid,
+            "bounty_id": bid,
             "slug": slug,
+            "file_stem": self._file_stem_for(pid, slug),
             "target": canon,
             "kind": kind or "host",
             "created_at": now,
@@ -426,9 +521,10 @@ class ProfileLibrary:
         available_tools: set[str] | None = None,
         operator_attachments: list[dict[str, Any]] | None = None,
         operator_notes: str = "",
+        bounty_id: str = "",
     ) -> dict[str, Any]:
         """Create or update the permanent `.md` profile from a Phase-0 assessment."""
-        meta = self._ensure_meta(target, kind=kind)
+        meta = self._ensure_meta(target, kind=kind, bounty_id=bounty_id)
         meta["assessment_count"] = int(meta.get("assessment_count", 0)) + 1
         if mission_id and mission_id not in meta["mission_ids"]:
             meta["mission_ids"].append(mission_id)
@@ -550,9 +646,10 @@ class ProfileLibrary:
         verified_findings: list[dict[str, Any]] | None = None,
         candidate_findings: list[dict[str, Any]] | None = None,
         kind: str = "host",
+        bounty_id: str = "",
     ) -> dict[str, Any]:
         """Incrementally enrich the target's `.md` profile after a tool/harness run."""
-        meta = self._ensure_meta(target, kind=kind)
+        meta = self._ensure_meta(target, kind=kind, bounty_id=bounty_id)
         now = _utc_now()
         if mission_id and mission_id not in meta["mission_ids"]:
             meta["mission_ids"].append(mission_id)
@@ -693,9 +790,10 @@ class ProfileLibrary:
         operator_attachments: list[dict[str, Any]] | None = None,
         operator_notes: str = "",
         kind: str = "host",
+        bounty_id: str = "",
     ) -> dict[str, Any]:
         """Attach operator instructions / uploaded files directly onto a target's profile."""
-        meta = self._ensure_meta(target, kind=kind)
+        meta = self._ensure_meta(target, kind=kind, bounty_id=bounty_id)
         now = _utc_now()
         self._merge_operator_context(
             meta,
@@ -781,7 +879,10 @@ class ProfileLibrary:
             tools_only = [v["name"] for v in tools_map.values() if v.get("category") != "secondary_harness"]
             out.append(
                 {
+                    "profile_id": meta.get("profile_id", ""),
+                    "bounty_id": meta.get("bounty_id", ""),
                     "slug": meta.get("slug", meta_path.stem.replace(".meta", "")),
+                    "file_stem": meta.get("file_stem", meta_path.stem.replace(".meta", "")),
                     "target": meta.get("target", ""),
                     "kind": meta.get("kind", "host"),
                     "created_at": meta.get("created_at", ""),
@@ -797,22 +898,28 @@ class ProfileLibrary:
                     "harnesses_used": sorted(harnesses_used),
                     "selected_tools": list(meta.get("selected_tools") or []),
                     "selected_harnesses": list(meta.get("selected_harnesses") or []),
-                    "md_path": str(self._paths(str(meta.get("slug", "")))[0]),
+                    "md_path": str(meta.get("md_path") or self._paths(meta_path.stem.replace(".meta", ""))[0]),
                 }
             )
         out.sort(key=lambda x: str(x.get("last_updated", "")), reverse=True)
         return out
 
-    def get_profile(self, slug: str) -> dict[str, Any] | None:
-        meta = self._load_meta(slug)
-        if meta is None:
+    def get_profiles_for_bounty(self, bounty_id: str) -> list[dict[str, Any]]:
+        bid = (bounty_id or "").strip().upper()
+        if not bid:
+            return []
+        return [p for p in self.list_profiles() if str(p.get("bounty_id") or "").upper() == bid]
+
+    def get_profile(self, identifier: str) -> dict[str, Any] | None:
+        meta_path, meta = self._find_meta_file(identifier)
+        if meta is None or meta_path is None:
             return None
-        md_path, _ = self._paths(slug)
+        md_path = meta_path.with_name(meta_path.name.replace(".meta.json", ".md"))
         md_text = md_path.read_text(encoding="utf-8") if md_path.exists() else self.render_markdown(meta)
         return {**meta, "markdown": md_text}
 
     def get_profile_by_target(self, target: str) -> dict[str, Any] | None:
-        return self.get_profile(target_to_slug(target))
+        return self.get_profile(target)
 
     def build_planning_context(self, target: str, *, max_chars: int = 3200) -> str:
         """Compact profile + operator-instructions digest injected into HypothesisPlanner."""
@@ -844,9 +951,14 @@ class ProfileLibrary:
         sel_tools = [f"`{t}`" for t in (meta.get("selected_tools") or [])]
         sel_harnesses = [f"`{h}`" for h in (meta.get("selected_harnesses") or [])]
 
+        pid = str(meta.get("profile_id") or "").upper()
+        bid = str(meta.get("bounty_id") or "").upper()
+        title_prefix = f"[{pid}] " if pid else ""
         lines: list[str] = [
-            f"# Application Security Profile — {meta.get('target')}",
+            f"# {title_prefix}Application Security Profile — {meta.get('target')}",
             "",
+            f"- **Profile ID:** `{pid or 'unassigned'}`",
+            f"- **Linked Bounty Program ID:** `{bid or 'none'}`",
             f"- **Last Updated:** `{meta.get('last_updated')}`",
             f"- **First Profiled:** `{meta.get('created_at')}`",
             f"- **Target Kind:** `{meta.get('kind')}`",

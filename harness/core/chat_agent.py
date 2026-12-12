@@ -28,12 +28,12 @@ from typing import Any, Awaitable, Callable
 
 from harness.adapters.registry import AdapterRegistry
 from harness.config import HarnessConfig
-from harness.core.bounty_docs import BountyProgramLibrary
+from harness.core.bounty_docs import BountyProgramLibrary, parse_account_details_from_text
 from harness.core.dossier import TargetDossierStore
 from harness.core.event_log import EventCategory, EventLogger
 from harness.core.host_doctor import HostDoctor
 from harness.core.planner import detect_command_type
-from harness.core.profile_library import ProfileLibrary
+from harness.core.profile_library import BOUNTY_ID_RE, PROFILE_ID_RE, ProfileLibrary
 from harness.core.resource_guard import ResourceGuard
 from harness.core.runner import ToolExecutorFn
 from harness.llm.router import LlamaSwapRouter
@@ -1343,6 +1343,45 @@ class OperatorChatAgent:
 
         has_active = bool(active_mission and active_mission.get("status") not in ("COMPLETE", "STOPPED", "FAILED"))
         target, cidrs, hosts, urls = extract_target_from_text(combined_message)
+
+        # Resolve unambiguous Bounty Program IDs (BP-XXXX) or Profile IDs (BP-XXXX-APP-NN / APP-XXXX) in chat!
+        resolved_bounty_id = ""
+        resolved_profile_id = ""
+        resolved_bounty_doc: dict[str, Any] | None = None
+        pid_m = PROFILE_ID_RE.search(combined_message)
+        bid_m = BOUNTY_ID_RE.search(combined_message)
+        if pid_m and self.profile_library is not None:
+            prof = self.profile_library.get_profile(pid_m.group(1))
+            if prof is not None:
+                resolved_profile_id = str(prof.get("profile_id") or "")
+                resolved_bounty_id = str(prof.get("bounty_id") or "")
+                if not target and prof.get("target"):
+                    target = str(prof["target"])
+                    if target.startswith(("http://", "https://")):
+                        urls = [target] + [u for u in urls if u != target]
+                    else:
+                        hosts = [target] + [h for h in hosts if h != target]
+        if bid_m and self.bounty_library is not None:
+            bdoc = self.bounty_library.get_bounty(bid_m.group(1))
+            if bdoc is not None:
+                resolved_bounty_doc = bdoc
+                resolved_bounty_id = str(bdoc.get("bounty_id") or bid_m.group(1)).upper()
+                if not target:
+                    in_scope = bdoc.get("in_scope_targets") or []
+                    if in_scope and isinstance(in_scope[0], dict) and in_scope[0].get("asset"):
+                        target = str(in_scope[0]["asset"]).strip()
+                        if target.startswith(("http://", "https://")):
+                            urls = [target] + [u for u in urls if u != target]
+                        else:
+                            hosts = [target] + [h for h in hosts if h != target]
+        elif resolved_bounty_id and self.bounty_library is not None:
+            resolved_bounty_doc = self.bounty_library.get_bounty(resolved_bounty_id)
+        elif target and self.bounty_library is not None:
+            auto_b = self.bounty_library.find_bounty_for_target(target)
+            if auto_b is not None:
+                resolved_bounty_doc = auto_b
+                resolved_bounty_id = str(auto_b.get("bounty_id") or "").upper()
+
         if target:
             self.last_detected_target = target
             if self.profile_library is not None and att_list:
@@ -1352,10 +1391,66 @@ class OperatorChatAgent:
                     operator_attachments=att_list,
                     operator_notes=message,
                     kind="url" if target.startswith(("http://", "https://")) else "host",
+                    bounty_id=resolved_bounty_id,
                 )
 
         self.history.append({"role": "user", "content": combined_message[:6000]})
         self.history = self.history[-16:]
+
+        # 0a. /add-bounty-account <BP-ID|APP-ID|URL> <account details> skill command
+        if "/add-bounty-account" in message.lower():
+            if self.bounty_library is None:
+                return ChatTurnResult(reply="Bounty document library is not initialized.", intent="add_bounty_account")
+            ident = resolved_bounty_id or (bid_m.group(1).upper() if bid_m else "") or (pid_m.group(1).upper() if pid_m else "") or (urls[0] if urls else target)
+            if not ident:
+                reply = (
+                    "Please specify a Bounty Program ID (e.g. `BP-0001`), Profile ID (`BP-0001-APP-01`), or target URL, plus account details:\n"
+                    "`/add-bounty-account BP-0001 email=tester@example.com password=... role=lite login_url=https://...`"
+                )
+                return ChatTurnResult(reply=reply, intent="add_bounty_account")
+            stripped = re.sub(r"(?i)/add-bounty-account", "", combined_message).strip()
+            parsed = parse_account_details_from_text(stripped)
+            res = self.bounty_library.add_account(
+                ident,
+                email=parsed["email"],
+                username=parsed["username"],
+                password=parsed["password"],
+                token=parsed["token"],
+                role=parsed["role"],
+                login_url=parsed["login_url"],
+                target_asset=parsed["target_asset"],
+                notes=parsed["notes"],
+                sync_remote=True,
+            )
+            if not res.get("ok"):
+                reply = f"Could not add account to `{ident}`: {res.get('error', 'unknown error')}"
+                self.history.append({"role": "assistant", "content": reply})
+                return ChatTurnResult(reply=reply, intent="add_bounty_account", metadata=res)
+            b = res["bounty"]
+            acc = res["account"]
+            sync_ok = bool((res.get("git_sync") or {}).get("ok"))
+            await self._emit(
+                "bounty_document_created",
+                {
+                    "bounty_id": b.get("bounty_id", ""),
+                    "slug": b["slug"],
+                    "program_name": b["program_name"],
+                    "last_updated": b["last_updated"],
+                },
+            )
+            reply = (
+                f"Added test account (`{acc.get('username') or 'token'}`, role: `{acc.get('role')}`) to bounty program "
+                f"**`{b.get('bounty_id')}`** (**{b.get('program_name')}**) in `bounties/{b.get('file_stem')}.md`.\n"
+                f"- **Total Test Accounts on `{b.get('bounty_id')}`:** {len(b.get('test_accounts') or [])}\n"
+                f"- **GitHub Vault:** {'Committed & pushed' if sync_ok else 'Saved locally'}"
+            )
+            self.history.append({"role": "assistant", "content": reply})
+            return ChatTurnResult(
+                reply=reply,
+                intent="add_bounty_account",
+                detected_target=acc.get("target_asset") or target,
+                metadata={"bounty_id": b.get("bounty_id"), "slug": b["slug"], "accounts_count": len(b.get("test_accounts") or [])},
+            )
 
         # 0. /create-bounty-document <url> skill command
         if "/create-bounty-document" in message.lower():
@@ -1411,12 +1506,14 @@ class OperatorChatAgent:
             primary_target = in_scope_assets[0] if in_scope_assets else ""
             if primary_target:
                 self.pending_bounty_confirmation = {
+                    "bounty_id": b.get("bounty_id", ""),
                     "slug": b["slug"],
+                    "file_stem": b.get("file_stem", b["slug"]),
                     "program_name": b["program_name"],
                     "primary_target": primary_target,
                     "in_scope_assets": in_scope_assets[:10],
                     "markdown": b.get("markdown", ""),
-                    "md_filename": f"bounties-{b['slug']}.md",
+                    "md_filename": f"{b.get('file_stem', b['slug'])}.md",
                 }
             sync_label = (
                 "Committed & pushed to private GitHub vault"
@@ -1425,13 +1522,14 @@ class OperatorChatAgent:
             )
             ask_line = (
                 f"\n\n**Next step:** Would you like me to start a pen-test on **`{primary_target}`** now "
-                f"(using this bounty brief's scope and guardrails) to pursue the financial reward? "
+                f"(using `{b.get('bounty_id')}` scope and guardrails) to pursue the financial reward? "
                 f"Reply **`yes`** to launch, or name another in-scope target."
                 if primary_target
                 else "\n\n**Next step:** Confirm the exact in-scope target URL/host if you would like me to start a pen-test under these bounty rules."
             )
             reply = (
-                f"Created bug bounty program document **`bounties/{b['slug']}.md`** for **{b['program_name']}** ({b['platform']}).\n"
+                f"Created bug bounty program document **`bounties/{b.get('file_stem', b['slug'])}.md`** "
+                f"(ID: **`{b.get('bounty_id')}`**) for **{b['program_name']}** ({b['platform']}).\n"
                 f"- **GitHub Vault:** {sync_label}\n"
                 f"- **Reward Summary:** `{b.get('reward_summary', 'See document')}`\n"
                 f"- **In-Scope Targets ({len(in_scope_assets)}):** {', '.join(f'`{a}`' for a in in_scope_assets[:5]) or '_see brief_'}\n"
@@ -1445,6 +1543,7 @@ class OperatorChatAgent:
                 intent="create_bounty_document",
                 detected_target=primary_target or bounty_url,
                 metadata={
+                    "bounty_id": b.get("bounty_id"),
                     "slug": b["slug"],
                     "md_path": b.get("md_path"),
                     "git_synced": bool(sync_info.get("ok")),
@@ -1480,6 +1579,7 @@ class OperatorChatAgent:
                     should_start_mission=True,
                     metadata={
                         "command_type": "pen-test-app" if b_urls else "pen-test-device",
+                        "bounty_id": pending.get("bounty_id", ""),
                         "bounty_slug": pending["slug"],
                         "bounty_attachment": {
                             "filename": pending["md_filename"],
@@ -1497,8 +1597,21 @@ class OperatorChatAgent:
         # 1. Explicit request to launch a multi-hour background MissionOrchestrator campaign
         if target and self._wants_full_mission(combined_message):
             cmd_type = detect_command_type(combined_message)
+            meta_out: dict[str, Any] = {
+                "command_type": cmd_type,
+                "attachments_count": len(att_list),
+                "bounty_id": resolved_bounty_id,
+                "profile_id": resolved_profile_id,
+            }
+            if resolved_bounty_doc is not None:
+                meta_out["bounty_attachment"] = {
+                    "filename": f"{resolved_bounty_doc.get('file_stem', resolved_bounty_doc.get('slug', 'bounty'))}.md",
+                    "content": str(resolved_bounty_doc.get("markdown", "")),
+                    "content_type": "text/markdown",
+                }
+            id_note = f" (linked to `{resolved_bounty_id}`)" if resolved_bounty_id else ""
             reply = (
-                f"Target detected: `{target}` (workflow: `{cmd_type}`). "
+                f"Target detected: `{target}`{id_note} (workflow: `{cmd_type}`). "
                 f"Launching multi-hour background mission with Phase-0 deep profiling in `{autonomy_mode.value}` mode."
             )
             self.history.append({"role": "assistant", "content": reply})
@@ -1510,7 +1623,7 @@ class OperatorChatAgent:
                 detected_hosts=hosts,
                 detected_urls=urls,
                 should_start_mission=True,
-                metadata={"command_type": cmd_type, "attachments_count": len(att_list)},
+                metadata=meta_out,
             )
 
         # 2. If a background mission is actively running and the user is steering it (not asking a pure host question)
