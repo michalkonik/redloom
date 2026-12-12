@@ -206,7 +206,7 @@ class TargetProfile:
         self.open_ports = [p for p in data.get("open_ports") or [] if isinstance(p, dict)]
         self.services = [str(s) for s in data.get("services") or []]
         self.technologies = [str(t) for t in data.get("tech_stack") or data.get("technologies") or []]
-        self.endpoints = [str(e) for e in data.get("endpoint_samples") or data.get("endpoints") or []]
+        self.endpoints = [str(e) for e in data.get("endpoints") or data.get("endpoint_samples") or []]
         self.params = [str(p) for p in data.get("params") or []]
         self.auth_surfaces = [str(a) for a in data.get("auth_surfaces") or []]
         self.waf_detected = bool(data.get("waf_detected"))

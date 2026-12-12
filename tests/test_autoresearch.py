@@ -73,6 +73,14 @@ def test_target_profile_persistence_roundtrip(tmp_path):
     assert reloaded.layer_coverage["web_recon"] == 3
     # Fresh target with no file => None (resume marker absent)
     assert TargetProfile.load_existing("other", tmp_path / "missing") is None
+    # Full endpoint list survives reload even past the legacy 60-entry sample cap.
+    big = TargetProfile("http://big", tmp_path / "big.json")
+    big.endpoints = [f"/api/v{i}" for i in range(80)]
+    big.save()
+    reloaded_big = TargetProfile.load_existing("http://big", tmp_path / "nosuchdir")
+    assert reloaded_big is None  # no profile file in that dir
+    big_reload = TargetProfile("http://big", tmp_path / "big.json")
+    assert len(big_reload.endpoints) == 80 and "/api/v79" in big_reload.endpoints
 
 
 def test_update_from_result_discovers_dedupes_and_counts(tmp_path):
