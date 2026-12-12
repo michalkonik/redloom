@@ -135,9 +135,38 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     FOREIGN KEY (mission_id) REFERENCES missions(id) ON DELETE CASCADE
 );
 
+CREATE TABLE IF NOT EXISTS coverage_areas (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mission_id TEXT NOT NULL,
+    area_key TEXT NOT NULL,
+    layer TEXT NOT NULL,
+    title TEXT NOT NULL,
+    priority REAL NOT NULL DEFAULT 50.0,
+    status TEXT NOT NULL DEFAULT 'APPLICABLE',
+    tier_tested INTEGER NOT NULL DEFAULT 0,
+    tries INTEGER NOT NULL DEFAULT 0,
+    reason TEXT NOT NULL DEFAULT '',
+    updated_at TEXT NOT NULL,
+    UNIQUE(mission_id, area_key),
+    FOREIGN KEY (mission_id) REFERENCES missions(id) ON DELETE CASCADE
+);
+
 CREATE INDEX IF NOT EXISTS idx_tries_mission_hash ON tries(mission_id, command_hash);
 CREATE INDEX IF NOT EXISTS idx_tries_hypothesis ON tries(hypothesis_id);
 CREATE INDEX IF NOT EXISTS idx_hypotheses_mission_status ON hypotheses(mission_id, status);
 CREATE INDEX IF NOT EXISTS idx_lessons_scope ON lessons(mission_id, scope_key);
 CREATE INDEX IF NOT EXISTS idx_approvals_status ON approvals(mission_id, status);
 CREATE INDEX IF NOT EXISTS idx_findings_mission ON findings(mission_id, tier, severity);
+CREATE TABLE IF NOT EXISTS constraints (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mission_id TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    constraint_type TEXT NOT NULL,
+    pattern TEXT NOT NULL DEFAULT '',
+    remediation TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL,
+    FOREIGN KEY (mission_id) REFERENCES missions(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_coverage_mission_status ON coverage_areas(mission_id, status, priority DESC);
+CREATE INDEX IF NOT EXISTS idx_constraints_mission_scope ON constraints(mission_id, scope_key);

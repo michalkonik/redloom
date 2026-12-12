@@ -63,8 +63,15 @@ The LLM **never** self-certifies a finding. Every finding must pass an objective
 ## 5. Hypothesis Selection & Learning Ratchet Heuristics
 
 ### Scoring Formula
-Rank open hypotheses by:
-`score = base_priority + signal_momentum + playbook_prior - repeat_penalty - block_penalty`
+Rank open hypotheses by the multi-factor explore/exploit bandit score:
+`score = base_priority + signal_momentum + coverage_bonus + tech_match + playbook_prior - repeat_penalty - block_penalty`
+
+- `signal_momentum`: recent KEEP activity on the same component/layer earns momentum (exploit hot leads).
+- `coverage_bonus`: under-tested layers/areas earn an exploration bonus (rotate across all applicable layers, never tunnel-vision on one tool).
+- `tech_match`: hypotheses matching a discovered technology, open port, or endpoint in the TargetProfile are boosted.
+- `playbook_prior`: anonymized cross-mission efficiency priors from `~/.tools/playbook_memory.db`.
+- `repeat_penalty`: attempt decay per prior try so one hypothesis cannot monopolize the queue.
+- `block_penalty`: TIMEOUT / WAF_OR_RATE_LIMITED / SCOPE_BLOCKED history penalizes, encouraging immediate layer pivots.
 
 - Prefer fast, high-signal recon before heavy or intrusive tooling.
 - When a tool returns `SYNTAX_OR_ENV_ERR`, repair CLI flags once using `tool --help` and record a syntax lesson so the same bad flag is never repeated.
@@ -86,3 +93,32 @@ Rank open hypotheses by:
 - **`interactive`**: Request explicit operator approval (Approve / Edit / Skip) before running every tool try.
 - **`semi-autonomous`** *(default)*: Autonomously run passive/non-intrusive recon, fingerprinting, SAST, and CVE checks. Pause with an inline Approval Card only before `INTRUSIVE` actions (active exploitation, credential testing, WiFi deauth/capture, ARP/MITM, heavy fuzzing) — park that hypothesis as `BLOCKED_APPROVAL` and keep advancing safe hypotheses in parallel.
 - **`autonomous`**: Execute end-to-end without approval pauses until target objectives are proven or time/hypothesis budgets are exhausted. Hard `scope-guard`, offensive-mode destructive rules (Section 2.6), rate limits, and `ResourceGuard` remain strictly active.
+
+---
+
+## 7. Deep Assessment Loop (Karpathy `autoresearch` Protocol)
+
+Every mission is a bounded, self-improving research campaign — never a single shallow pass.
+
+### Phase 0 — Target Profiling (mandatory first)
+- Before hypothesis testing, profile the target and document its architecture + tech stack into `target_profile.md` / `target_profile.json` (open ports, services, technologies, endpoints, parameters, auth surfaces, WAF/TLS posture).
+- Profiling steps are counted but capped (`profiling_iterations`, auto-shrunk for short runs) and remain fully guarded by ScopeGuard/ResourceGuard/evidence hashing.
+- The persisted `target_profile.json` is the resume marker: a resumed mission never re-profiles.
+
+### Coverage Matrix — areas one by one
+- Enumerate every plausibly vulnerable area (14-area catalog: L3/L4, ports/services, TLS, web recon, web CVE, auth/authz, injection, API surface, DB exposure, host/OS, LAN shares, WiFi, account posture, email recovery) into the mission coverage matrix, marking NOT_APPLICABLE areas with an evidence-based reason (revisitable when new assets appear).
+- Each area must reach `min_tries_per_area` tries at escalating technique tiers (`max_technique_tiers` levels of mechanically different tool/config variations per layer) before it is called covered.
+
+### Experiment Ledger — `results.tsv`
+- Every counted iteration appends one tab-separated row to `mission_dir/results.tsv`: `iteration, wave, phase, layer, component, tool, variation, outcome, info_gain, decision, duration_s, lesson`.
+- The ledger is append-only and survives reload; it feeds wave synthesis, the rolling brief, and the operator's Try Ledger export.
+
+### Keep / Discard Ratchet + Typed Negative Constraints
+- KEEP commits discoveries into the TargetProfile + Attack Graph; DISCARD records a **typed** negative constraint (`WAF_LIMIT`, `BAD_FLAG`, `TIMEOUT_SCOPE`, `AUTH_WALL`, `DEAD_VECTOR`, `SCOPE_BOUNDARY`) that both the LLM prompt and the deterministic variation engine enforce on every later iteration.
+- `WAF_LIMIT` ⇒ stealth/low-rate flags; `BAD_FLAG` ⇒ never re-emit the rejected flag; `TIMEOUT_SCOPE` ⇒ narrow the scan slice; `AUTH_WALL` ⇒ pivot layers until credentials or a public surface appears.
+
+### Bounded Iteration Rules (never infinite, never shallow)
+- Iteration floor: `min_iterations` (default 50). Below the floor the queue never drains into "no issues found": the synthesizer re-queues the shallowest area at an escalated tier or launches a new adaptive wave.
+- Iteration ceiling: `max_iterations` (default 60) + wall clock `default_max_hours` + operator STOP. Explicit `run(max_steps=...)` caps always win (short tests stay fast).
+- Layer pivot before abort: after `layer_stagnation_tries` straight discards on one layer, mark its stale hypotheses EXHAUSTED and pivot to the least-covered layer. `global_stagnation_tries` may only terminate a mission once the iteration floor is met.
+- Every new wave must be measurably smarter: synthesized from the TargetProfile, the ledger's highest-gain KEEP rows, active constraints, and under-covered layers — with a deterministic coverage fallback when the local LLM is unavailable.

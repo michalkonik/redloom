@@ -183,6 +183,22 @@ class LearningRatchet:
             if created:
                 new_assets += 1
 
+        # Persist discovered endpoints/params as attack-graph assets so the planner
+        # can cross-seed deeper hypotheses (auth/injection/API layers) in later rounds.
+        for ep in result.discovered_endpoints[:10]:
+            self.store.upsert_asset(
+                mission_id,
+                asset_type="endpoint",
+                identifier=str(ep),
+                tech_stack=list(result.discovered_params[:10]),
+            )
+        for pm in result.discovered_params[:10]:
+            self.store.upsert_asset(
+                mission_id,
+                asset_type="parameter",
+                identifier=str(pm),
+            )
+
         new_signals_count = (
             new_assets
             + len(result.discovered_endpoints)

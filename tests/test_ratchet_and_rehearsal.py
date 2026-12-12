@@ -61,6 +61,11 @@ async def test_inner_runner_syntax_repair_waf_stealth_and_anti_loop(tmp_path: Pa
         custom_executor=mock_executor,
         resource_guard=simulated_guard(cfg),
     )
+    # Phase-0 profiling path skips template seeding; this low-level test targets
+    # hypothesis #1 directly, so seed the templates explicitly.
+    orch.planner.seed_initial_hypotheses(
+        "m-recover", command_type="pen-test-app", target="http://127.0.0.1:8081"
+    )
 
     # 1. Test SYNTAX_ERR auto-repair + WAF stealth auto-switch in one execute()
     act = PlannedAction(

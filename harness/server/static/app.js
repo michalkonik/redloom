@@ -567,7 +567,13 @@ function updateActivityBar(act) {
   pill.textContent = phase.replaceAll("_", " ");
   detail.textContent = liveActivity.detail || status;
   detail.title = liveActivity.detail || "";
-  document.getElementById("activity-step").textContent = `Step ${liveActivity.step_num || 0}`;
+  let stepText = `Step ${liveActivity.step_num || 0}`;
+  if (liveActivity.iterations) {
+    const ceil = liveActivity.iteration_ceiling || "?";
+    const wave = liveActivity.wave || 1;
+    stepText += ` · Iter ${liveActivity.iterations}/${ceil} · Wave ${wave}`;
+  }
+  document.getElementById("activity-step").textContent = stepText;
 
   // Update Pause / Resume / Stop button states clearly
   const isRunning = status === "RUNNING" || visual === "working" || visual === "waiting";
@@ -1210,6 +1216,37 @@ function connectWS() {
     }
     if (msg.type === "resource_alert") {
       appendChat(p.level === "RED" || p.level === "ORANGE" ? "error" : "system", `[RAM ${p.level}] ${p.message}`);
+    }
+    // --- Deep assessment loop telemetry ---
+    if (msg.type === "target_profiled" && p.profile) {
+      const prof = p.profile;
+      const bits = [];
+      if (prof.tech_stack && prof.tech_stack.length) bits.push(`stack: ${prof.tech_stack.slice(0, 6).join(", ")}`);
+      if (prof.endpoints && prof.endpoints.length) bits.push(`${prof.endpoints.length} endpoint(s)`);
+      if (prof.auth_surfaces && prof.auth_surfaces.length) bits.push(`auth: ${prof.auth_surfaces.slice(0, 4).join(", ")}`);
+      appendChat("system", `Phase 0 profiling complete — ${bits.join("; ") || "baseline profile built"}. Hypotheses now target this profile.`);
+    }
+    if (msg.type === "profile_updated" && p.new_discoveries && p.new_discoveries.length) {
+      appendChat("system", `Profile enriched (iter ${p.iteration}, wave ${p.wave}): ${p.new_discoveries.join(", ")}`);
+    }
+    if (msg.type === "wave_synthesized") {
+      appendChat("system", `Wave ${p.wave} synthesized: ${p.hypothesis_ids.length} new hypothesis(es) — ${p.reason}`);
+    }
+    if (msg.type === "constraint_added") {
+      appendChat("system", `Negative constraint learned [${p.constraint_type}] ${p.pattern}: ${p.remediation}`);
+    }
+    if (msg.type === "layer_pivot") {
+      const why = p.streak ? `after ${p.streak} straight discards` : (p.reason || "stagnation");
+      appendChat("system", `LAYER PIVOT: ${p.layer} marked DEAD_VECTOR ${why} — loop moves to the next coverage area.`);
+    }
+    if (msg.type === "status_change") {
+      appendChat("system", `Mission status: ${p.status || p.from || "?"}${p.to ? " \u2192 " + p.to : ""}${p.reason ? " (" + p.reason + ")" : ""}`);
+    }
+    if (msg.type === "coverage_update") {
+      if (p.iterations) {
+        liveActivity = { ...liveActivity, iterations: p.iterations, iteration_ceiling: p.iteration_ceiling || liveActivity.iteration_ceiling, wave: p.wave || liveActivity.wave };
+        updateActivityBar({});
+      }
     }
     if (msg.type === "mission_error") {
       appendChat("error", `Mission failed: ${p.error}`);

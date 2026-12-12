@@ -46,6 +46,7 @@ class EventCategory(str, Enum):
     GATE = "GATE"
     VERIFIER = "VERIFIER"
     CHECKPOINT = "CHECKPOINT"
+    LEARNING = "LEARNING"
     SERVER = "SERVER"
     CONFIG = "CONFIG"
 
