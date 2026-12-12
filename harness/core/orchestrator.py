@@ -61,6 +61,7 @@ class MissionOrchestrator:
         profile_library: ProfileLibrary | None = None,
         operator_attachments: list[dict[str, Any]] | None = None,
         additional_context: str = "",
+        bounty_id: str = "",
     ) -> None:
         self.mission_id = mission_id
         self.prompt = prompt
@@ -75,6 +76,7 @@ class MissionOrchestrator:
         self.profile_library = profile_library
         self.operator_attachments: list[dict[str, Any]] = list(operator_attachments or [])
         self.additional_context: str = (additional_context or "").strip()
+        self.bounty_id: str = (bounty_id or "").strip().upper()
 
         self.store = MissionStore(self.mission_dir)
         self.audit = AuditLogger(self.mission_dir / "audit.jsonl")
@@ -467,6 +469,7 @@ class MissionOrchestrator:
                 available_tools=set(self.adapters.list_tools()),
                 operator_attachments=self.operator_attachments,
                 operator_notes=self.additional_context,
+                bounty_id=self.bounty_id,
             )
             plan_ctx = self.profile_library.build_planning_context(self.target)
             if plan_ctx:
@@ -930,6 +933,7 @@ class MissionOrchestrator:
                     verified_findings=[vf.model_dump() for vf in verified],
                     candidate_findings=list(result.candidate_findings or []),
                     kind=self.target_kind,
+                    bounty_id=self.bounty_id,
                 )
                 await self._emit_ui(
                     "profile_library_updated",

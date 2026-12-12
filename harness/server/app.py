@@ -64,6 +64,7 @@ class StartMissionRequest(BaseModel):
     max_steps: int | None = None
     attachments: list[AttachmentPayload] = Field(default_factory=list)
     additional_context: str = ""
+    bounty_id: str = ""
 
 
 class RetestProfileRequest(BaseModel):
@@ -94,6 +95,17 @@ class CreateBountyDocumentRequest(BaseModel):
     url: str
     pasted_text: str = ""
     attachments: list[AttachmentPayload] = Field(default_factory=list)
+
+
+class AddBountyAccountRequest(BaseModel):
+    email: str = ""
+    username: str = ""
+    password: str = ""
+    token: str = ""
+    role: str = "standard"
+    login_url: str = ""
+    target_asset: str = ""
+    notes: str = ""
 
 
 class ChatMessageRequest(BaseModel):
@@ -530,6 +542,7 @@ def create_app(
                 hosts=list(dict.fromkeys(turn.detected_hosts + extra_hosts)),
                 urls=turn.detected_urls,
                 attachments=mission_attachments[:5],
+                bounty_id=str((turn.metadata or {}).get("bounty_id") or ""),
             )
             started = await create_and_start_mission(start_req)
             started_mission_id = started["mission_id"]
@@ -645,6 +658,35 @@ def create_app(
             raise HTTPException(status_code=404, detail=f"Bounty document '{slug}' not found")
         return PlainTextResponse(str(b.get("markdown", "")), media_type="text/markdown; charset=utf-8")
 
+    @app.post("/api/bounties/{identifier}/accounts")
+    async def add_bounty_account(identifier: str, req: AddBountyAccountRequest):
+        res = await asyncio.to_thread(
+            rt.bounty_library.add_account,
+            identifier,
+            email=req.email,
+            username=req.username,
+            password=req.password,
+            token=req.token,
+            role=req.role,
+            login_url=req.login_url,
+            target_asset=req.target_asset,
+            notes=req.notes,
+            sync_remote=True,
+        )
+        if not res.get("ok"):
+            raise HTTPException(status_code=404 if "not found" in str(res.get("error", "")).lower() else 400, detail=res.get("error"))
+        b = res["bounty"]
+        await rt.hub.broadcast(
+            "bounty_document_created",
+            {
+                "bounty_id": b.get("bounty_id", ""),
+                "slug": b["slug"],
+                "program_name": b["program_name"],
+                "last_updated": b["last_updated"],
+            },
+        )
+        return res
+
     @app.get("/api/profiles/{slug}")
     async def get_profiled_application(slug: str):
         prof = rt.profile_library.get_profile(slug)
@@ -685,6 +727,7 @@ def create_app(
             urls=[target] if target.startswith(("http://", "https://")) else [],
             attachments=req.attachments[:5],
             additional_context=req.additional_info.strip(),
+            bounty_id=str(prof.get("bounty_id") or ""),
         )
         started = await create_and_start_mission(start_req)
         await rt.hub.broadcast("target_detected", {"target": target, "mission_id": started["mission_id"]})
@@ -799,6 +842,11 @@ def create_app(
                 excluded_hosts=req.excluded_hosts,
                 max_rps=rt.config.runner.default_rate_limit_rps,
             )
+            resolved_bid = (req.bounty_id or "").strip().upper()
+            if not resolved_bid:
+                matched_b = rt.bounty_library.find_bounty_for_target(req.target)
+                if matched_b is not None:
+                    resolved_bid = str(matched_b.get("bounty_id") or "").upper()
             orch = MissionOrchestrator(
                 mission_id=mission_id,
                 prompt=req.prompt,
@@ -817,6 +865,7 @@ def create_app(
                 profile_library=rt.profile_library,
                 operator_attachments=[a.model_dump() for a in req.attachments[:5]],
                 additional_context=req.additional_context,
+                bounty_id=resolved_bid,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

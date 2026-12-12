@@ -1526,7 +1526,7 @@ function renderBountiesList() {
   const q = String((document.getElementById("profiles-filter") || {}).value || "").trim().toLowerCase();
   const items = (bountiesState.bounties || []).filter((b) => {
     if (!q) return true;
-    const hay = [b.program_name, b.organization, b.platform, b.source_url, b.reward_summary].join(" ").toLowerCase();
+    const hay = [b.bounty_id, b.program_name, b.organization, b.platform, b.source_url, b.reward_summary].join(" ").toLowerCase();
     return hay.includes(q);
   });
   if (!items.length) {
@@ -1534,20 +1534,27 @@ function renderBountiesList() {
     return;
   }
   listEl.innerHTML = items
-    .map((b) => `
-      <div class="profile-row" onclick="openBounty('${escapeHtml(b.slug)}')">
-        <div class="row" style="justify-content:space-between; align-items:center;">
-          <strong class="mono">${escapeHtml(b.program_name || b.slug)}</strong>
+    .map((b) => {
+      const idKey = b.bounty_id || b.slug;
+      return `
+      <div class="profile-row" onclick="openBounty('${escapeHtml(idKey)}')">
+        <div class="row" style="justify-content:space-between; align-items:center; gap:6px;">
+          <div class="row" style="gap:6px; align-items:center;">
+            ${b.bounty_id ? `<span class="badge badge-info mono">${escapeHtml(b.bounty_id)}</span>` : ""}
+            <strong class="mono">${escapeHtml(b.program_name || b.slug)}</strong>
+          </div>
           <span class="badge badge-GREEN">${escapeHtml(b.platform || "Bounty")}</span>
         </div>
         <div class="row" style="gap:10px; margin-top:4px; font-size:11px; color:var(--muted); flex-wrap:wrap;">
           <span>Reward: <strong class="mono">${escapeHtml(b.reward_summary || "See brief")}</strong></span>
           <span>In-Scope: <strong>${b.in_scope_count || 0}</strong></span>
           <span>Qualifying: <strong>${b.qualifying_count || 0}</strong></span>
+          <span>Accounts: <strong>${b.accounts_count || 0}</strong></span>
           <span>Updated: <strong class="mono">${escapeHtml(b.last_updated || "-")}</strong></span>
         </div>
       </div>
-    `)
+    `;
+    })
     .join("");
 }
 
@@ -1580,7 +1587,7 @@ function renderProfilesList() {
   const q = String((document.getElementById("profiles-filter") || {}).value || "").trim().toLowerCase();
   const items = (profilesState.profiles || []).filter((p) => {
     if (!q) return true;
-    const hay = [p.target, p.kind, ...(p.tech_stack || []), ...(p.tools_used || []), ...(p.harnesses_used || [])].join(" ").toLowerCase();
+    const hay = [p.profile_id, p.bounty_id, p.target, p.kind, ...(p.tech_stack || []), ...(p.tools_used || []), ...(p.harnesses_used || [])].join(" ").toLowerCase();
     return hay.includes(q);
   });
   if (!items.length) {
@@ -1591,11 +1598,18 @@ function renderProfilesList() {
     .map((p) => {
       const toolsCount = (p.tools_used || []).length + (p.harnesses_used || []).length;
       const stackText = (p.tech_stack || []).slice(0, 5).join(", ");
+      const idKey = p.profile_id || p.slug;
       return `
-        <div class="profile-row" onclick="openProfile('${escapeHtml(p.slug)}')">
-          <div class="row" style="justify-content:space-between; align-items:center;">
-            <strong class="mono">${escapeHtml(p.target)}</strong>
-            <span class="badge badge-info">${escapeHtml(p.kind || "app")}</span>
+        <div class="profile-row" onclick="openProfile('${escapeHtml(idKey)}')">
+          <div class="row" style="justify-content:space-between; align-items:center; gap:6px;">
+            <div class="row" style="gap:6px; align-items:center;">
+              ${p.profile_id ? `<span class="badge badge-info mono">${escapeHtml(p.profile_id)}</span>` : ""}
+              <strong class="mono">${escapeHtml(p.target)}</strong>
+            </div>
+            <div class="row" style="gap:4px;">
+              ${p.bounty_id ? `<span class="badge badge-GREEN mono">${escapeHtml(p.bounty_id)}</span>` : ""}
+              <span class="badge badge-muted">${escapeHtml(p.kind || "app")}</span>
+            </div>
           </div>
           <div class="row" style="gap:10px; margin-top:4px; font-size:11px; color:var(--muted); flex-wrap:wrap;">
             <span>Last Updated: <strong class="mono">${escapeHtml(p.last_updated || "-")}</strong></span>
