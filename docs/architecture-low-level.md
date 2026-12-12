@@ -297,7 +297,7 @@ erDiagram
 |---|---|
 | `harness/config.py` | Loads & validates `config.yaml`; enforces loopback server bind & local-only LLM URL. |
 | `harness/models.py` | Shared domain enums & Pydantic models (`Allowlist`, `PlannedAction`, `StructuredToolResult`, `VerifiedFinding`). |
-| `harness/policy/scope_guard.py` | Hard CIDR/IP/domain/URL/SSID/path allowlist, destructive flag filter, third-party ToS blocker, rate limiter. |
+| `harness/policy/scope_guard.py` | Hard CIDR/IP/domain/URL/SSID/path allowlist, offensive-mode policy (posture/aggressive/full-spectrum), destructive-flag filter with operator opt-in, irreversible host-damage block, rate limiter. |
 | `harness/policy/audit.py` | Append-only SHA256 hash-chained `audit.jsonl` writer & chain verifier. |
 | `harness/llm/router.py` | `llama-swap` `/v1/models` discovery, per-role routing, JSON-schema calls, refusal fallback, single-model mode. |
 | `harness/core/resource_guard.py` | 4-tier host RAM watchdog (`GREEN/YELLOW/ORANGE/RED`), child tracking, emergency OOM protection. |

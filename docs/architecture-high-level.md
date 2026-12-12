@@ -33,7 +33,7 @@ flowchart TB
     end
 
     subgraph PolicyPlane["Hard Security Boundary (Code-Enforced Before Any Binary)"]
-        Scope["ScopeGuard (IPv4/IPv6/CIDR/Domain/URL/SSID Allowlist,<br/>Non-Destructive Filter, Third-Party ToS Blocker)"]
+        Scope["ScopeGuard (IPv4/IPv6/CIDR/Domain/URL/SSID Allowlist,<br/>Offensive Mode Policy: posture/aggressive/full-spectrum,<br/>Irreversible-Host-Damage Blocker)"]
         Rate["TokenBucketRateLimiter (Default + Stealth Profile)"]
         Audit["Append-Only Hash-Chained Audit Log (audit.jsonl)"]
     end
@@ -95,7 +95,7 @@ flowchart TB
 
 1. **Loopback-Only Exposure:** `ServerConfig` validates at load time that `server.host` is loopback (`127.0.0.1` or `::1`). Non-loopback addresses such as `0.0.0.0` are rejected in code.
 2. **Zero-Cloud LLM Boundary:** `LLMConfig` rejects any `llm.base_url` outside `http://127.0.0.1`, `http://localhost`, or `http://[::1]`.
-3. **Code-Enforced Scope & Safety Gate:** No subprocess or container runs until `ScopeGuard.authorize()` verifies allowlist containment, non-destructive arguments, written third-party authorization (when applicable), and third-party platform ToS protection. Every allow and deny decision is hash-chained into `audit.jsonl`.
+3. **Code-Enforced Scope & Safety Gate:** No subprocess or container runs until `ScopeGuard.authorize()` verifies allowlist containment, the operator's offensive mode stance (third-party active probing needs `offensive_mode` + recorded `written_authorization_ref`; destructive flags need full-spectrum opt-in), and the irreversible-host-damage blocklist. Every allow and deny decision is hash-chained into `audit.jsonl`.
 4. **Deterministic Dual-Proof Verification:** The LLM never self-certifies vulnerabilities. `DeterministicVerifier` validates structured tool outputs and artifact hashes into:
    - **Tier A (`TIER_A`) — Demonstrated Impact (PoC):** HTTP auth-bypass/IDOR diff, confirmed SQLi banner/row read, direct DB banner read, benign marker file SHA256, or WiFi lease + connectivity proof.
    - **Tier B (`TIER_B`) — Verified Critical/High Exposure:** Exact CVE/KEV match, high-risk exposed port, weak TLS protocol/cipher, SAST/secret rule match, or account takeover posture gap.

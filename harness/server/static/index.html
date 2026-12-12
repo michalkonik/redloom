@@ -59,6 +59,12 @@
           <button onclick="applyTemplate('/pen-test-network-and-router ')">Router</button>
           <button onclick="applyTemplate('/pen-test-device ')">Device</button>
           <button onclick="applyTemplate('/pen-test-social-media-account ')">Social</button>
+          <label style="font-size:12px; color:var(--muted);" for="offensive-mode">Offensive mode:</label>
+          <select id="offensive-mode" onchange="setOffensiveMode(this.value)" title="posture: passive 3rd-party checks · aggressive: active scanning/exploits on allowlisted targets incl. 3rd-party platforms · full-spectrum: aggressive + destructive (needs written authorization)">
+            <option value="posture" selected>posture</option>
+            <option value="aggressive">aggressive</option>
+            <option value="full-spectrum">full-spectrum</option>
+          </select>
           <span style="flex:1"></span>
           <button id="btn-pause" disabled onclick="controlMission('pause')">Pause</button>
           <button id="btn-resume" disabled onclick="controlMission('resume')">Resume</button>
