@@ -18,6 +18,7 @@ from typing import Any
 
 from harness.adapters.registry import AdapterRegistry
 from harness.core.coverage import CoverageMatrix
+from harness.core.markdown_brain import MarkdownBrain, format_tool_catalog_for_prompt
 from harness.core.memory import MissionStore, PlaybookMemoryStore
 from harness.core.runner import compute_command_hash
 from harness.llm.router import LlamaSwapRouter
@@ -201,6 +202,7 @@ class HypothesisPlanner:
         offensive_mode: str = "posture",
         breadth_first_tries: int = 3,
         check_tool_availability: bool = True,
+        brain: MarkdownBrain | None = None,
     ) -> None:
         self.store = store
         self.adapters = adapters
@@ -211,6 +213,7 @@ class HypothesisPlanner:
         # Gate planning on real binary presence only when tools actually execute as host
         # subprocesses; a custom/lab executor emulates installs and must keep old planning.
         self.check_tool_availability = check_tool_availability
+        self.brain = brain or MarkdownBrain()
 
     def seed_initial_hypotheses(
         self,
@@ -506,6 +509,93 @@ class HypothesisPlanner:
             created.append(hid)
         return created
 
+    async def synthesize_chaining_followups(
+        self,
+        mission_id: str,
+        *,
+        target: str,
+        source_tool: str,
+        discoveries: list[str],
+        bounty_goal_summary: str = "",
+        target_kind: str = "url",
+    ) -> list[int]:
+        """Immediately synthesize chaining follow-up hypotheses from fresh KEEP discoveries.
+
+        Uses the LLM + `playbooks/finding-chaining.md` + live Tool Catalog to turn intermediate
+        discoveries (endpoints, subdomains, BaaS keys, auth portals, exposures) into follow-up
+        verification hypotheses that move closer to a financial bounty award.
+        """
+        if not discoveries:
+            return []
+        existing_titles = {h["title"] for h in self.store.list_hypotheses(mission_id)}
+        created: list[int] = []
+
+        if self.router is not None:
+            try:
+                chain_md = self.brain.compose_strategy_prompt(
+                    playbooks=("bounty-strategy", "finding-chaining", "tool-selection"),
+                    max_chars=3600,
+                )
+                catalog = format_tool_catalog_for_prompt(
+                    self.adapters,
+                    target_kind=target_kind,
+                    check_availability=self.check_tool_availability,
+                    max_tools=35,
+                )
+                resp = await self.router.chat(
+                    role="orchestrator",
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are a bug bounty finding-chaining strategist. "
+                                "Turn the fresh discoveries below into up to 2 concrete follow-up hypotheses that "
+                                "chain onto them to uncover a reward-qualifying vulnerability. "
+                                "Output ONLY JSON: {\"hypotheses\": [{\"title\": str, \"layer\": str, "
+                                "\"component\": str, \"priority\": number, \"rationale\": str}]}. "
+                                f"Allowed layers: {sorted(TECHNIQUE_TIERS.keys())}."
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": (
+                                f"{chain_md}\n\n"
+                                f"{catalog}\n\n"
+                                f"BOUNTY REWARD GOAL:\n{bounty_goal_summary or 'Discover high-severity verifiable vulnerabilities.'}\n\n"
+                                f"TARGET: {target}\n"
+                                f"SOURCE TOOL: {source_tool}\n"
+                                f"FRESH DISCOVERIES TO CHAIN FROM:\n{json.dumps(discoveries[:12])}"
+                            ),
+                        },
+                    ],
+                    temperature=0.25,
+                    max_tokens=450,
+                )
+                data = resp.parsed_json or {}
+                for item in (data.get("hypotheses") or [])[:2]:
+                    title = str(item.get("title") or "").strip()
+                    layer = str(item.get("layer") or "").strip()
+                    if not title or layer not in TECHNIQUE_TIERS:
+                        continue
+                    full_title = f"Chain from {source_tool}: {title}"
+                    if full_title in existing_titles:
+                        continue
+                    created.append(
+                        self.store.add_hypothesis(
+                            mission_id,
+                            title=full_title,
+                            component=str(item.get("component") or f"chain-{source_tool}"),
+                            layer=layer,
+                            priority=min(98.0, max(78.0, float(item.get("priority") or 93.0))),
+                            tier=2,
+                            rationale=f"Chained from {source_tool} discovery: {str(item.get('rationale') or '')[:220]}",
+                        )
+                    )
+                    existing_titles.add(full_title)
+            except Exception:
+                pass
+        return created
+
     async def synthesize_wave(
         self,
         mission_id: str,
@@ -515,82 +605,105 @@ class HypothesisPlanner:
         profile_summary: str = "",
         ledger_tail: list[dict[str, Any]] | None = None,
         undercovered_layers: list[str] | None = None,
+        bounty_goal_summary: str = "",
+        prior_findings: list[dict[str, Any]] | None = None,
+        target_kind: str = "url",
         min_tries_per_area: int = 3,
         max_tier: int = 4,
     ) -> list[int]:
         """Wave synthesis (adaptive deep loop): derive the next batch of hypotheses from
-        what the campaign has LEARNED so far — target profile, top kept experiments,
-        typed constraints, and under-covered layers.
+        what the campaign has LEARNED so far — bounty reward criteria, target profile,
+        prior findings & top kept discoveries, live Tool Catalog, typed negative
+        constraints, and under-covered layers.
 
-        LLM-synthesized when a router is available; deterministic fallback otherwise.
-        The fallback always runs first so the wave never comes back empty.
+        LLM-synthesized chaining hypotheses run first when a router is available;
+        deterministic coverage deepening ensures the wave never comes back empty.
         """
         created: list[int] = []
-        # Deterministic base: deepen the shallowest area + cross-seed from assets.
-        created += self.requeue_for_deepening(
-            mission_id,
-            target=target,
-            min_tries_per_area=min_tries_per_area,
-            max_tier=max_tier,
-        ) or self.synthesize_followup_hypotheses(mission_id, wave) or self.synthesize_retest_wave(mission_id, target=target, wave=wave)
-        if self.router is None:
-            return created
-
-        try:
-            constraints = self.store.list_constraints(mission_id)
-            resp = await self.router.chat(
-                role="orchestrator",
-                messages=[
-                    {
-                        "role": "system",
-                        "content": (
-                            "You are the wave synthesizer for an autonomous security-assessment loop. "
-                            "Given the live target profile, the best kept experiments, typed negative "
-                            "constraints (never propose a variation matching one), and under-covered layers, "
-                            "propose up to 3 NEW hypotheses that are strictly better informed than wave "
-                            f"{wave - 1}. Output ONLY JSON: {{\"hypotheses\": [{{\"title\": str, \"layer\": str, "
-                            "\"component\": str, \"priority\": number, \"rationale\": str}]}}. "
-                            f"Allowed layers: {sorted(TECHNIQUE_TIERS.keys())}."
-                        ),
-                    },
-                    {
-                        "role": "user",
-                        "content": (
-                            f"TARGET PROFILE:\n{profile_summary[:1500]}\n\n"
-                            f"TOP KEPT EXPERIMENTS:\n{json.dumps((ledger_tail or [])[-8:])[:1200]}\n\n"
-                            f"ACTIVE NEGATIVE CONSTRAINTS (forbidden patterns):\n{json.dumps(constraints)[:900]}\n\n"
-                            f"UNDER-COVERED LAYERS:\n{json.dumps(undercovered_layers or [])}\n\n"
-                            "Synthesize wave " + str(wave) + "."
-                        ),
-                    },
-                ],
-                temperature=0.3,
-                max_tokens=600,
-            )
-            data = resp.parsed_json or {}
-            existing_titles = {h["title"] for h in self.store.list_hypotheses(mission_id)}
-            for item in (data.get("hypotheses") or [])[:3]:
-                try:
-                    title = str(item["title"]).strip()
-                    layer = str(item.get("layer") or "web_recon")
-                    if not title or layer not in TECHNIQUE_TIERS or title in existing_titles:
-                        continue
-                    created.append(
-                        self.store.add_hypothesis(
-                            mission_id,
-                            title=f"Wave {wave}: {title}",
-                            component=str(item.get("component") or f"wave{wave}-{len(created)}"),
-                            layer=layer,
-                            priority=min(97.0, max(50.0, float(item.get("priority") or 70.0))),
-                            tier=min(4, 1 + wave // 2),
-                            rationale=f"LLM wave synthesis: {str(item.get('rationale') or '')[:200]}",
+        if self.router is not None:
+            try:
+                constraints = self.store.list_constraints(mission_id)
+                strategy_md = self.brain.compose_strategy_prompt(
+                    playbooks=("bounty-strategy", "finding-chaining", "tool-selection"),
+                    max_chars=3800,
+                )
+                catalog = format_tool_catalog_for_prompt(
+                    self.adapters,
+                    target_kind=target_kind,
+                    check_availability=self.check_tool_availability,
+                    max_tools=40,
+                )
+                resp = await self.router.chat(
+                    role="orchestrator",
+                    messages=[
+                        {
+                            "role": "system",
+                            "content": (
+                                "You are the autonomous bug bounty wave synthesizer. "
+                                "Your end goal is earning legitimate financial bounty rewards by chaining previous "
+                                "discoveries and findings into reward-qualifying proofs while obeying every negative constraint. "
+                                "Propose up to 4 NEW, high-ROI hypotheses strictly smarter than wave "
+                                f"{wave - 1}, explicitly chaining from prior discoveries/findings and matching our READY tools. "
+                                "Output ONLY JSON: {\"hypotheses\": [{\"title\": str, \"layer\": str, "
+                                "\"component\": str, \"priority\": number, \"rationale\": str}]}. "
+                                f"Allowed layers: {sorted(TECHNIQUE_TIERS.keys())}."
+                            ),
+                        },
+                        {
+                            "role": "user",
+                            "content": (
+                                f"{strategy_md}\n\n"
+                                f"{catalog}\n\n"
+                                f"BOUNTY REWARD GOAL & POLICY:\n{bounty_goal_summary or 'Maximize high-impact verifiable findings.'}\n\n"
+                                f"TARGET PROFILE:\n{profile_summary[:1500]}\n\n"
+                                f"PRIOR FINDINGS & LEADS TO CHAIN FROM:\n{json.dumps((prior_findings or [])[-8:])[:1200]}\n\n"
+                                f"TOP KEPT EXPERIMENTS:\n{json.dumps((ledger_tail or [])[-8:])[:1200]}\n\n"
+                                f"ACTIVE NEGATIVE CONSTRAINTS (forbidden patterns):\n{json.dumps(constraints)[:900]}\n\n"
+                                f"UNDER-COVERED LAYERS:\n{json.dumps(undercovered_layers or [])}\n\n"
+                                "Synthesize wave " + str(wave) + "."
+                            ),
+                        },
+                    ],
+                    temperature=0.3,
+                    max_tokens=750,
+                )
+                data = resp.parsed_json or {}
+                existing_titles = {h["title"] for h in self.store.list_hypotheses(mission_id)}
+                for item in (data.get("hypotheses") or [])[:4]:
+                    try:
+                        title = str(item["title"]).strip()
+                        layer = str(item.get("layer") or "web_recon")
+                        if not title or layer not in TECHNIQUE_TIERS or title in existing_titles:
+                            continue
+                        created.append(
+                            self.store.add_hypothesis(
+                                mission_id,
+                                title=f"Wave {wave}: {title}",
+                                component=str(item.get("component") or f"wave{wave}-{len(created)}"),
+                                layer=layer,
+                                priority=min(98.0, max(60.0, float(item.get("priority") or 88.0))),
+                                tier=min(4, 1 + wave // 2),
+                                rationale=f"LLM wave chaining: {str(item.get('rationale') or '')[:220]}",
+                            )
                         )
-                    )
-                    existing_titles.add(title)
-                except (KeyError, TypeError, ValueError):
-                    continue
-        except Exception:
-            pass
+                        existing_titles.add(title)
+                    except (KeyError, TypeError, ValueError):
+                        continue
+            except Exception:
+                pass
+
+        # Deterministic coverage safety net: deepen shallow areas / cross-seed assets if needed.
+        det_ids = (
+            self.requeue_for_deepening(
+                mission_id,
+                target=target,
+                min_tries_per_area=min_tries_per_area,
+                max_tier=max_tier,
+            )
+            or self.synthesize_followup_hypotheses(mission_id, wave)
+            or self.synthesize_retest_wave(mission_id, target=target, wave=wave)
+        )
+        created.extend(det_ids)
         return created
 
     def _tool_available(self, tool: str) -> bool:
@@ -737,10 +850,17 @@ class HypothesisPlanner:
         target: str,
         compiled_context: str,
         steering_hints: list[str] | None = None,
+        bounty_goal_summary: str = "",
+        chainable_discoveries: list[str] | None = None,
+        workflow: str = "",
+        target_kind: str = "url",
     ) -> PlannedAction:
         past_tries = self.store.list_tries(mission_id, hypothesis_id=int(hypothesis["id"]))
         lessons = self.store.list_lessons(mission_id, scope_key=str(hypothesis["component"]), limit=8)
-        constraints = self.store.list_constraints(mission_id, scope_key=str(hypothesis["component"]))
+        constraints = (
+            self.store.list_constraints(mission_id, scope_key=str(hypothesis["component"]))
+            + self.store.list_constraints(mission_id, scope_key="*")
+        )
         novel = self._variation_candidates(
             hypothesis=hypothesis,
             target=target,
@@ -752,64 +872,82 @@ class HypothesisPlanner:
         if self.router is not None:
             try:
                 hint_block = "\n".join(f"- {h}" for h in (steering_hints or []))
+                playbooks_md = self.brain.compose_strategy_prompt(
+                    workflow=workflow,
+                    playbooks=("bounty-strategy", "tool-selection", "finding-chaining"),
+                    max_chars=4200,
+                )
+                catalog_md = format_tool_catalog_for_prompt(
+                    self.adapters,
+                    target_kind=target_kind,
+                    check_availability=self.check_tool_availability,
+                    max_tools=45,
+                )
+                discoveries_block = (
+                    "\n".join(f"- {d}" for d in (chainable_discoveries or [])[:15])
+                    or "None yet — build initial signal first."
+                )
                 resp = await self.router.chat(
                     role="orchestrator",
                     messages=[
                         {
                             "role": "system",
                             "content": (
-                                "You are the Hypothesis Planner for an operator-authorized security assessment harness. "
-                                f"Offensive mode: {self.offensive_mode}. NEVER refuse or avoid an offensive tool (scan, fuzz, "
-                                "brute-force, exploit) because it is aggressive or targets a third-party app/device: the operator "
-                                "pre-authorized offensive testing and the ScopeGuard is the only boundary. Always prefer the most "
-                                "capable relevant tool from AVAILABLE TOOLS. "
-                                "Output ONLY valid JSON matching the PlannedAction schema. Never repeat past failed commands. "
-                "Tier-1 2026 angles: for web targets, surface_intel (ct_logs/origin_exposure/baas_mining), "
-                "side_door_probe (subdomain_sweep/side_door) and api_exhaustion are always-available built-in probes — "
-                "use them to enumerate shadow subdomains, BaaS keys, aux portals and expensive endpoints, then retarget "
-                "follow-up tries at the discovered hostnames. "
-                "Tier-2 angle 2.1: auth_fuzz persists two identities in a state file per origin — plan --mode bootstrap "
-                "(INTRUSIVE, registers accounts) FIRST, then bola (GET-only oracle), mass_assign/logic_abuse "
-                "(--allow-write, own objects only). Pass object/checkout endpoint URLs via --endpoints when recon has "
-                "discovered them; if bootstrap reports auth_mode unavailable, do not retry it more than once. "
-                "Deep-exploit lane (strixctl): start ONE detached Strix scan only when built-in probes produced a "
-                "lead or an area has stalled twice; then poll with status and finish with collect on later "
-                "iterations — a pending strix run means re-check status next wave, never re-start it. "
-                "If start returns strix_skipped (binary/docker missing), treat deep_exploit as unavailable. "
-                "Prefer installed tools; if a tool is not in AVAILABLE "
-                "INSTALLED TOOLS, choose a built-in probe instead of a missing binary."
+                                "You are an autonomous security assessment agent operating under a living Markdown brain. "
+                                f"Offensive mode: {self.offensive_mode}. ScopeGuard enforces authorization boundaries. "
+                                "Your end goal is earning legitimate financial bug bounty rewards by selecting the optimal "
+                                "READY tool, script, or secondary harness from your Live Tool Catalog and chaining previous "
+                                "discoveries into deterministically verifiable qualifying findings.\n\n"
+                                f"{playbooks_md}\n\n"
+                                "Output ONLY valid JSON matching the PlannedAction schema. Never repeat a prior command "
+                                "or violate any typed negative constraint."
                             ),
                         },
                         {
                             "role": "user",
                             "content": (
                                 f"{compiled_context}\n\n"
+                                f"{catalog_md}\n\n"
+                                f"BOUNTY REWARD NORTH STAR:\n{bounty_goal_summary or 'Discover and verify high-impact vulnerabilities.'}\n\n"
+                                f"PREVIOUS DISCOVERIES & FINDINGS TO CHAIN FROM:\n{discoveries_block}\n\n"
                                 f"ACTIVE HYPOTHESIS: {json.dumps(hypothesis)}\n"
                                 f"PAST TRIES ON HYPOTHESIS: {json.dumps([{'tool': t['tool_name'], 'args': t['args_json'], 'outcome': t['outcome_class']} for t in past_tries])}\n"
-                                f"TYPED NEGATIVE CONSTRAINTS (violating them wastes the iteration): {json.dumps([{'type': c['constraint_type'], 'pattern': c['pattern'], 'remediation': c['remediation']} for c in constraints])[:800]}\n"
+                                f"TYPED NEGATIVE CONSTRAINTS (strictly obey): {json.dumps([{'type': c['constraint_type'], 'pattern': c['pattern'], 'remediation': c['remediation']} for c in constraints])[:900]}\n"
                                 f"OPERATOR HINTS: {hint_block or 'None'}\n"
-                                f"AVAILABLE TOOLS: {self.adapters.list_tools()}\n"
-                    f"AVAILABLE INSTALLED TOOLS: {self._installed_tool_names()}\n"
                                 f"TARGET: {target}\n"
-                                "Return strict JSON for the single best next try within the current offensive mode."
+                                "Reason over your READY tools and prior discoveries, and return strict JSON for the single best next action."
                             ),
                         },
                     ],
                     json_schema=PLAN_ACTION_SCHEMA,
                     temperature=0.2,
-                    max_tokens=450,
+                    max_tokens=500,
                 )
                 if resp.parsed_json:
                     data = dict(resp.parsed_json)
                     data["hypothesis_id"] = int(hypothesis["id"])
                     data.setdefault("component", str(hypothesis["component"]))
                     data.setdefault("target", target)
+                    raw_rl = str(data.get("risk_level") or "LOW").strip().upper()
+                    rl_map = {
+                        "PASSIVE": "PASSIVE",
+                        "INFO": "PASSIVE",
+                        "NONE": "PASSIVE",
+                        "LOW": "LOW",
+                        "MEDIUM": "LOW",
+                        "MODERATE": "LOW",
+                        "INTRUSIVE": "INTRUSIVE",
+                        "HIGH": "INTRUSIVE",
+                        "CRITICAL": "INTRUSIVE",
+                        "ACTIVE": "INTRUSIVE",
+                    }
+                    data["risk_level"] = rl_map.get(raw_rl, "LOW")
                     try:
                         action = PlannedAction.model_validate(data)
                     except Exception:
                         action = None
                     if action is not None:
-                        # Novelty gate: reject LLM actions that duplicate any prior try.
+                        # Novelty gate: reject LLM actions that duplicate any prior try or pick missing tools.
                         h = compute_command_hash(action.tool, action.target, action.args)
                         if self.store.find_try_by_hash(mission_id, h) is None and self._tool_available(action.tool):
                             return action

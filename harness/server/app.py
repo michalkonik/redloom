@@ -21,6 +21,7 @@ from harness.core.bounty_reports import BountyReportLibrary
 from harness.core.chat_agent import OperatorChatAgent
 from harness.core.dossier import TargetDossierStore
 from harness.core.event_log import EventCategory, EventLogger
+from harness.core.markdown_brain import MarkdownBrain, build_live_tool_catalog
 from harness.core.memory import PlaybookMemoryStore
 from harness.core.onboarding import OnboardingOrchestrator
 from harness.core.orchestrator import MissionOrchestrator
@@ -642,6 +643,23 @@ def create_app(
         if rpt is None:
             raise HTTPException(status_code=404, detail=f"Bounty report '{identifier}' not found")
         return PlainTextResponse(str(rpt.get("markdown", "")), media_type="text/markdown; charset=utf-8")
+
+    # --- Living Markdown Brain & Live Tool/Sub-Harness Catalog ---
+    @app.get("/api/brain")
+    async def get_markdown_brain():
+        brain = MarkdownBrain(program_md_path=rt.config.paths.resolve_program_md())
+        catalog = build_live_tool_catalog(rt.chat_agent.adapters, check_availability=rt.custom_executor is None)
+        ready = [e.to_dict() for e in catalog if e.ready]
+        missing = [e.to_dict() for e in catalog if not e.ready]
+        return {
+            "brain": brain.inventory(),
+            "tool_catalog": {
+                "ready_count": len(ready),
+                "missing_count": len(missing),
+                "ready": ready,
+                "missing": missing,
+            },
+        }
 
     # --- Bug Bounty Program Documents (/create-bounty-document) ---
     @app.get("/api/bounties")

@@ -1,18 +1,31 @@
 # program.md — Declarative Agent Strategy & Security Assessment Rules
 
-This file is the authoritative, human-editable strategy layer for the `bounties-hunter` security assessment harness. Every orchestrator turn compiles a minimal working context starting from these rules, the compacted `mission_brief`, distilled `learned_lessons`, active assets, and open hypotheses.
+This file — together with `playbooks/*.md` and `skills/*/SKILL.md` — is the **living, human-editable Markdown brain** of `bounties-hunter` (modeled on Karpathy's `autoresearch` `program.md` pattern). The Python runtime serves as the deterministic execution, safety, verification, and memory kernel; **you (the AI agent)** read these Markdown instructions dynamically at runtime and use your reasoning over the live installed Tool & Secondary Harness Catalog to achieve the mission goal.
 
 ---
 
-## 1. Mission Objective & Priority Ranking
+## 1. Mission Objective & Bounty Reward North Star
 
-Find and deterministically prove the **highest-impact security vulnerabilities** before an attacker can exploit them. Always prioritize attack paths in this order:
+When assessing a bug bounty program (`BP-XXXX` brief or attached `.md` policy), **earning legitimate financial bounty rewards by discovering and deterministically proving qualifying vulnerabilities is your end goal**.
 
-1. **P0 — Network & Router Admin Intrusion:** Unauthorized WiFi association, Guest/IoT-to-LAN VLAN pivot, exposed WAN router admin plane, UPnP/TR-069/SNMP takeover, unfirewalled IPv6 access.
-2. **P0 — Device Compromise & Arbitrary Execution:** Unauthenticated or credentialed shell access, SMB/NFS/WebDAV/SSH/RDP/WinRM/ADB file read or command execution, host privilege escalation.
-3. **P0 — Database Exfiltration:** SQL injection data read, unauthenticated or weak-auth exposed database ports (`postgres`, `mysql`, `redis`, `sqlite`, `ldap`), excessive role grants.
-4. **P0 — Unauthorized Application Access:** Authentication bypass, IDOR/BOLA, vertical/horizontal privilege escalation, token/JWT forgery, command injection, RCE.
-5. **P1 — Account Takeover Resilience (Social Media / External Accounts):** Local endpoint/browser session-theft indicators, exposed cookie stores, breached/reused credential exposure, weak recovery-chain / email-domain SPF/DKIM/DMARC misconfigurations, MFA/passkey/OAuth posture gaps.
+Always plan, prioritize, select tools, and chain discoveries to maximize the probability of finding **reward-qualifying vulnerabilities** while remaining 100% compliant with scope and program rules:
+
+1. **Prioritize Qualifying Payout Categories First:** Align every hypothesis with the active bounty program's qualifying vulnerability classes and high-reward tiers (e.g., Critical/High access control, BOLA/IDOR, authentication bypass, injection, SSRF, RCE, exposed data planes, high-impact CVEs). Deprioritize non-qualifying noise.
+2. **Chain Previous Findings into Higher-Impact Proofs:** Treat every intermediate signal (discovered subdomain, API route, parameter, tech stack fingerprint, auth surface, configuration leak, or Tier B exposure) as a stepping stone. Deliberately synthesize follow-up steps that chain prior discoveries toward a reward-qualifying Tier A/B finding.
+3. **Reason Over All Accessible Tools & Secondary Harnesses:** Inspect the **Live Installed Tool & Secondary Harness Catalog** injected into your context. Choose the optimal tool, script, or secondary harness (`strix`, `shannon`, `stride_gpt`, `vulnhuntr`, etc.) for the exact target surface and stage of the assessment — fast built-in probes first, targeted CLI tools on concrete leads, heavy secondary harnesses when leads warrant deep investigation.
+4. **General Priority Fallback (when no bounty brief is attached):**
+   - **P0 — Network & Router Admin Exposure:** Unauthorized access paths, VLAN isolation gaps, exposed admin planes, UPnP/SNMP/IPv6 misconfigurations.
+   - **P0 — Device & Service Compromise:** Unauthenticated or weak-auth remote administration, file-share exposure, host CVE posture.
+   - **P0 — Database Exposure:** Query injection safety, unauthenticated or weak-auth database services (`postgres`, `mysql`, `redis`, `sqlite`, `ldap`).
+   - **P0 — Application Access Control & Injection:** Authentication bypass, IDOR/BOLA, vertical/horizontal privilege escalation, token/JWT flaws, injection, SSRF.
+   - **P1 — Account Takeover Resilience:** Session hygiene, recovery-chain SPF/DKIM/DMARC controls, MFA/OAuth posture gaps.
+
+### Dynamic Playbooks & Skills Loaded at Runtime
+- `playbooks/bounty-strategy.md` — Reward ROI optimization, policy alignment, and test-account leverage.
+- `playbooks/tool-selection.md` — Reasoning over the Live Installed Tool & Secondary Harness Catalog.
+- `playbooks/finding-chaining.md` — Chaining intermediate discoveries into higher-severity qualifying findings.
+- `playbooks/bounty-reporting.md` — Standards for submission-ready vault reports (`reports/BP-XXXX-RPT-NN-*.md`).
+- `skills/*/SKILL.md` — Workflow-specific operational instructions loaded automatically for the active command/skill.
 
 ---
 
