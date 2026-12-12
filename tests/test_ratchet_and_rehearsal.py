@@ -180,7 +180,7 @@ async def test_autonomous_and_interactive_lab_dress_rehearsal(tmp_path: Path) ->
         custom_executor=lab_executor,
         resource_guard=simulated_guard(cfg),
     )
-    summary = await orch_auto.run(max_steps=6)
+    summary = await orch_auto.run(max_steps=8)  # 9 seeded hypotheses (incl. angle 2.1 auth_fuzz) before auth-diff depth
     assert summary["status"] == "COMPLETE"
     assert len(summary["findings"]) >= 2  # Tier A auth bypass + Tier B CVE!
     tiers = {f["tier"] for f in summary["findings"]}

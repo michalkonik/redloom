@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from harness.adapters.auth import AuthFuzzAdapter
 from harness.adapters.base import GenericCliAdapter, ToolAdapter
 from harness.adapters.code_and_host import (
     DatabaseClientAdapter,
@@ -54,6 +55,7 @@ class AdapterRegistry:
             ReconWebAdapter(),
             SqlmapAdapter(),
             HttpProbeAdapter(),
+            AuthFuzzAdapter(),
             SurfaceIntelAdapter(),
             SideDoorAdapter(),
             ApiExhaustionAdapter(),
