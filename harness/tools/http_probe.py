@@ -17,6 +17,8 @@ import httpx
 HREF_RE = re.compile(r'(?:href|src|action)=["\']([^"\'#]+)["\']', re.IGNORECASE)
 PARAM_RE = re.compile(r"[?&]([a-zA-Z0-9_\-]{1,40})=")
 TITLE_RE = re.compile(r"<title[^>]*>(.*?)</title>", re.IGNORECASE | re.DOTALL)
+# Absolute backend API path literals inside JS bundles: "/api/...", "/v1/...", "/graphql", etc.
+API_PATH_RE = re.compile(r"[\"'`](/(?:api|v[0-9]+|graphql|rest|rpc|backend)/[A-Za-z0-9_\-/]{2,80})[\"'`]")
 
 
 def run_probe(url: str, *, mode: str = "recon", timeout_s: float = 15.0) -> dict:
@@ -76,6 +78,47 @@ def run_probe(url: str, *, mode: str = "recon", timeout_s: float = 15.0) -> dict
         ]
         signals["missing_security_headers"] = missing_hdrs
 
+        # SPA deep recon: same-host JS chunks often hide the real backend API paths.
+        # Fetch a bounded set of chunks, mine string literals for /api/ paths, then
+        # GET each candidate read-only to prove backend data-plane reachability.
+        api_data: dict[str, dict] = {}
+        if mode == "recon":
+            js_urls = [e for e in sorted(endpoints) if e.endswith(".js")][:25]
+            api_paths: set[str] = set()
+            for js in js_urls:
+                try:
+                    jsr = client.get(js)
+                    if jsr.status_code != 200:
+                        continue
+                    for path in API_PATH_RE.findall(jsr.text):
+                        p = path.strip("\"'`")
+                        if len(p) > 4 and "${" not in p and "%" not in p:
+                            api_paths.add(p if p.startswith("/") else "/" + p)
+                except Exception:
+                    continue
+            base_origin = f"{parsed_base.scheme}://{parsed_base.netloc}"
+            for path in sorted(api_paths)[:40]:
+                endpoints.add(base_origin + path)
+            # Probe the most promising candidates (no dynamic segments) for real data.
+            probed = 0
+            for path in sorted(api_paths):
+                if probed >= 16:
+                    break
+                full = base_origin + path
+                if any(seg.startswith(":") for seg in path.split("/")):
+                    continue
+                try:
+                    ar = client.get(full)
+                except Exception:
+                    continue
+                probed += 1
+                ct = ar.headers.get("content-type", "")
+                entry = {"status_code": ar.status_code, "content_type": ct, "bytes": len(ar.content)}
+                if ar.status_code == 200 and "json" in ct:
+                    entry["sample"] = ar.text[:400]
+                api_data[path] = entry
+            signals["api_endpoints_probed"] = api_data
+
         assets = [
             {
                 "type": "web_app",
@@ -87,7 +130,7 @@ def run_probe(url: str, *, mode: str = "recon", timeout_s: float = 15.0) -> dict
 
         return {
             "status_code": resp.status_code,
-            "endpoints": sorted(endpoints)[:100],
+            "endpoints": sorted(endpoints)[:120],
             "params": sorted(params)[:50],
             "assets": assets,
             "candidate_findings": candidate_findings,

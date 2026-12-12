@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Any
 
 import yaml
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from harness.models import OFFENSIVE_MODE_POLICY
 
@@ -91,10 +91,33 @@ class MissionConfig(BaseModel):
     default_autonomy_mode: str = "semi-autonomous"
     default_max_hours: float = 6.0
     compaction_interval_tries: int = 8
-    max_hypothesis_attempts: int = 3
-    max_synthesis_rounds: int = 3
-    global_stagnation_tries: int = 9
+    max_hypothesis_attempts: int = 5
+    max_synthesis_rounds: int = 15
+    global_stagnation_tries: int = 25
     stop_on_objective_proof: bool = False
+    # Deep iterative campaign loop (docs/deep-iterative-loop-plan.md, Karpathy-style
+    # bounded research loop): keep iterating until the floor is met, escalating tiers;
+    # max_iterations + wall-clock keep the loop bounded (never infinite).
+    min_iterations: int = 50
+    max_iterations: int = 60
+    min_tries_per_area: int = 3
+    max_technique_tiers: int = 4
+    layer_stagnation_pivot_tries: int = 4
+    profiling_enabled: bool = True
+    profiling_iterations: int = 5
+    chat_max_iterations: int = 30
+
+    @model_validator(mode="after")
+    def _check_iteration_bounds(self):
+        if self.min_iterations < 1:
+            raise ValueError("mission.min_iterations must be >= 1")
+        if self.max_iterations < self.min_iterations:
+            raise ValueError(
+                f"mission.max_iterations ({self.max_iterations}) must be >= mission.min_iterations ({self.min_iterations})"
+            )
+        if self.profiling_iterations < 0:
+            raise ValueError("mission.profiling_iterations must be >= 0")
+        return self
 
 
 class OffensiveConfig(BaseModel):

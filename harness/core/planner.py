@@ -1,4 +1,14 @@
-"""Hypothesis Planner: mission template seeding, lesson-aware ranking, and strict JSON action planning."""
+"""Hypothesis Planner: mission template seeding, lesson-aware ranking, and strict JSON action planning.
+
+Deep iterative loop additions:
+- TECHNIQUE_TIERS: escalating tool/config genealogy per layer so every re-queued
+  area is tested with mechanically different, more sophisticated variations.
+- Coverage seeding & re-queue: one hypothesis per applicable area (tier 1), then
+  tier+1 re-queues for the shallowest areas while the iteration floor is not met.
+- Cross-seeding: discoveries in one layer seed hypotheses in adjacent layers.
+- Novelty gate: an action duplicating any prior mission command falls back to the
+  next deterministic variation instead of wasting an iteration.
+"""
 
 from __future__ import annotations
 
@@ -6,7 +16,9 @@ import json
 from typing import Any
 
 from harness.adapters.registry import AdapterRegistry
+from harness.core.coverage import CoverageMatrix
 from harness.core.memory import MissionStore, PlaybookMemoryStore
+from harness.core.runner import compute_command_hash
 from harness.llm.router import LlamaSwapRouter
 from harness.models import PlannedAction, RiskLevel
 
@@ -43,6 +55,100 @@ def detect_command_type(prompt: str) -> str:
     return "freeform"
 
 
+# Escalating technique genealogy per layer: a flat ordered list of genuinely
+# different tool/config variations. Tier 1 uses the head, higher tiers advance
+# through deeper/more sophisticated entries (see `_tiered_variation`).
+# (tool, args, risk, variation_hint)
+TECHNIQUE_TIERS: dict[str, list[tuple[str, list[str], RiskLevel, str]]] = {
+    "network": [
+        ("nmap", ["-sV", "-Pn", "--top-ports", "100"], RiskLevel.LOW, "baseline top-100 service sweep"),
+        ("nmap", ["-sV", "-Pn", "--top-ports", "1000"], RiskLevel.LOW, "wide top-1000 sweep"),
+        ("nmap", ["-p-", "-Pn", "-sV"], RiskLevel.LOW, "full 65k TCP port sweep"),
+        ("nmap", ["-sV", "-sC", "-Pn", "-O"], RiskLevel.LOW, "default NSE scripts + OS fingerprint"),
+        ("nmap", ["-sV", "-Pn", "--script", "vuln"], RiskLevel.INTRUSIVE, "vuln script category"),
+        ("nmap", ["-6", "-sV", "-Pn", "--top-ports", "1000"], RiskLevel.LOW, "IPv6 exposure re-scan"),
+        ("nmap", ["-sU", "-sV", "-Pn", "--top-ports", "100"], RiskLevel.LOW, "UDP top-100 services"),
+        ("nmap", ["-sV", "-Pn", "-T2", "--script", "discovery,dos,broadcast"], RiskLevel.INTRUSIVE, "slow broad NSE discovery"),
+    ],
+    "tls": [
+        ("testssl", ["--fast", "--protocols"], RiskLevel.PASSIVE, "protocol baseline"),
+        ("testssl", ["--all", "--protocols", "--standard"], RiskLevel.PASSIVE, "full cipher matrix"),
+        ("testssl", ["--heartbleed", "--renegotiation"], RiskLevel.LOW, "TLS attack classes"),
+        ("testssl", ["--ellipticcurves", "--compression", "--http2"], RiskLevel.PASSIVE, "curves/compression/ALPN depth"),
+    ],
+    "web_recon": [
+        ("http_probe", ["--mode", "recon", "--depth", "1"], RiskLevel.LOW, "shallow route map"),
+        ("http_probe", ["--mode", "recon", "--depth", "2"], RiskLevel.LOW, "deep route map"),
+        ("http_probe", ["--mode", "recon", "--depth", "3", "--stealth"], RiskLevel.LOW, "stealth deeper crawl"),
+        ("http_probe", ["--mode", "headers"], RiskLevel.PASSIVE, "header/fingerprint pass"),
+        ("http_probe", ["--mode", "recon", "--depth", "2", "--attempt", "2"], RiskLevel.LOW, "re-crawl with new params"),
+    ],
+    "web_cve": [
+        ("nuclei", ["-tags", "kev,misconfiguration", "-jsonl"], RiskLevel.LOW, "KEV + misconfig templates"),
+        ("nuclei", ["-tags", "exposure,default-login", "-jsonl"], RiskLevel.LOW, "exposure + default creds"),
+        ("nuclei", ["-tags", "router,iot,cve", "-jsonl"], RiskLevel.LOW, "router/IoT CVE set"),
+        ("nuclei", ["-tags", "technology,cve", "-jsonl", "-severity", "critical,high"], RiskLevel.LOW, "stack-tagged critical CVEs"),
+        ("nuclei", ["-tags", "cve", "-jsonl", "-H", "X-Forwarded-For: 127.0.0.1", "-H", "X-Original-URL: /admin"], RiskLevel.INTRUSIVE, "WAF-bypass header injection"),
+        ("nuclei", ["-tags", "websocket,sse,debug"], RiskLevel.LOW, "non-HTTP protocol templates"),
+    ],
+    "web_probe": [
+        ("http_probe", ["--mode", "auth_diff"], RiskLevel.INTRUSIVE, "auth vs unauth response diff"),
+        ("http_probe", ["--mode", "idor_check"], RiskLevel.INTRUSIVE, "IDOR/BOLA object sequence test"),
+        ("http_probe", ["--mode", "idor_check", "--attempt", "2"], RiskLevel.INTRUSIVE, "IDOR on second object class"),
+        ("http_probe", ["--mode", "headers", "--attempt", "2"], RiskLevel.PASSIVE, "cookie/JWT/security-flag audit"),
+        ("http_probe", ["--mode", "auth_diff", "--attempt", "3"], RiskLevel.INTRUSIVE, "auth matrix on admin paths"),
+        ("http_probe", ["--mode", "idor_check", "--attempt", "3"], RiskLevel.INTRUSIVE, "mass-assignment/BOLA sweep"),
+    ],
+    "web_sqli": [
+        ("http_probe", ["--mode", "sqli_check", "--attempt", "1"], RiskLevel.INTRUSIVE, "boolean-based inference"),
+        ("http_probe", ["--mode", "sqli_check", "--attempt", "2"], RiskLevel.INTRUSIVE, "error-based payloads"),
+        ("http_probe", ["--mode", "sqli_check", "--attempt", "3"], RiskLevel.INTRUSIVE, "time-based payloads"),
+        ("http_probe", ["--mode", "sqli_check", "--attempt", "4", "--stealth"], RiskLevel.INTRUSIVE, "stacked + encoding bypass, low rate"),
+    ],
+    "api_surface": [
+        ("http_probe", ["--mode", "api_enum", "--depth", "1"], RiskLevel.LOW, "openapi/swagger/api root discovery"),
+        ("http_probe", ["--mode", "api_enum", "--depth", "2"], RiskLevel.LOW, "versioned endpoint enumeration"),
+        ("http_probe", ["--mode", "graphql_introspection"], RiskLevel.LOW, "GraphQL introspection probe"),
+        ("http_probe", ["--mode", "api_enum", "--attempt", "2"], RiskLevel.INTRUSIVE, "internal/dev API + verbose error hunt"),
+    ],
+    "database": [
+        ("db_client", ["--check-banner"], RiskLevel.INTRUSIVE, "banner + auth-required fingerprint"),
+        ("db_client", ["--check-banner", "--attempt", "2"], RiskLevel.INTRUSIVE, "default-credential posture check"),
+        ("db_client", ["--check-banner", "--attempt", "3"], RiskLevel.INTRUSIVE, "role/grant enumeration read"),
+    ],
+    "host_cve": [
+        ("trivy", ["fs", "--format", "json"], RiskLevel.PASSIVE, "filesystem package CVE scan"),
+        ("trivy", ["fs", "--format", "json", "--severity", "CRITICAL,HIGH"], RiskLevel.PASSIVE, "critical-only triage"),
+    ],
+    "lan_shares": [
+        ("netexec", ["smb", "--shares"], RiskLevel.INTRUSIVE, "SMB share enumeration"),
+        ("netexec", ["smb", "--signing"], RiskLevel.INTRUSIVE, "SMB signing posture"),
+        ("netexec", ["smb", "--shares", "--attempt", "2"], RiskLevel.INTRUSIVE, "anonymous/NULL session share read"),
+    ],
+    "wifi": [
+        ("wifite2", ["--passive-audit", "--attempt", "1"], RiskLevel.INTRUSIVE, "passive AP posture audit"),
+        ("wifite2", ["--passive-audit", "--attempt", "2"], RiskLevel.INTRUSIVE, "WPS/PMF capability detail"),
+        ("wifite2", ["--passive-audit", "--attempt", "3"], RiskLevel.INTRUSIVE, "handshake capture posture"),
+    ],
+    "account_takeover": [
+        ("dns_email_audit", ["--check", "recovery-dns"], RiskLevel.PASSIVE, "SPF/DKIM/DMARC recovery chain"),
+        ("local_browser_audit", ["--check", "endpoint-browser"], RiskLevel.PASSIVE, "extension/session hygiene"),
+        ("dns_email_audit", ["--check", "recovery-dns", "--attempt", "2"], RiskLevel.PASSIVE, "MX/DMARC policy deep check"),
+    ],
+}
+
+CONFIGS_PER_TIER = 2
+
+
+def _tiered_variation(layer: str, tier: int, attempt_idx: int) -> tuple[str, list[str], RiskLevel, str] | None:
+    """Deterministic escalating variation picker: higher tier => deeper genealogy entry."""
+    table = TECHNIQUE_TIERS.get(layer)
+    if not table:
+        return None
+    idx = (max(1, tier) - 1) * CONFIGS_PER_TIER + (attempt_idx % CONFIGS_PER_TIER)
+    return table[min(idx, len(table) - 1)]
+
+
 class HypothesisPlanner:
     """Seeds, ranks, and synthesizes security assessment hypotheses using learned lessons & priors."""
 
@@ -54,12 +160,14 @@ class HypothesisPlanner:
         playbook_store: PlaybookMemoryStore | None = None,
         router: LlamaSwapRouter | None = None,
         offensive_mode: str = "posture",
+        breadth_first_tries: int = 3,
     ) -> None:
         self.store = store
         self.adapters = adapters
         self.playbook_store = playbook_store
         self.router = router
         self.offensive_mode = offensive_mode
+        self.breadth_first_tries = max(1, breadth_first_tries)
 
     def seed_initial_hypotheses(
         self,
@@ -134,10 +242,30 @@ class HypothesisPlanner:
         for p in priors:
             layer = str(p["layer"])
             prior_by_layer[layer] = max(prior_by_layer.get(layer, 0.0), float(p["avg_info_gain"]) * 5.0)
+        dead_layers = {
+            str(c.get("pattern") or "")
+            for c in self.store.list_constraints(mission_id)
+            if str(c.get("constraint_type")) == "DEAD_VECTOR"
+        }
+        # Breadth-first discipline: every applicable area gets min_tries before any
+        # single layer is drilled deep (areas one by one, not recon loops).
+        layer_tries: dict[str, int] = {}
+        for row in CoverageMatrix(self.store).rows(mission_id):
+            layer = str(row.get("layer") or "")
+            layer_tries[layer] = layer_tries.get(layer, 0) + int(row.get("tries") or 0)
+        if self.playbook_store is not None:
+            for h in candidates:
+                layer = str(h["layer"])
+                tool_guess = (TECHNIQUE_TIERS.get(layer) or [(None,)])[0][0]
+                boost = self.playbook_store.best_prior_score(layer=layer, tool_name=str(tool_guess or "")) * 6.0
+                prior_by_layer[layer] = max(prior_by_layer.get(layer, 0.0), boost)
 
         def score(h: dict[str, Any]) -> float:
             base = float(h["priority"])
             prior_boost = prior_by_layer.get(str(h["layer"]), 0.0)
+            dead_penalty = 60.0 if str(h["layer"]) in dead_layers else 0.0
+            excess = max(0, layer_tries.get(str(h["layer"]), 0) - self.breadth_first_tries)
+            breadth_penalty = excess * 25.0
             repeat_penalty = int(h["attempts"]) * 8.0
             # Penalize components with high recent block rate
             comp_tries = self.store.list_tries(mission_id, hypothesis_id=int(h["id"]))
@@ -147,13 +275,87 @@ class HypothesisPlanner:
             signal_boost = sum(
                 10.0 for t in comp_tries if t["outcome_class"] == "SIGNAL_GAIN"
             )
-            return base + prior_boost + signal_boost - repeat_penalty - block_penalty + (0.0 if not stats else 0.0)
+            return base + prior_boost + signal_boost - repeat_penalty - block_penalty - dead_penalty - breadth_penalty + (0.0 if not stats else 0.0)
 
         candidates.sort(key=score, reverse=True)
         return candidates[0]
 
+    def seed_from_coverage(self, mission_id: str, *, target: str) -> list[int]:
+        """Seed one tier-1 hypothesis per APPLICABLE coverage area (area-by-area queue)."""
+        matrix = CoverageMatrix(self.store)
+        existing = {str(h["component"]) for h in self.store.list_hypotheses(mission_id)}
+        ids: list[int] = []
+        for row in matrix.rows(mission_id):
+            if row["status"] not in ("APPLICABLE", "IN_PROGRESS"):
+                continue
+            component = f"area-{row['area_key']}"
+            if component in existing:
+                continue
+            hid = self.store.add_hypothesis(
+                mission_id,
+                title=f"{row['title']} ({target})",
+                component=component,
+                layer=str(row["layer"]),
+                priority=float(row["priority"]),
+                tier=1,
+                rationale=f"Coverage area {row['area_key']}: every plausibly vulnerable area is tested one by one.",
+            )
+            ids.append(hid)
+        return ids
+
+    def requeue_for_deepening(
+        self,
+        mission_id: str,
+        *,
+        target: str,
+        min_tries_per_area: int,
+        max_tier: int,
+    ) -> list[int]:
+        """While the iteration floor is unmet, re-queue the shallowest area at tier+1.
+
+        Each re-queue escalates the technique genealogy tier, so the next variation
+        is mechanically different (deeper scan, different tool config/attack class).
+        """
+        matrix = CoverageMatrix(self.store)
+        area = matrix.next_shallow_area(
+            mission_id, min_tries_per_area=min_tries_per_area, max_tier=max_tier
+        )
+        if area is None:
+            return []
+        component = f"area-{area['area_key']}"
+        open_same = [
+            h
+            for h in self.store.list_hypotheses(mission_id)
+            if str(h["component"]) == component and h["status"] in ("PENDING", "ACTIVE")
+        ]
+        if open_same:
+            return [int(open_same[0]["id"])]
+        new_tier = min(int(area["tier_tested"]) + 1, max_tier)
+        if new_tier == int(area["tier_tested"]):
+            # Already at the tier ceiling: a same-tier re-queue would re-run an identical
+            # command (duplicate-guard bait). Hand control to wave follow-up synthesis.
+            return []
+        hid = self.store.add_hypothesis(
+            mission_id,
+            title=f"Deepen {area['title']} — tier {new_tier} ({target})",
+            component=component,
+            layer=str(area["layer"]),
+            priority=float(area["priority"]) + 4.0 * new_tier,
+            tier=new_tier,
+            rationale=(
+                f"Iteration floor not met: area {area['area_key']} has {area['tries']} try(ies) at tier "
+                f"{area['tier_tested']}; escalating to tier {new_tier} with a different technique genealogy entry."
+            ),
+        )
+        return [hid]
+
     def synthesize_followup_hypotheses(self, mission_id: str, round_num: int) -> list[int]:
-        """Create follow-up hypotheses from accumulated assets when the queue drains."""
+        """Create follow-up hypotheses from accumulated assets when the queue drains.
+
+        Cross-seeding v2: findings in one layer seed deeper hypotheses in adjacent
+        layers (HTTP port -> auth/injection/API depth; DB port -> database layer;
+        discovered endpoint/parameter assets -> authz and injection verification).
+        """
         assets = self.store.list_assets(mission_id)
         existing_titles = {h["title"] for h in self.store.list_hypotheses(mission_id)}
         created: list[int] = []
@@ -188,6 +390,159 @@ class HypothesisPlanner:
                                 rationale="Synthesized from discovered database port.",
                             )
                         )
+        # Cross-seed from discovered endpoint/parameter assets into depth layers.
+        endpoints = [a for a in assets if str(a["type"]) == "endpoint"][:6]
+        params = [a for a in assets if str(a["type"]) == "parameter"][:6]
+        if endpoints:
+            title = f"Auth/authz depth on {len(endpoints)} discovered endpoint(s) (round {round_num})"
+            if title not in existing_titles:
+                created.append(
+                    self.store.add_hypothesis(
+                        mission_id,
+                        title=title,
+                        component="area-web-auth",
+                        layer="web_probe",
+                        priority=90.0,
+                        tier=2,
+                        rationale="Cross-seeded from endpoint assets: unauth access, IDOR, session checks.",
+                    )
+                )
+        if params:
+            title = f"Injection depth on {len(params)} discovered parameter(s) (round {round_num})"
+            if title not in existing_titles:
+                created.append(
+                    self.store.add_hypothesis(
+                        mission_id,
+                        title=title,
+                        component="area-web-injection",
+                        layer="web_sqli",
+                        priority=87.0,
+                        tier=2,
+                        rationale="Cross-seeded from parameter assets: injection-class verification.",
+                    )
+                )
+        return created
+
+    def synthesize_retest_wave(self, mission_id: str, *, target: str, wave: int) -> list[int]:
+        """Deterministic wave fallback: queue one re-test per previously-tested layer.
+
+        Used when deepening and asset cross-seeding are exhausted but the iteration
+        floor is still unmet. Commands may repeat; the runner allows one replay per
+        command per wave (the wave brings new knowledge, making it a new experiment).
+        Layers already blacklisted as DEAD_VECTOR are skipped.
+        """
+        dead = {
+            str(c.get("pattern") or "")
+            for c in self.store.list_constraints(mission_id)
+            if str(c.get("constraint_type")) == "DEAD_VECTOR"
+        }
+        created: list[int] = []
+        seen_layers: set[str] = set()
+        for row in CoverageMatrix(self.store).rows(mission_id):
+            layer = str(row["layer"])
+            if layer in seen_layers or layer in dead or int(row["tries"]) < 1:
+                continue
+            seen_layers.add(layer)
+            hid = self.store.add_hypothesis(
+                mission_id,
+                title=f"Wave {wave} re-test {layer} with updated knowledge ({target})",
+                component=f"area-{row['area_key']}",
+                layer=layer,
+                priority=float(row["priority"]) + 1.0 * wave,
+                tier=max(1, int(row["tier_tested"])),
+                rationale=(
+                    f"Wave {wave}: deepening and follow-ups exhausted below the iteration floor; "
+                    f"re-test {layer} — replayed with the current profile, assets, and constraints this time."
+                ),
+            )
+            created.append(hid)
+        return created
+
+    async def synthesize_wave(
+        self,
+        mission_id: str,
+        *,
+        target: str,
+        wave: int,
+        profile_summary: str = "",
+        ledger_tail: list[dict[str, Any]] | None = None,
+        undercovered_layers: list[str] | None = None,
+        min_tries_per_area: int = 3,
+        max_tier: int = 4,
+    ) -> list[int]:
+        """Wave synthesis (adaptive deep loop): derive the next batch of hypotheses from
+        what the campaign has LEARNED so far — target profile, top kept experiments,
+        typed constraints, and under-covered layers.
+
+        LLM-synthesized when a router is available; deterministic fallback otherwise.
+        The fallback always runs first so the wave never comes back empty.
+        """
+        created: list[int] = []
+        # Deterministic base: deepen the shallowest area + cross-seed from assets.
+        created += self.requeue_for_deepening(
+            mission_id,
+            target=target,
+            min_tries_per_area=min_tries_per_area,
+            max_tier=max_tier,
+        ) or self.synthesize_followup_hypotheses(mission_id, wave) or self.synthesize_retest_wave(mission_id, target=target, wave=wave)
+        if self.router is None:
+            return created
+
+        try:
+            constraints = self.store.list_constraints(mission_id)
+            resp = await self.router.chat(
+                role="orchestrator",
+                messages=[
+                    {
+                        "role": "system",
+                        "content": (
+                            "You are the wave synthesizer for an autonomous security-assessment loop. "
+                            "Given the live target profile, the best kept experiments, typed negative "
+                            "constraints (never propose a variation matching one), and under-covered layers, "
+                            "propose up to 3 NEW hypotheses that are strictly better informed than wave "
+                            f"{wave - 1}. Output ONLY JSON: {{\"hypotheses\": [{{\"title\": str, \"layer\": str, "
+                            "\"component\": str, \"priority\": number, \"rationale\": str}]}}. "
+                            f"Allowed layers: {sorted(TECHNIQUE_TIERS.keys())}."
+                        ),
+                    },
+                    {
+                        "role": "user",
+                        "content": (
+                            f"TARGET PROFILE:\n{profile_summary[:1500]}\n\n"
+                            f"TOP KEPT EXPERIMENTS:\n{json.dumps((ledger_tail or [])[-8:])[:1200]}\n\n"
+                            f"ACTIVE NEGATIVE CONSTRAINTS (forbidden patterns):\n{json.dumps(constraints)[:900]}\n\n"
+                            f"UNDER-COVERED LAYERS:\n{json.dumps(undercovered_layers or [])}\n\n"
+                            "Synthesize wave " + str(wave) + "."
+                        ),
+                    },
+                ],
+                temperature=0.3,
+                max_tokens=600,
+            )
+            data = resp.parsed_json or {}
+            existing_titles = {h["title"] for h in self.store.list_hypotheses(mission_id)}
+            for item in (data.get("hypotheses") or [])[:3]:
+                try:
+                    title = str(item["title"]).strip()
+                    layer = str(item.get("layer") or "web_recon")
+                    if not title or layer not in TECHNIQUE_TIERS or title in existing_titles:
+                        continue
+                    created.append(
+                        self.store.add_hypothesis(
+                            mission_id,
+                            title=f"Wave {wave}: {title}",
+                            component=str(item.get("component") or f"wave{wave}-{len(created)}"),
+                            layer=layer,
+                            priority=min(97.0, max(50.0, float(item.get("priority") or 70.0))),
+                            tier=min(4, 1 + wave // 2),
+                            rationale=f"LLM wave synthesis: {str(item.get('rationale') or '')[:200]}",
+                        )
+                    )
+                    existing_titles.add(title)
+                except (KeyError, TypeError, ValueError):
+                    continue
+        except Exception:
+            pass
         return created
 
     def _deterministic_plan(
@@ -200,73 +555,98 @@ class HypothesisPlanner:
         layer = str(hypothesis["layer"])
         component = str(hypothesis["component"])
         attempt_idx = len(past_tries)
-        has_waf_lesson = any("waf" in l["lesson_text"].lower() or "rate" in l["lesson_text"].lower() for l in lessons)
-
-        # Pick distinct, non-duplicate arguments per attempt index so the planner naturally adapts
-        if layer == "web_recon":
-            tool = "http_probe"
-            args = ["--mode", "recon", "--depth", str(attempt_idx + 1)]
-            if has_waf_lesson:
+        tier = int(hypothesis.get("tier") or 1)
+        variation = _tiered_variation(layer, tier, attempt_idx)
+        if variation is not None:
+            tool, args, risk, hint = variation
+            args = list(args)
+            has_waf_lesson = any(
+                "waf" in str(l["lesson_text"]).lower() or "rate" in str(l["lesson_text"]).lower() for l in lessons
+            )
+            if has_waf_lesson and layer in ("web_recon", "web_cve", "web_probe", "web_sqli", "api_surface") and "--stealth" not in args:
                 args.append("--stealth")
-            risk = RiskLevel.LOW
-        elif layer == "web_cve":
-            tool = "nuclei"
-            tag_sets = [["-tags", "kev,misconfiguration", "-jsonl"], ["-tags", "router,iot,cve", "-jsonl"], ["-tags", "exposure", "-jsonl"]]
-            args = tag_sets[attempt_idx % len(tag_sets)]
-            risk = RiskLevel.LOW
-        elif layer == "web_probe":
-            tool = "http_probe"
-            modes = [["--mode", "auth_diff"], ["--mode", "idor_check"], ["--mode", "headers"]]
-            args = modes[attempt_idx % len(modes)]
-            risk = RiskLevel.INTRUSIVE if attempt_idx == 0 else RiskLevel.LOW
-        elif layer == "web_sqli":
-            tool = "http_probe"
-            args = ["--mode", "sqli_check", "--attempt", str(attempt_idx + 1)]
-            risk = RiskLevel.INTRUSIVE
-        elif layer == "network":
-            tool = "nmap"
-            profiles = [["-sV", "-Pn", "--top-ports", "100"], ["-sV", "-Pn", "--script", "vuln"], ["-6", "-sV", "-Pn"]]
-            args = profiles[attempt_idx % len(profiles)]
-            risk = RiskLevel.LOW
-        elif layer == "tls":
-            tool = "testssl"
-            args = ["--fast", "--protocols"]
-            risk = RiskLevel.PASSIVE
-        elif layer == "lan_shares":
-            tool = "netexec"
-            args = ["smb", "--shares"]
-            risk = RiskLevel.INTRUSIVE
-        elif layer == "database":
-            tool = "db_client"
-            args = ["--check-banner"]
-            risk = RiskLevel.INTRUSIVE
-        elif layer == "host_cve":
-            tool = "trivy"
-            args = ["fs", "--format", "json"]
-            risk = RiskLevel.PASSIVE
-        elif layer == "wifi":
-            tool = "wifite2"
-            args = ["--passive-audit", "--attempt", str(attempt_idx + 1)]
-            risk = RiskLevel.INTRUSIVE
-        elif layer == "account_takeover":
-            tool = "dns_email_audit" if "dns" in component else "local_browser_audit"
-            args = ["--check", component]
-            risk = RiskLevel.PASSIVE
-        else:
-            tool = "http_probe"
-            args = ["--mode", "recon", "--step", str(attempt_idx + 1)]
-            risk = RiskLevel.LOW
-
+                risk = RiskLevel.LOW
+            return PlannedAction(
+                hypothesis_id=int(hypothesis["id"]),
+                component=component,
+                tool=tool,
+                target=target,
+                args=args,
+                expected_signal=f"Verify hypothesis (tier {tier}): {hypothesis['title']} — {hint}",
+                risk_level=risk,
+                rationale=f"{str(hypothesis.get('rationale', ''))} Escalated variation: {hint}.".strip(),
+            )
         return PlannedAction(
             hypothesis_id=int(hypothesis["id"]),
             component=component,
-            tool=tool,
+            tool="http_probe",
             target=target,
-            args=args,
+            args=["--mode", "recon", "--step", str(attempt_idx + 1)],
             expected_signal=f"Verify hypothesis: {hypothesis['title']}",
-            risk_level=risk,
+            risk_level=RiskLevel.LOW,
             rationale=str(hypothesis.get("rationale", "")),
         )
+
+    def _variation_candidates(
+        self,
+        *,
+        hypothesis: dict[str, Any],
+        target: str,
+        past_tries: list[dict[str, Any]],
+        lessons: list[dict[str, Any]],
+        mission_id: str,
+        limit: int = 8,
+    ) -> list[PlannedAction]:
+        """Novelty gate: deterministic variations whose command hash was never tried in this mission.
+
+        Typed negative constraints are enforced here: BAD_FLAG entries strip the
+        rejected flag from every candidate; WAF_LIMIT forces --stealth on web layers.
+        """
+        layer = str(hypothesis["layer"])
+        table = TECHNIQUE_TIERS.get(layer) or []
+        tier = int(hypothesis.get("tier") or 1)
+        start = (max(1, tier) - 1) * CONFIGS_PER_TIER + (len(past_tries) % CONFIGS_PER_TIER)
+
+        bad_flags: set[tuple[str, str]] = set()
+        waf_limited = False
+        for c in self.store.list_constraints(mission_id, scope_key=str(hypothesis["component"])) + self.store.list_constraints(mission_id, scope_key="*"):
+            ctype = str(c.get("constraint_type"))
+            pat = str(c.get("pattern") or "")
+            if ctype == "BAD_FLAG" and " flag=" in pat:
+                tool_part, _, flag_part = pat.partition(" flag=")
+                bad_flags.add((tool_part.replace("tool=", "").strip(), flag_part.strip()))
+            elif ctype == "WAF_LIMIT":
+                waf_limited = True
+
+        candidates: list[PlannedAction] = []
+        seen_hashes: set[str] = set()
+        for offset in range(len(table) + 1):
+            idx = (start + offset) % max(1, len(table))
+            if not table:
+                break
+            tool, args, risk, hint = table[idx]
+            args = [a for a in args if (tool, a) not in bad_flags]
+            if waf_limited and layer in ("web_recon", "web_cve", "web_probe", "web_sqli", "api_surface") and "--stealth" not in args:
+                args = args + ["--stealth"]
+                risk = RiskLevel.LOW
+            action = PlannedAction(
+                hypothesis_id=int(hypothesis["id"]),
+                component=str(hypothesis["component"]),
+                tool=tool,
+                target=target,
+                args=args,
+                expected_signal=f"Verify hypothesis (tier {tier}): {hint}",
+                risk_level=risk,
+                rationale=f"Novel deterministic variation: {hint}.",
+            )
+            h = compute_command_hash(action.tool, action.target, action.args)
+            if h in seen_hashes or self.store.find_try_by_hash(mission_id, h) is not None:
+                continue
+            seen_hashes.add(h)
+            candidates.append(action)
+            if len(candidates) >= limit:
+                break
+        return candidates
 
     async def plan_next_action(
         self,
@@ -279,6 +659,14 @@ class HypothesisPlanner:
     ) -> PlannedAction:
         past_tries = self.store.list_tries(mission_id, hypothesis_id=int(hypothesis["id"]))
         lessons = self.store.list_lessons(mission_id, scope_key=str(hypothesis["component"]), limit=8)
+        constraints = self.store.list_constraints(mission_id, scope_key=str(hypothesis["component"]))
+        novel = self._variation_candidates(
+            hypothesis=hypothesis,
+            target=target,
+            past_tries=past_tries,
+            lessons=lessons,
+            mission_id=mission_id,
+        )
 
         if self.router is not None:
             try:
@@ -303,6 +691,7 @@ class HypothesisPlanner:
                                 f"{compiled_context}\n\n"
                                 f"ACTIVE HYPOTHESIS: {json.dumps(hypothesis)}\n"
                                 f"PAST TRIES ON HYPOTHESIS: {json.dumps([{'tool': t['tool_name'], 'args': t['args_json'], 'outcome': t['outcome_class']} for t in past_tries])}\n"
+                                f"TYPED NEGATIVE CONSTRAINTS (violating them wastes the iteration): {json.dumps([{'type': c['constraint_type'], 'pattern': c['pattern'], 'remediation': c['remediation']} for c in constraints])[:800]}\n"
                                 f"OPERATOR HINTS: {hint_block or 'None'}\n"
                                 f"AVAILABLE TOOLS: {self.adapters.list_tools()}\n"
                                 f"TARGET: {target}\n"
@@ -319,8 +708,19 @@ class HypothesisPlanner:
                     data["hypothesis_id"] = int(hypothesis["id"])
                     data.setdefault("component", str(hypothesis["component"]))
                     data.setdefault("target", target)
-                    return PlannedAction.model_validate(data)
+                    try:
+                        action = PlannedAction.model_validate(data)
+                    except Exception:
+                        action = None
+                    if action is not None:
+                        # Novelty gate: reject LLM actions that duplicate any prior try.
+                        h = compute_command_hash(action.tool, action.target, action.args)
+                        if self.store.find_try_by_hash(mission_id, h) is None:
+                            return action
+                        return novel[0] if novel else self._deterministic_plan(hypothesis, target, past_tries, lessons)
             except Exception:
                 pass
 
+        if novel:
+            return novel[0]
         return self._deterministic_plan(hypothesis, target, past_tries, lessons)
