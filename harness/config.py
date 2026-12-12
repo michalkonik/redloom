@@ -34,6 +34,9 @@ class PathsConfig(BaseModel):
     tools_root: str = "~/.tools"
     missions_dir: str = "~/.tools/missions"
     playbook_memory_db: str = "~/.tools/playbook_memory.db"
+    profiles_repo_dir: str = "~/.tools/profiles-repo"
+    profiles_repo_url: str = "git@github.com:michalkonik/bounties-hunter-profiles.git"
+    profiles_auto_sync: bool = True
     program_md: str = "program.md"
     kali_image: str = "cybersec-kali"
 
@@ -45,6 +48,9 @@ class PathsConfig(BaseModel):
 
     def resolve_playbook_db(self) -> Path:
         return Path(self.playbook_memory_db).expanduser()
+
+    def resolve_profiles_repo_dir(self) -> Path:
+        return Path(self.profiles_repo_dir).expanduser()
 
     def resolve_program_md(self) -> Path:
         p = Path(self.program_md)
