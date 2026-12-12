@@ -16,7 +16,7 @@ from pydantic import BaseModel, Field
 
 from harness.config import HarnessConfig, REPO_ROOT, load_config
 from harness.core.chat_agent import OperatorChatAgent
-from harness.core.chat_agent import OperatorChatAgent
+from harness.core.dossier import TargetDossierStore
 from harness.core.event_log import EventCategory, EventLogger
 from harness.core.memory import PlaybookMemoryStore
 from harness.core.onboarding import OnboardingOrchestrator
@@ -174,6 +174,7 @@ class HarnessRuntime:
             tools_root=self.runtime_dir,
             event_logger=self.event_logger,
         )
+        self.dossier = TargetDossierStore(self.logs_dir / "target_dossier.json")
         self.chat_agent = OperatorChatAgent(
             config=self.config,
             router=self.router,
@@ -182,6 +183,7 @@ class HarnessRuntime:
             event_logger=self.event_logger,
             on_ui_event=self.hub.broadcast,
             custom_executor=custom_executor,
+            dossier=self.dossier,
         )
         self.custom_executor = custom_executor
         self.missions: dict[str, MissionOrchestrator] = {}
@@ -488,6 +490,23 @@ def create_app(
     async def stop_chat_agent():
         rt.chat_agent.stop()
         return {"status": "STOPPING"}
+
+    # --- Incremental Target Findings & Dossier ---
+    @app.get("/api/findings")
+    async def get_findings_dossier():
+        return rt.dossier.build_snapshot(rt.missions)
+
+    @app.get("/api/findings/export")
+    async def export_findings_markdown():
+        md = rt.dossier.export_markdown(rt.missions)
+        return PlainTextResponse(md, media_type="text/markdown; charset=utf-8")
+
+    @app.post("/api/findings/clear")
+    async def clear_findings_dossier():
+        rt.dossier.clear()
+        snap = rt.dossier.build_snapshot(rt.missions)
+        await rt.hub.broadcast("dossier_updated", snap)
+        return snap
 
     @app.get("/api/architecture")
     async def get_architecture():
