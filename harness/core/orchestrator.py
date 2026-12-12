@@ -23,6 +23,7 @@ from harness.core.coverage import CoverageMatrix, classify_target_kind
 from harness.core.event_log import EventCategory, EventLogger
 from harness.core.gate import ApprovalGate
 from harness.core.learner import LearningRatchet
+from harness.core.markdown_brain import MarkdownBrain, format_tool_catalog_for_prompt
 from harness.core.memory import ContextCompiler, MissionStore, PlaybookMemoryStore
 from harness.core.planner import HypothesisPlanner, detect_command_type
 from harness.core.profile_library import ProfileLibrary
@@ -128,6 +129,7 @@ class MissionOrchestrator:
             on_alert=lambda level, payload: self._emit_ui("resource_alert", {"level": level, **payload}),
             event_logger=event_logger,
         )
+        self.brain = MarkdownBrain(program_md_path=config.paths.resolve_program_md())
         self.planner = HypothesisPlanner(
             self.store,
             self.adapters,
@@ -136,6 +138,7 @@ class MissionOrchestrator:
             offensive_mode=allowlist.offensive_mode,
             breadth_first_tries=config.mission.min_tries_per_area,
             check_tool_availability=custom_executor is None,
+            brain=self.brain,
         )
         self.learner = LearningRatchet(
             self.store,
@@ -579,7 +582,13 @@ class MissionOrchestrator:
 
         # Phase 0c: Multi-round iterative plan & tooling refinement BEFORE execution starts
         plan_rounds = max(1, int(getattr(self.config.mission, "planning_iterations", 3)))
-        refiner = BountyPlanRefiner(router=self.router)
+        refiner = BountyPlanRefiner(router=self.router, brain=self.brain)
+        tool_catalog_text = format_tool_catalog_for_prompt(
+            self.adapters,
+            target_kind=self.target_kind,
+            check_availability=self.planner.check_tool_availability,
+            max_tools=45,
+        )
 
         async def _on_plan_round(rec: PlanIterationRecord) -> None:
             await self._set_activity(
@@ -599,6 +608,8 @@ class MissionOrchestrator:
             bounty_ctx=bounty_ctx,
             existing_profile=existing_vault_prof,
             available_tools=set(self.adapters.list_tools()),
+            tool_catalog_text=tool_catalog_text,
+            workflow=self.command_type,
             profile_id=self.profile_id,
             mission_dir=self.mission_dir,
             rounds=plan_rounds,
@@ -812,6 +823,50 @@ class MissionOrchestrator:
             )
         return sections
 
+    def _bounty_goal_summary(self) -> str:
+        """Compact North Star summary reminding the AI agent of financial bounty criteria & rules."""
+        ctx = self.bounty_context
+        if ctx is None or not ctx.has_bounty_rules:
+            return (
+                f"Target: {self.target}. Objective: discover and deterministically verify high-impact "
+                "security vulnerabilities by chaining discoveries across all accessible tools and secondary harnesses."
+            )
+        parts = [
+            f"Bounty Program: {ctx.bounty_id or 'Attached Brief'} — {ctx.program_name or self.target}",
+            f"Financial Reward Range: {ctx.reward_summary or 'See qualifying tiers'}",
+        ]
+        if ctx.qualifying_findings:
+            parts.append("Qualifying Vulnerability Categories (END GOAL): " + "; ".join(ctx.qualifying_findings[:8]))
+        if ctx.test_accounts:
+            parts.append(f"Operator-Provided Test Accounts: {len(ctx.test_accounts)} available — leverage for authenticated BOLA/IDOR/privilege checks.")
+        if ctx.must_not_do:
+            parts.append("STRICT Must-Not-Do Guardrails: " + "; ".join(ctx.must_not_do[:6]))
+        return "\n".join(parts)
+
+    def _chainable_discoveries(self, limit: int = 15) -> list[str]:
+        """Collect previous findings, endpoints, params, and assets to chain follow-up checks onto."""
+        items: list[str] = []
+        for f in self.store.list_findings(self.mission_id)[-6:]:
+            items.append(
+                f"VERIFIED [{f.get('severity')}] {f.get('title')} on {f.get('affected_asset')} ({f.get('verifier_type')})"
+            )
+        for a in self.store.list_assets(self.mission_id)[-12:]:
+            atype = str(a.get("type") or "asset")
+            ident = str(a.get("identifier") or "")
+            if ident:
+                items.append(f"{atype}: {ident}")
+        if self.target_profile is not None:
+            pdata = getattr(self.target_profile, "data", None) or {}
+            for ep in (pdata.get("endpoints") or [])[:6]:
+                s = f"endpoint: {ep}"
+                if s not in items:
+                    items.append(s)
+            for t in (pdata.get("tech_stack") or [])[:6]:
+                s = f"tech: {t}"
+                if s not in items:
+                    items.append(s)
+        return items[:limit]
+
     async def _escalate_wave(self, *, reason: str) -> list[int]:
         """Adaptive wave: synthesize the next hypothesis batch from everything learned so far."""
         self.current_wave += 1
@@ -830,6 +885,9 @@ class MissionOrchestrator:
             profile_summary=self.target_profile.to_prompt_summary() if self.target_profile is not None else "",
             ledger_tail=self.ledger.top_keeps(5),
             undercovered_layers=under,
+            bounty_goal_summary=self._bounty_goal_summary(),
+            prior_findings=self.store.list_findings(self.mission_id)[-8:],
+            target_kind=self.target_kind,
             min_tries_per_area=self.config.mission.min_tries_per_area,
             max_tier=self.config.mission.max_technique_tiers,
         )
@@ -946,6 +1004,10 @@ class MissionOrchestrator:
                 target=self.target,
                 compiled_context=compiled_ctx,
                 steering_hints=self._steering_hints,
+                bounty_goal_summary=self._bounty_goal_summary(),
+                chainable_discoveries=self._chainable_discoveries(),
+                workflow=self.command_type,
+                target_kind=self.target_kind,
             )
 
             # 4. CHECK MODE & APPROVAL GATE
@@ -1089,6 +1151,33 @@ class MissionOrchestrator:
                 result=result,
                 eval_rep=eval_rep,
             )
+            # Finding-to-finding chaining: when a KEEP try yields fresh discoveries or findings,
+            # let the LLM chain targeted follow-up hypotheses toward a bounty-qualifying finding.
+            if eval_rep.ratchet_decision.value == "KEEP":
+                fresh_leads: list[str] = []
+                for vf in verified:
+                    fresh_leads.append(f"VERIFIED [{vf.severity.value}] {vf.title} on {vf.affected_asset}")
+                for cf in (result.candidate_findings or [])[:4]:
+                    if isinstance(cf, dict):
+                        fresh_leads.append(f"CANDIDATE: {cf.get('title') or cf.get('evidence') or str(cf)[:120]}")
+                for ep in (result.discovered_endpoints or [])[:5]:
+                    fresh_leads.append(f"ENDPOINT: {ep}")
+                for prm in (result.discovered_params or [])[:4]:
+                    fresh_leads.append(f"PARAM: {prm}")
+                if fresh_leads:
+                    chained_ids = await self.planner.synthesize_chaining_followups(
+                        self.mission_id,
+                        target=self.target,
+                        source_tool=action.tool,
+                        discoveries=fresh_leads,
+                        bounty_goal_summary=self._bounty_goal_summary(),
+                        target_kind=self.target_kind,
+                    )
+                    if chained_ids:
+                        await self._emit_ui(
+                            "finding_chain_synthesized",
+                            {"source_tool": action.tool, "hypothesis_ids": chained_ids, "leads": fresh_leads[:6]},
+                        )
             if self.profile_library is not None:
                 inc_ports: list[dict[str, Any]] = []
                 inc_stack: list[str] = []
