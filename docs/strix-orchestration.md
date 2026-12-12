@@ -18,7 +18,7 @@ plane around a detached scan; the planner interleaves control calls across
 iterations of the deep-iterative loop:
 
 ```
-strixctl start <target>    # precheck + spawn detached: strix -n -t <url> -r <id> ...
+strixctl start <target>    # precheck + spawn detached: strix -n -t <url> --scan-mode ... (no -r: real strix maps -r to --resume and rejects it with -t)
 strixctl status <target>   # liveness + wall-clock cap (kills process group past cap)
 strixctl collect <target>  # ingest strix_runs/** JSON -> candidate_findings
 strixctl stop <target>     # kill process group, mark stopped
@@ -93,3 +93,8 @@ as the real caps, not `--max-budget`.
   otherwise the lane self-disables via `strix_skipped`.
 - Findings whose PoC lives only as a Strix-internal reference (no inline text)
   are kept as raw signals, not TIER_A.
+- pid/pgid are validated via `/proc` liveness but a harness restart long after
+  a scan died could theoretically see pid reuse; the wall-clock cap bounds the
+  damage of a misread liveness to one status poll.
+- Exit-code disambiguation: Strix and argparse both exit 2; exit 2 under 30 s
+  without `strix_runs` artifacts is classified `failed`, never `completed`.

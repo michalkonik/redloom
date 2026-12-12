@@ -25,6 +25,12 @@ cat > "$RUNDIR/strix_runs/fake/findings.json" <<'JSON'
  {"title":"IDOR on /api/orders/{id}","severity":"high","url":"http://nowhere.invalid/api/orders/1",
   "description":"Second identity read the foreign order object by enumerating numeric ids; full PII disclosed.",
   "poc":"GET /api/orders/42 HTTP/1.1\\r\\nHost: nowhere.invalid\\r\\nAuthorization: Bearer userB"},
+ {"title":"Cross-domain decoy","severity":"high","url":"http://notnowhere.invalid/api",
+  "description":"Host contains the origin label as substring but is a different domain entirely.",
+  "poc":"GET /api HTTP/1.1\\r\\nHost: notnowhere.invalid"},
+ {"title":"Schemeless decoy","severity":"high","url":"evil.com/y",
+  "description":"Scheme-less external asset that must not pass the same-origin filter either.",
+  "poc":"GET /y HTTP/1.1\\r\\nHost: evil.com"},
  {"title":"Banner disclosure","severity":"info","url":"http://nowhere.invalid/",
   "description":"Server header leaked a version."}
 ]}
@@ -88,15 +94,50 @@ def test_start_status_collect_lifecycle(tmp_path: Path) -> None:
     assert base == "http://127.0.0.1:8080/v1" and llm.startswith("openai/") and key == "dummy"
     col = _ctl("collect", ORIGIN, "--state-dir", st["dir"], env=st["env"])
     cands = col["candidate_findings"]
-    assert len(cands) == 1  # only the PoC-backed high finding
+    assert len(cands) == 1  # only the PoC-backed high finding ON the scanned origin
+    # scope filter: substring-trap host and schemeless external host are raw-only
+    raw_assets = {r["affected_asset"] for r in col["signals"]["strix_raw_sample"]}
+    assert "http://notnowhere.invalid/api" in raw_assets and "evil.com/y" in raw_assets
+    assert all("notnowhere" not in c["affected_asset"] and "evil.com" not in c["affected_asset"] for c in cands)
     c = cands[0]
     assert c["verifier_type"] == "strix_poc_validated" and c["severity"] == "HIGH"
     assert c["affected_asset"].startswith(ORIGIN) and c["strix_run_id"]
     assert c["poc_reference"] and len(c["proof_summary"]) >= 40
     # info-severity raw finding is kept as a signal, never a TIER_A candidate
-    assert col["signals"]["strix_raw_findings"] == 2
+    assert col["signals"]["strix_raw_findings"] == 4
     raw_titles = {r["title"] for r in col["signals"]["strix_raw_sample"]}
     assert "Banner disclosure" in raw_titles
+
+
+def test_start_argv_matches_real_cli_contract(tmp_path: Path) -> None:
+    """Regression: real strix maps -r to --resume and rejects it with -t (argparse exit 2)."""
+    st = _state(tmp_path)
+    out = _ctl("start", ORIGIN, "--state-dir", st["dir"], env=st["env"])
+    argv = json.loads((Path(out["signals"]["run_dir"]) / "run.json").read_text())["cmd_argv"]
+    assert "-r" not in argv and "-t" in argv and "--resume" not in argv
+    assert argv[1:3] == ["-n", "-t"]
+
+
+def test_early_exit2_without_artifacts_is_failed(tmp_path: Path) -> None:
+    """argparse usage errors also exit 2 — without artifacts and <30s they must not read as completed."""
+    p = tmp_path / "strix"
+    p.write_text("#!/bin/bash\nexit 2\n", encoding="utf-8")
+    p.chmod(0o755)
+    env = {"BH_STRIX_BIN": str(p), "LLM_API_BASE": "", "STRIX_LLM": "", "LLM_API_KEY": ""}
+    out = _ctl("start", ORIGIN, "--state-dir", str(tmp_path / "s"), env=env)
+    _ctl("stop", ORIGIN, "--state-dir", str(tmp_path / "s"), env=env)  # stop is already_done-safe; forces refresh
+    fin = _ctl("status", ORIGIN, "--state-dir", str(tmp_path / "s"), env=env)
+    assert fin["signals"]["strix_status"] == "failed" and fin["signals"]["exit_code"] == 2
+
+
+def test_stop_after_completion_keeps_collectible(tmp_path: Path) -> None:
+    st = _state(tmp_path, sleep="2")
+    out = _ctl("start", ORIGIN, "--state-dir", st["dir"], env=st["env"])
+    _wait_status((ORIGIN,), "completed", st)  # poll first, as the planner loop does
+    stop = _ctl("stop", ORIGIN, "--state-dir", st["dir"], env=st["env"])
+    assert stop["signals"]["already_done"] is True and stop["signals"]["strix_status"] == "completed"
+    col = _ctl("collect", ORIGIN, "--state-dir", st["dir"], env=st["env"])
+    assert len(col["candidate_findings"]) == 1  # stop never destroyed ingestability
 
 
 def test_stop_kills_run(tmp_path: Path) -> None:

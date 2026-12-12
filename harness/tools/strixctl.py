@@ -145,6 +145,14 @@ def _read_exit_code(run_dir: Path) -> int | None:
     return None
 
 
+def _has_artifacts(run_dir: Path) -> bool:
+    base = run_dir / "strix_runs"
+    try:
+        return base.exists() and any(base.rglob("*.json"))
+    except OSError:
+        return False
+
+
 def _effective_status(run_dir: Path, state: dict[str, Any]) -> tuple[str, dict[str, Any]]:
     """running|completed|failed|stopped|timeout — refreshing run.json from disk truth."""
     status = str(state.get("status", "unknown"))
@@ -154,7 +162,16 @@ def _effective_status(run_dir: Path, state: dict[str, Any]) -> tuple[str, dict[s
     pid = int(state.get("pid") or 0)
     if exit_code is not None:
         state["exit_code"] = exit_code
-        state["status"] = "completed" if exit_code in (0, 2) else "failed"
+        elapsed = time.time() - float(state.get("started", time.time()))
+        # Strix exits 2 for "findings" but ALSO argparse usage errors exit 2: an early exit
+        # 2 with no run artifacts is a startup failure, not a successful scan.
+        if exit_code == 2 and elapsed < 30 and not _has_artifacts(run_dir):
+            state["status"] = "failed"
+            state["failure_note"] = "exit 2 before 30s with no strix_runs artifacts (argparse/startup error, not findings)"
+        elif exit_code in (0, 2):
+            state["status"] = "completed"
+        else:
+            state["status"] = "failed"
         status = state["status"]
         _save_run(run_dir, state)
     elif pid and not _pid_alive(pid):
@@ -216,7 +233,7 @@ def _collect_findings(run_dir: Path, origin: str, run_id: str) -> tuple[list[dic
             if f.stat().st_size > 2_000_000:
                 continue
             blob = json.loads(f.read_text(encoding="utf-8", errors="replace"))
-        except OSError:
+        except (OSError, ValueError):  # ValueError covers JSONDecodeError: partial files from killed runs
             continue
         for fd in _iter_finding_dicts(blob):
             title = str(_pick(fd, TITLE_KEYS) or "").strip()[:300]
@@ -242,11 +259,25 @@ def _collect_findings(run_dir: Path, origin: str, run_id: str) -> tuple[list[dic
                     "poc_reference": poc,
                     "proof_summary": desc,
                 })
-    origin_host = urlparse(origin).netloc
-    candidates = [c for c in candidates if origin_host.split(".")[0] in urlparse(
-        c["affected_asset"] if "://" in c["affected_asset"] else "https://" + c["affected_asset"]
-    ).netloc or not urlparse(c["affected_asset"]).netloc][:25]
+    origin_host = urlparse(origin).netloc.lower()
+    candidates = [c for c in candidates if _in_scope(c["affected_asset"], origin_host)][:25]
     return candidates, raw[:50], scanned
+
+
+def _in_scope(url: str, origin_host: str) -> bool:
+    """Exact host or subdomain of the scanned origin only (untrusted external JSON).
+
+    Hostname-suffix semantics: notexample.com must NOT pass for example.com, and a
+    scheme-less 'evil.com/x' is parsed as a host, not silently treated as same-origin.
+    """
+    raw = (url or "").strip()
+    if not raw:
+        return False
+    u = raw if "://" in raw else "https://" + raw
+    host = urlparse(u).netloc.lower().rsplit("@", 1)[-1].split(":")[0]
+    if not host:
+        return False
+    return host == origin_host or host.endswith("." + origin_host)
 
 
 # ------------------------------------------------------------------ subcommands
@@ -271,10 +302,12 @@ def cmd_start(target: str, a: argparse.Namespace) -> int:
             _emit([], [], [], [], {"strix_already_running": st.get("run_id"),
                                    "run_dir": str(prev), "elapsed_s": round(time.time() - float(st.get("started", time.time())))})
             return 0
-    run_id = time.strftime("%Y%m%d-%H%M%S")
+    run_id = f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"  # pid avoids same-second dir reuse
     run_dir = odir / f"run-{run_id}"
     run_dir.mkdir(parents=True, exist_ok=True)
-    argv = [strix_bin, "-n", "-t", target, "-r", run_id, "--scan-mode", a.scan_mode,
+    # NOTE: no `-r` here — real strix maps -r to --resume and hard-errors when combined
+    # with -t ("Cannot combine --resume with --target"); fresh scans take no run name.
+    argv = [strix_bin, "-n", "-t", target, "--scan-mode", a.scan_mode,
             "--max-turns", str(a.max_turns)]
     if a.max_budget > 0:
         argv += ["--max-budget", str(a.max_budget)]
@@ -328,7 +361,7 @@ def _report_status(target: str, a: argparse.Namespace, *, ingest: bool) -> int:
                                "elapsed_s": round(time.time() - float(state.get("started", time.time()))),
                                "exit_code": state.get("exit_code")}
     candidates: list[dict] = []
-    if ingest and status in ("completed", "timeout"):
+    if ingest and status in ("completed", "timeout", "stopped"):
         candidates, raw, scanned = _collect_findings(run_dir, origin, str(state.get("run_id")))
         signals.update({"strix_collected": len(candidates), "strix_raw_findings": len(raw),
                         "strix_files_scanned": scanned, "strix_raw_sample": raw[:5]})
@@ -346,8 +379,10 @@ def cmd_stop(target: str, a: argparse.Namespace) -> int:
         _emit([], [], [], [], {"strix_status": "no_run"})
         return 0
     state = _load_run(run_dir)
-    if state.get("status") != "running":
-        _emit([], [], [], [], {"strix_status": state.get("status", "unknown"), "already_done": True})
+    status, state = _effective_status(run_dir, state)  # refresh from disk truth first:
+    # a finished-but-unpolled run must not be relabelled "stopped" (collect would lose it)
+    if status != "running":
+        _emit([], [], [], [], {"strix_status": status, "already_done": True})
         return 0
     _kill_group(state)
     state["status"] = "stopped"
