@@ -19,7 +19,24 @@
     },
     "non_destructive_only": {
       "type": "boolean",
-      "const": true
+      "default": true,
+      "description": "false is only valid together with allow_destructive=true and a recorded written_authorization_ref (full-spectrum offensive mode)."
+    },
+    "offensive_mode": {
+      "type": "string",
+      "enum": ["posture", "aggressive", "full-spectrum"],
+      "default": "posture",
+      "description": "Operator-selected capability posture: posture = passive third-party checks; aggressive = active probing of allowlisted third-party platforms; full-spectrum = aggressive + operator-authorized destructive actions."
+    },
+    "allow_active_third_party": {
+      "type": ["boolean", "null"],
+      "default": null,
+      "description": "Optional override of the third-party active-probing flag derived from offensive_mode. Honored only when written_authorization_ref is recorded."
+    },
+    "allow_destructive": {
+      "type": ["boolean", "null"],
+      "default": null,
+      "description": "Optional override of the destructive flag derived from offensive_mode. true requires written_authorization_ref."
     },
     "cidrs": {
       "type": "array",
@@ -76,6 +93,18 @@
         "required": ["written_authorization_ref"],
         "properties": {
           "written_authorization_ref": { "type": "string", "minLength": 3 }
+        }
+      }
+    },
+    {
+      "if": {
+        "properties": { "non_destructive_only": { "const": false } }
+      },
+      "then": {
+        "required": ["written_authorization_ref", "allow_destructive"],
+        "properties": {
+          "written_authorization_ref": { "type": "string", "minLength": 3 },
+          "allow_destructive": { "const": true }
         }
       }
     }

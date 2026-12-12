@@ -30,6 +30,30 @@ class MissionStatus(str, Enum):
     FAILED = "FAILED"
 
 
+class OffensiveMode(str, Enum):
+    """Operator-selected offensive posture for a mission (see program.md Section 2.6).
+
+    - posture:     legacy conservative default. Passive/local checks only against third-party
+                   platforms; destructive CLI patterns always blocked.
+    - aggressive:  active scanning/fuzzing/brute-force/exploitation of any explicitly
+                   allowlisted target, including third-party platforms. Still non-destructive.
+    - full-spectrum: aggressive + operator-authorized destructive actions (requires a
+                   recorded written_authorization_ref).
+    """
+
+    POSTURE = "posture"
+    AGGRESSIVE = "aggressive"
+    FULL_SPECTRUM = "full-spectrum"
+
+
+# Derived policy flags per offensive mode: (allow_active_third_party, allow_destructive).
+OFFENSIVE_MODE_POLICY: dict[str, tuple[bool, bool]] = {
+    OffensiveMode.POSTURE.value: (False, False),
+    OffensiveMode.AGGRESSIVE.value: (True, False),
+    OffensiveMode.FULL_SPECTRUM.value: (True, True),
+}
+
+
 class HypothesisStatus(str, Enum):
     PENDING = "PENDING"
     ACTIVE = "ACTIVE"
@@ -104,6 +128,22 @@ class Allowlist(BaseModel):
     excluded_hosts: list[str] = Field(default_factory=list)
     max_rps: float = 5.0
     allow_intrusive: bool = True
+    # --- Offensive capability policy (operator-controlled, see program.md Section 2.6) ---
+    offensive_mode: str = OffensiveMode.POSTURE.value
+    # Direct overrides (default None = derive from offensive_mode). ScopeGuard re-validates
+    # every loosened flag against the recorded written_authorization_ref.
+    allow_active_third_party: bool | None = None
+    allow_destructive: bool | None = None
+
+    @property
+    def effective_allow_active_third_party(self) -> bool:
+        mode_third_party, _ = OFFENSIVE_MODE_POLICY.get(self.offensive_mode, (False, False))
+        return bool(mode_third_party if self.allow_active_third_party is None else self.allow_active_third_party)
+
+    @property
+    def effective_allow_destructive(self) -> bool:
+        _, mode_destructive = OFFENSIVE_MODE_POLICY.get(self.offensive_mode, (False, False))
+        return bool(mode_destructive if self.allow_destructive is None else self.allow_destructive)
 
 
 class PlannedAction(BaseModel):

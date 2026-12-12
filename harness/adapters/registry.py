@@ -1,6 +1,13 @@
-"""Registry mapping every Section 7 tool name and alias to its ToolAdapter."""
+"""Registry mapping every Section 7 tool name and alias to its ToolAdapter.
+
+With `auto_discover=True` the registry additionally registers every known security binary
+installed on the host (PATH + ~/.tools) as a GenericCliAdapter, so the planners can always
+use all relevant tools accessible on this machine — not just the curated default set.
+"""
 
 from __future__ import annotations
+
+from pathlib import Path
 
 from harness.adapters.base import GenericCliAdapter, ToolAdapter
 from harness.adapters.code_and_host import (
@@ -20,9 +27,17 @@ from harness.models import RiskLevel
 
 
 class AdapterRegistry:
-    def __init__(self) -> None:
+    def __init__(self, *, auto_discover: bool = False, tools_root: Path | str | None = None) -> None:
         self._adapters: dict[str, ToolAdapter] = {}
         self._register_defaults()
+        if auto_discover:
+            from harness.core.tool_discovery import register_discovered_tools
+
+            self.discovered_tools: list[str] = register_discovered_tools(
+                self, Path(tools_root).expanduser() if tools_root else Path("~/.tools")
+            )
+        else:
+            self.discovered_tools = []
 
     def register(self, adapter: ToolAdapter) -> None:
         self._adapters[adapter.name.lower()] = adapter

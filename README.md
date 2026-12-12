@@ -23,17 +23,17 @@ flowchart LR
 ## Core Capabilities
 
 1. **AI-Orchestrated First-Run Setup (`harness setup` / UI Setup Wizard):**
-   - Diagnoses a new host machine (OS, CPU, RAM, disk, GPUs, WiFi monitor mode, Docker/Kali availability, local LLM servers, and all 39 Section 7 tools).
+   - Diagnoses a new host machine (OS, CPU, RAM, disk, GPUs, WiFi monitor mode, Docker/Kali availability, local LLM servers, and all 39 Section 7 tools — plus every additional security binary auto-discovered on the host).
    - Uses the operator-provided AI model at step 0 to build a host-calibrated setup plan, calibrate `config.yaml` RAM watermarks, install missing tools, and troubleshoot failures interactively.
 2. **Professional Event Log & Startup Config Diagnostics (`events.jsonl`):**
    - Records all significant lifecycle events, warnings, errors, and critical failures (local LLM timeouts, context overflows, refusal fallbacks, host RAM pressure/OOM pauses, tool crashes, scope blocks).
    - On every new start, automatically inspects the previous run for critical errors or unclean shutdowns and proposes concrete `config.yaml` changes (applied safely with automatic timestamped backups).
 3. **Localhost Chat UI & 3-Mode Autonomy Slider (`harness serve`):**
    - Strictly bound to `127.0.0.1:8787` (non-loopback binds are refused in code).
-   - Switch live between **`interactive`** (component-gated approval), **`semi-autonomous`** (risk-gated; parks intrusive actions while advancing safe hypotheses), and **`autonomous`** (unattended multi-hour loop bounded by `scope-guard`).
+   - Switch live between **`interactive`** (component-gated approval), **`semi-autonomous`** (risk-gated; parks intrusive actions while advancing safe hypotheses), and **`autonomous`** (unattended multi-hour loop bounded by `scope-guard`) — plus an **Offensive mode** selector (`posture` / `aggressive` / `full-spectrum`) that pre-authorizes active probing of allowlisted third-party apps/devices and, in full-spectrum, operator-approved destructive actions.
    - Live side panels for per-role `llama-swap` model assignment, Hypotheses queue, Try Ledger stream, Verified Findings, Event Log, and Host/Context RAM health.
 4. **Hard Code-Enforced Security Boundary (`ScopeGuard` + `AuditLogger`):**
-   - Blocks out-of-scope IPv4/IPv6/CIDRs, domains, URLs, SSIDs, local paths, destructive CLI flags, and active probing of third-party platforms before any binary runs.
+   - Blocks out-of-scope IPv4/IPv6/CIDRs, domains, URLs, SSIDs, local paths, and destructive CLI flags before any binary runs; active third-party platform probing follows the operator's [Offensive Capability Mode](program.md#26-offensive-capability-mode-operator-controlled) (`posture` / `aggressive` / `full-spectrum`).
    - Hash-chained append-only `audit.jsonl` per mission.
 5. **Dual-Proof Standard & Keep/Discard Learning Ratchet:**
    - Deterministic Tier A (PoC) and Tier B (Verified Exposure) verifiers — zero LLM self-grading.

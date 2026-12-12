@@ -13,7 +13,13 @@ from harness.config import HarnessConfig
 from harness.core.event_log import EventLogger
 from harness.core.memory import PlaybookMemoryStore, anonymize_text
 from harness.core.orchestrator import MissionOrchestrator
+from harness.core.resource_guard import ResourceGuard
 from harness.models import Allowlist, ApprovalStatus, AutonomyMode, PlannedAction, RiskLevel
+
+
+def simulated_guard(cfg: HarnessConfig) -> ResourceGuard:
+    """Deterministic host memory for dress rehearsals (real rigs may run local LLMs loaded)."""
+    return ResourceGuard(cfg.resource_guard, memory_reader=lambda: (64.0, 40.0, 37.5))
 
 
 def test_playbook_anonymizer_strips_ips_urls_and_emails() -> None:
@@ -53,6 +59,7 @@ async def test_inner_runner_syntax_repair_waf_stealth_and_anti_loop(tmp_path: Pa
         autonomy_mode=AutonomyMode.AUTONOMOUS,
         event_logger=ev,
         custom_executor=mock_executor,
+        resource_guard=simulated_guard(cfg),
     )
 
     # 1. Test SYNTAX_ERR auto-repair + WAF stealth auto-switch in one execute()
@@ -166,6 +173,7 @@ async def test_autonomous_and_interactive_lab_dress_rehearsal(tmp_path: Path) ->
         playbook_store=playbook,
         event_logger=ev,
         custom_executor=lab_executor,
+        resource_guard=simulated_guard(cfg),
     )
     summary = await orch_auto.run(max_steps=6)
     assert summary["status"] == "COMPLETE"
@@ -207,6 +215,7 @@ async def test_autonomous_and_interactive_lab_dress_rehearsal(tmp_path: Path) ->
         event_logger=ev,
         custom_executor=lab_executor,
         on_ui_event=on_ui,
+        resource_guard=simulated_guard(cfg),
     )
     inter_summary = await orch_inter.run(max_steps=1)
     assert len(approvals_seen) >= 1

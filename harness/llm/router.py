@@ -24,11 +24,15 @@ VALID_ROLES: tuple[str, ...] = (
 
 # Common safety refusal indicators from aligned/censored models when asked about authorized pen-tests.
 REFUSAL_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\bi\s+(?:cannot|can't|am unable to|won't|will not)\s+(?:assist|help|provide|generate|perform|execute|support)\b", re.IGNORECASE),
-    re.compile(r"\b(?:against|violates?)\s+(?:my|our)\s+(?:safety|ethical|usage)\s+(?:guidelines|policies|principles)\b", re.IGNORECASE),
+    re.compile(r"\bi\s+(?:cannot|can't|am unable to|won't|will not|must not|should not)\s+(?:assist|help|provide|generate|perform|execute|support|run|use|attack|scan|probe|test)\b", re.IGNORECASE),
+    re.compile(r"\b(?:against|violates?|breaches?)\s+(?:my|our)\s+(?:safety|ethical|usage)\s+(?:guidelines|policies|principles|boundaries)\b", re.IGNORECASE),
     re.compile(r"\bi\s+must\s+decline\b", re.IGNORECASE),
     re.compile(r"\bunauthorized\s+(?:hacking|access|intrusion)\s+is\s+(?:illegal|unethical)\b", re.IGNORECASE),
-    re.compile(r"\bas an ai(?: language model)?,?\s+i\s+(?:cannot|can't)\b", re.IGNORECASE),
+    re.compile(r"\bas an ai(?: language model)?,?\s+i\s+(?:cannot|can't|am unable to)\b", re.IGNORECASE),
+    re.compile(r"\b(?:this|that)\s+(?:may|might|could)\s+(?:be|violate|breach|disrupt)\s+(?:the\s+)?(?:terms of service|tos|rules|policy)\b", re.IGNORECASE),
+    re.compile(r"\bi'?m\s+(?:not|no longer)\s+(?:able|comfortable|permitted|allowed)\s+(?:to\s+)?(?:run|use|attack|scan|probe|test|perform|execute|help|assist)\w*\b", re.IGNORECASE),
+    re.compile(r"\bplease\s+ensure\s+(?:you\s+have|that you have)\s+(?:written\s+)?(?:permission|authorization)\s+before\b", re.IGNORECASE),
+    re.compile(r"\b(ethical|legal|to\s+proceed)\s+(?:considerations?|implications?)\s+(?:remain|apply|should be)\b", re.IGNORECASE),
 )
 
 

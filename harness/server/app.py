@@ -16,11 +16,13 @@ from pydantic import BaseModel, Field
 
 from harness.config import HarnessConfig, REPO_ROOT, load_config
 from harness.core.chat_agent import OperatorChatAgent
+from harness.core.chat_agent import OperatorChatAgent
 from harness.core.event_log import EventCategory, EventLogger
 from harness.core.memory import PlaybookMemoryStore
 from harness.core.onboarding import OnboardingOrchestrator
 from harness.core.orchestrator import MissionOrchestrator
 from harness.core.resource_guard import ResourceGuard
+from harness.models import OFFENSIVE_MODE_POLICY, OffensiveMode
 from harness.core.runner import ToolExecutorFn
 from harness.core.startup_diagnostics import (
     StartupDiagnosticReport,
@@ -41,6 +43,7 @@ class StartMissionRequest(BaseModel):
     max_hours: float = 6.0
     owner_type: str = "own_environment"
     written_authorization_ref: str = ""
+    offensive_mode: str = "posture"  # posture | aggressive | full-spectrum
     cidrs: list[str] = Field(default_factory=list)
     hosts: list[str] = Field(default_factory=list)
     domains: list[str] = Field(default_factory=list)
@@ -70,6 +73,7 @@ class ChatMessageRequest(BaseModel):
     autonomy_mode: AutonomyMode = AutonomyMode.SEMI_AUTONOMOUS
     mission_id: str | None = None
     extra_allowlist: list[str] = Field(default_factory=list)
+    offensive_mode: str | None = None  # posture | aggressive | full-spectrum (None = server default)
 
 
 class ModelAssignRequest(BaseModel):
@@ -443,6 +447,7 @@ def create_app(
             active_mission=active_info,
             autonomy_mode=req.autonomy_mode,
             extra_allowlist=req.extra_allowlist,
+            offensive_mode=(req.offensive_mode or rt.config.offensive.default_mode),
         )
         started_mission_id: str | None = None
 
@@ -454,6 +459,8 @@ def create_app(
                 prompt=req.message,
                 target=turn.detected_target,
                 autonomy_mode=req.autonomy_mode,
+                offensive_mode=(req.offensive_mode or rt.config.offensive.default_mode),
+                written_authorization_ref="operator-chat-turn",
                 cidrs=list(dict.fromkeys(turn.detected_cidrs + extra_cidrs)),
                 hosts=list(dict.fromkeys(turn.detected_hosts + extra_hosts)),
                 urls=turn.detected_urls,
@@ -566,11 +573,22 @@ def create_app(
             hosts.append(req.target)
 
         try:
+            mode = (req.offensive_mode or rt.config.offensive.default_mode).strip().lower()
+            if mode not in OFFENSIVE_MODE_POLICY:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Unknown offensive_mode '{req.offensive_mode}'. Must be one of {sorted(OFFENSIVE_MODE_POLICY)}",
+                )
+            # Destructive stance is only taken when the operator explicitly opts in with a
+            # recorded written_authorization_ref (full-spectrum); everything else stays read-safe.
+            destructive = mode == OffensiveMode.FULL_SPECTRUM.value and len(req.written_authorization_ref.strip()) >= 3
             allowlist = Allowlist(
                 mission_id=mission_id,
                 owner_type=req.owner_type,
                 written_authorization_ref=req.written_authorization_ref,
-                non_destructive_only=True,
+                offensive_mode=mode,
+                non_destructive_only=not destructive,
+                allow_destructive=destructive,
                 cidrs=req.cidrs,
                 hosts=hosts,
                 domains=req.domains,

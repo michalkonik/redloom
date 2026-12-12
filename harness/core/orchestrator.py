@@ -70,7 +70,10 @@ class MissionOrchestrator:
         self.audit = AuditLogger(self.mission_dir / "audit.jsonl")
         self.scope_guard = ScopeGuard(allowlist, self.audit, event_logger=event_logger)
         self.evidence_store = EvidenceStore(self.mission_dir / "artifacts")
-        self.adapters = AdapterRegistry()
+        self.adapters = AdapterRegistry(
+            auto_discover=bool(getattr(config.offensive, "auto_discover_installed_tools", True)),
+            tools_root=config.paths.resolve_tools_root(),
+        )
         self.router = router
         self.playbook_store = playbook_store
         self.verifier = DeterministicVerifier()
@@ -101,6 +104,7 @@ class MissionOrchestrator:
             self.adapters,
             playbook_store=playbook_store,
             router=router,
+            offensive_mode=allowlist.offensive_mode,
         )
         self.learner = LearningRatchet(
             self.store,

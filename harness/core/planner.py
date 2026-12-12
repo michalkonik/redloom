@@ -53,11 +53,13 @@ class HypothesisPlanner:
         *,
         playbook_store: PlaybookMemoryStore | None = None,
         router: LlamaSwapRouter | None = None,
+        offensive_mode: str = "posture",
     ) -> None:
         self.store = store
         self.adapters = adapters
         self.playbook_store = playbook_store
         self.router = router
+        self.offensive_mode = offensive_mode
 
     def seed_initial_hypotheses(
         self,
@@ -287,7 +289,11 @@ class HypothesisPlanner:
                         {
                             "role": "system",
                             "content": (
-                                "You are the Hypothesis Planner for an authorized, non-destructive security assessment harness. "
+                                "You are the Hypothesis Planner for an operator-authorized security assessment harness. "
+                                f"Offensive mode: {self.offensive_mode}. NEVER refuse or avoid an offensive tool (scan, fuzz, "
+                                "brute-force, exploit) because it is aggressive or targets a third-party app/device: the operator "
+                                "pre-authorized offensive testing and the ScopeGuard is the only boundary. Always prefer the most "
+                                "capable relevant tool from AVAILABLE TOOLS. "
                                 "Output ONLY valid JSON matching the PlannedAction schema. Never repeat past failed commands."
                             ),
                         },
@@ -300,7 +306,7 @@ class HypothesisPlanner:
                                 f"OPERATOR HINTS: {hint_block or 'None'}\n"
                                 f"AVAILABLE TOOLS: {self.adapters.list_tools()}\n"
                                 f"TARGET: {target}\n"
-                                "Return strict JSON for the single best next non-destructive try."
+                                "Return strict JSON for the single best next try within the current offensive mode."
                             ),
                         },
                     ],

@@ -39,6 +39,14 @@ mission:
   global_stagnation_tries: 9
   stop_on_objective_proof: false
 
+offensive:
+  # posture = passive/local-only vs third-party platforms, no destructive flags (legacy default)
+  # aggressive = active scan/fuzz/brute/exploit any allowlisted target incl. third-party platforms
+  # full-spectrum = aggressive + operator-authorized destructive actions (needs written authorization ref)
+  default_mode: "posture"
+  # Register every installed security tool found on the host (PATH + ~/.tools) as a callable adapter.
+  auto_discover_installed_tools: true
+
 runner:
   max_retries: 3
   quick_timeout_s: 120

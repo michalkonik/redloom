@@ -8,6 +8,8 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, Field, field_validator
 
+from harness.models import OFFENSIVE_MODE_POLICY
+
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -95,6 +97,27 @@ class MissionConfig(BaseModel):
     stop_on_objective_proof: bool = False
 
 
+class OffensiveConfig(BaseModel):
+    """Operator-wide defaults for the offensive capability policy (program.md Section 2.6).
+
+    The harness itself never refuses an offensive tool: posture/aggressive/full-spectrum
+    only encode how far the operator pre-authorized active and destructive actions.
+    """
+
+    default_mode: str = "posture"  # posture | aggressive | full-spectrum
+    # When True the harness additionally registers every installed security tool it can
+    # discover on the host (PATH + ~/.tools) as a callable adapter for the planners.
+    auto_discover_installed_tools: bool = True
+
+    @field_validator("default_mode")
+    @classmethod
+    def _validate_mode(cls, v: str) -> str:
+        mode = v.strip().lower()
+        if mode not in OFFENSIVE_MODE_POLICY:
+            raise ValueError(f"offensive.default_mode must be one of {sorted(OFFENSIVE_MODE_POLICY)}, got '{v}'")
+        return mode
+
+
 class RunnerConfig(BaseModel):
     max_retries: int = 3
     quick_timeout_s: int = 120
@@ -126,6 +149,7 @@ class HarnessConfig(BaseModel):
     paths: PathsConfig = Field(default_factory=PathsConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)
     mission: MissionConfig = Field(default_factory=MissionConfig)
+    offensive: OffensiveConfig = Field(default_factory=OffensiveConfig)
     runner: RunnerConfig = Field(default_factory=RunnerConfig)
     resource_guard: ResourceGuardConfig = Field(default_factory=ResourceGuardConfig)
 

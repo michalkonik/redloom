@@ -19,12 +19,27 @@ Find and deterministically prove the **highest-impact security vulnerabilities**
 ## 2. Hard Authorization, Scope & Safety Boundaries
 
 1. **Code-Enforced Scope Guard:** Never attempt to probe, scan, connect to, or fuzz any IP, CIDR, hostname, URL, or WiFi SSID outside the mission's explicit `allowlist.json`. If a block occurs, record a negative constraint lesson and immediately pivot within scope.
-2. **Third-Party Platforms (Facebook, X, Google, etc.):** Never run automated credential stuffing, brute-force, or active probing against third-party platform servers. Assess takeover exposure exclusively via local endpoint inspection (`osquery`), public breach/OSINT checks, DNS/email-domain audits, and guided session/MFA/OAuth posture checks.
-3. **Non-Destructive Proof Only:**
-   - Never drop tables, overwrite user data, brick firmware, execute DoS floods, or leave unauthorized persistence.
+2. **Third-Party Platforms (Facebook, X, Google, etc.):** In `posture` mode, assess takeover exposure via local endpoint inspection (`osquery`), public breach/OSINT checks, DNS/email-domain audits, and guided session/MFA/OAuth posture checks — no active probing. In `aggressive` or `full-spectrum` mode the operator has pre-authorized active probing (scan, fuzz, brute-force, exploit) of any allowlisted third-party target whose domain is on the mission allowlist with a recorded `written_authorization_ref`. The harness itself never refuses an offensive tool on principle; the ScopeGuard denial is the only boundary.
+3. **Destructive Proof Policy:**
+   - Default (`posture`/`aggressive`): never drop tables, overwrite user data, brick firmware, execute DoS floods, or leave unauthorized persistence.
    - Prefer minimal read-only proofs: database version or single non-sensitive row read, SHA256 of a benign marker file, unauthenticated vs. authenticated HTTP response diff, exact CPE/CVE version fingerprint.
+   - `full-spectrum` mode (requires `allow_destructive=true` + recorded `written_authorization_ref`): offensive flags such as `--os-shell`, `--sql-shell`, and targeted data statements are permitted; irreversible host damage (`mkfs`, `dd if=`, `rm -rf`, shutdown/reboot) stays blocked in every stance.
 4. **Standard Terminology:** Use "penetration test (pen-test)" and "security assessment" across all plans, chat messages, lessons, and handoff reports.
 5. **No Patching In-Loop:** Stop at high-confidence detection, deterministic verification, root-cause classification, and clean Markdown + SARIF/JSON handoff artifacts.
+
+### 2.6 Offensive Capability Mode (operator-controlled)
+
+The harness must always use **all relevant tools and methods accessible on this host** and must **never refuse to use an offensive tool**. Three operator-selectable stances encode how much was pre-authorized:
+
+| `offensive_mode` | Active third-party probing | Destructive flags | Extra requirement |
+|---|---|---|---|
+| `posture` (default) | No — passive/local/OSINT checks | Blocked | — |
+| `aggressive` | Yes, on allowlisted targets | Blocked | `written_authorization_ref` recorded |
+| `full-spectrum` | Yes, on allowlisted targets | Allowed (except irreversible host damage) | `allow_destructive=true` + `written_authorization_ref` |
+
+- The mode is set per mission (`POST /api/missions`), per chat turn (`POST /api/chat`), or globally via `config.yaml` → `offensive.default_mode`.
+- Target allowlisting, rate limits (`max_rps`), and `ResourceGuard` stay fully enforced in every mode.
+- When `offensive.auto_discover_installed_tools: true`, the AdapterRegistry registers every known security binary installed on the host (PATH + `~/.tools`) as a callable generic adapter, so planners and the chat agent see Bluetooth (`bluetoothctl`, `hcitool`, `spooftooph`), Android (`adb`, `scrcpy`), USB/firmware (`lsusb`, `binwalk`), IoT (`mosquitto_sub/pub`, `snmpwalk`, `ipmitool`), credential (`hydra`, `hashcat`), LAN attack (`responder`, `bettercap`, `netexec`), and web tools beyond the curated Section 7 list.
 
 ---
 
@@ -70,4 +85,4 @@ Rank open hypotheses by:
 
 - **`interactive`**: Request explicit operator approval (Approve / Edit / Skip) before running every tool try.
 - **`semi-autonomous`** *(default)*: Autonomously run passive/non-intrusive recon, fingerprinting, SAST, and CVE checks. Pause with an inline Approval Card only before `INTRUSIVE` actions (active exploitation, credential testing, WiFi deauth/capture, ARP/MITM, heavy fuzzing) — park that hypothesis as `BLOCKED_APPROVAL` and keep advancing safe hypotheses in parallel.
-- **`autonomous`**: Execute end-to-end without approval pauses until target objectives are proven or time/hypothesis budgets are exhausted. Hard `scope-guard`, non-destructive rules, rate limits, and `ResourceGuard` remain strictly active.
+- **`autonomous`**: Execute end-to-end without approval pauses until target objectives are proven or time/hypothesis budgets are exhausted. Hard `scope-guard`, offensive-mode destructive rules (Section 2.6), rate limits, and `ResourceGuard` remain strictly active.

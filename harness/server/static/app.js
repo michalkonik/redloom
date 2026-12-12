@@ -1,5 +1,10 @@
 let currentMissionId = null;
 let currentMode = "semi-autonomous";
+let currentOffensiveMode = "posture";
+
+function setOffensiveMode(mode) {
+  currentOffensiveMode = mode || "posture";
+}
 let availableModels = [];
 let renderedTryIds = new Set();
 let renderedApprovalIds = new Set();
@@ -397,6 +402,7 @@ async function sendPromptOrSteer() {
         autonomy_mode: currentMode,
         mission_id: currentMissionId,
         extra_allowlist: extraAllow,
+        offensive_mode: currentOffensiveMode,
       }),
     });
     const data = await resp.json();
