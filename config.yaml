@@ -10,8 +10,8 @@ paths:
   tools_root: "~/.tools"
   missions_dir: "~/.tools/missions"
   playbook_memory_db: "~/.tools/playbook_memory.db"
-  profiles_repo_dir: "~/.tools/profiles-repo"
-  profiles_repo_url: "git@github.com:michalkonik/bounties-hunter-profiles.git"
+  profiles_repo_dir: "~/.tools/bounties-hunter-vault"
+  profiles_repo_url: "git@github.com:michalkonik/bounties-hunter-vault.git"
   profiles_auto_sync: true
   program_md: "program.md"
   kali_image: "cybersec-kali"

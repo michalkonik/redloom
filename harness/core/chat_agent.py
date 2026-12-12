@@ -28,6 +28,7 @@ from typing import Any, Awaitable, Callable
 
 from harness.adapters.registry import AdapterRegistry
 from harness.config import HarnessConfig
+from harness.core.bounty_docs import BountyProgramLibrary
 from harness.core.dossier import TargetDossierStore
 from harness.core.event_log import EventCategory, EventLogger
 from harness.core.host_doctor import HostDoctor
@@ -336,6 +337,7 @@ class OperatorChatAgent:
         custom_executor: ToolExecutorFn | None = None,
         dossier: TargetDossierStore | None = None,
         profile_library: ProfileLibrary | None = None,
+        bounty_library: BountyProgramLibrary | None = None,
         max_iterations: int = 10,
     ) -> None:
         self.config = config
@@ -344,6 +346,7 @@ class OperatorChatAgent:
         self.tools_root = Path(tools_root)
         self.dossier = dossier or TargetDossierStore(self.tools_root / "logs" / "target_dossier.json")
         self.profile_library = profile_library
+        self.bounty_library = bounty_library
         self.doctor = HostDoctor(tools_root=self.tools_root)
         self.adapters = adapters or AdapterRegistry(
             auto_discover=bool(getattr(config.offensive, "auto_discover_installed_tools", True)),
@@ -357,6 +360,7 @@ class OperatorChatAgent:
         self.history: list[dict[str, str]] = []
         self.last_detected_target: str = ""
         self.last_discovered_devices: list[dict[str, str]] = []
+        self.pending_bounty_confirmation: dict[str, Any] | None = None
         self._stop_requested = False
         self.is_running = False
         self.active_tool: str = ""
@@ -1352,6 +1356,143 @@ class OperatorChatAgent:
 
         self.history.append({"role": "user", "content": combined_message[:6000]})
         self.history = self.history[-16:]
+
+        # 0. /create-bounty-document <url> skill command
+        if "/create-bounty-document" in message.lower():
+            if self.bounty_library is None:
+                reply = "Bounty document library is not initialized on this runtime."
+                return ChatTurnResult(reply=reply, intent="create_bounty_document")
+            bounty_url = urls[0] if urls else ""
+            if not bounty_url:
+                reply = (
+                    "Please provide the bug bounty program URL, e.g.:\n"
+                    "`/create-bounty-document https://hack.cert.pl/programs/cert-polska/bug-bounty-cert-polska/editions/2`"
+                )
+                return ChatTurnResult(reply=reply, intent="create_bounty_document")
+            pasted = re.sub(r"(?i)/create-bounty-document", "", message).replace(bounty_url, "").strip()
+            res = await self.bounty_library.create_from_url(
+                bounty_url,
+                pasted_text=pasted,
+                attachments=att_list,
+                sync_remote=False,
+            )
+            if not res.get("ok"):
+                reply = f"Could not create bounty document for `{bounty_url}`: {res.get('error', 'unknown error')}"
+                self.history.append({"role": "assistant", "content": reply})
+                return ChatTurnResult(reply=reply, intent="create_bounty_document", metadata=res)
+            b = res["bounty"]
+            sync_info: dict[str, Any] = {"ok": False, "last_sync_status": "local_only"}
+            if (
+                self.profile_library is not None
+                and self.profile_library.auto_sync
+                and self.profile_library.repo_dir is not None
+                and (self.profile_library.repo_dir / ".git").exists()
+            ):
+                sync_info = await asyncio.to_thread(
+                    self.profile_library.sync_to_remote,
+                    f"bounty-{b['slug']}",
+                    f"add bounty program brief {b['program_name']}",
+                )
+            await self._emit(
+                "bounty_document_created",
+                {
+                    "slug": b["slug"],
+                    "program_name": b["program_name"],
+                    "source_url": b["source_url"],
+                    "last_updated": b["last_updated"],
+                    "git_sync": sync_info.get("last_sync_status", "local_only"),
+                },
+            )
+            in_scope_assets = [
+                str(item.get("asset", "")).strip()
+                for item in (b.get("in_scope_targets") or [])
+                if isinstance(item, dict) and str(item.get("asset", "")).strip()
+            ]
+            primary_target = in_scope_assets[0] if in_scope_assets else ""
+            if primary_target:
+                self.pending_bounty_confirmation = {
+                    "slug": b["slug"],
+                    "program_name": b["program_name"],
+                    "primary_target": primary_target,
+                    "in_scope_assets": in_scope_assets[:10],
+                    "markdown": b.get("markdown", ""),
+                    "md_filename": f"bounties-{b['slug']}.md",
+                }
+            sync_label = (
+                "Committed & pushed to private GitHub vault"
+                if sync_info.get("ok")
+                else f"Saved locally ({sync_info.get('last_sync_status', 'local_only')})"
+            )
+            ask_line = (
+                f"\n\n**Next step:** Would you like me to start a pen-test on **`{primary_target}`** now "
+                f"(using this bounty brief's scope and guardrails) to pursue the financial reward? "
+                f"Reply **`yes`** to launch, or name another in-scope target."
+                if primary_target
+                else "\n\n**Next step:** Confirm the exact in-scope target URL/host if you would like me to start a pen-test under these bounty rules."
+            )
+            reply = (
+                f"Created bug bounty program document **`bounties/{b['slug']}.md`** for **{b['program_name']}** ({b['platform']}).\n"
+                f"- **GitHub Vault:** {sync_label}\n"
+                f"- **Reward Summary:** `{b.get('reward_summary', 'See document')}`\n"
+                f"- **In-Scope Targets ({len(in_scope_assets)}):** {', '.join(f'`{a}`' for a in in_scope_assets[:5]) or '_see brief_'}\n"
+                f"- **Qualifying Reward Entries:** {len(b.get('qualifying_findings') or [])} | "
+                f"**Must-Not-Do Guardrails:** {len(b.get('must_not_do') or [])}"
+                f"{ask_line}"
+            )
+            self.history.append({"role": "assistant", "content": reply})
+            return ChatTurnResult(
+                reply=reply,
+                intent="create_bounty_document",
+                detected_target=primary_target or bounty_url,
+                metadata={
+                    "slug": b["slug"],
+                    "md_path": b.get("md_path"),
+                    "git_synced": bool(sync_info.get("ok")),
+                    "awaiting_pentest_confirmation": bool(primary_target),
+                    "primary_target": primary_target,
+                },
+            )
+
+        # 0b. Affirmative confirmation to start pen-test for the just-documented bounty program
+        if self.pending_bounty_confirmation is not None:
+            low_msg = message.strip().lower()
+            if low_msg in ("yes", "y", "ok", "okay", "sure", "go", "start", "proceed", "yes please", "run it", "pen-test it", "pentest it", "do it"):
+                pending = self.pending_bounty_confirmation
+                self.pending_bounty_confirmation = None
+                ptarget = str(pending["primary_target"])
+                b_cidrs, b_hosts, b_urls = [], [], []
+                if ptarget.startswith(("http://", "https://")):
+                    b_urls.append(ptarget)
+                else:
+                    b_hosts.append(ptarget)
+                reply = (
+                    f"Confirmed! Launching pen-test on **`{ptarget}`** for bounty program **{pending['program_name']}** "
+                    f"in `{autonomy_mode.value}` mode with `bounties/{pending['slug']}.md` attached as scope & guardrail instructions."
+                )
+                self.history.append({"role": "assistant", "content": reply})
+                return ChatTurnResult(
+                    reply=reply,
+                    intent="start_mission",
+                    detected_target=ptarget,
+                    detected_cidrs=b_cidrs,
+                    detected_hosts=b_hosts,
+                    detected_urls=b_urls,
+                    should_start_mission=True,
+                    metadata={
+                        "command_type": "pen-test-app" if b_urls else "pen-test-device",
+                        "bounty_slug": pending["slug"],
+                        "bounty_attachment": {
+                            "filename": pending["md_filename"],
+                            "content": pending["markdown"],
+                            "content_type": "text/markdown",
+                        },
+                    },
+                )
+            elif low_msg in ("no", "n", "cancel", "skip", "not now"):
+                self.pending_bounty_confirmation = None
+                reply = "Understood — keeping the bounty document in the vault without launching a pen-test."
+                self.history.append({"role": "assistant", "content": reply})
+                return ChatTurnResult(reply=reply, intent="question")
 
         # 1. Explicit request to launch a multi-hour background MissionOrchestrator campaign
         if target and self._wants_full_mission(combined_message):
