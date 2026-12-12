@@ -18,6 +18,7 @@ from harness.adapters.code_and_host import (
     TrivyAdapter,
 )
 from harness.adapters.network import NetExecAdapter, NmapAdapter, TestSSLAdapter
+from harness.adapters.strix import StrixCtlAdapter
 from harness.adapters.surface import ApiExhaustionAdapter, SideDoorAdapter, SurfaceIntelAdapter
 from harness.adapters.web import HttpProbeAdapter, NucleiAdapter, ReconWebAdapter, SqlmapAdapter
 from harness.adapters.wireless_and_social import (
@@ -56,6 +57,7 @@ class AdapterRegistry:
             SqlmapAdapter(),
             HttpProbeAdapter(),
             AuthFuzzAdapter(),
+            StrixCtlAdapter(),
             SurfaceIntelAdapter(),
             SideDoorAdapter(),
             ApiExhaustionAdapter(),
@@ -65,7 +67,6 @@ class AdapterRegistry:
             DatabaseClientAdapter(),
             WifiAdapter(),
             SocialPostureAdapter(),
-            SubHarnessAdapter("strix", "strix", default_risk=RiskLevel.INTRUSIVE),
             SubHarnessAdapter("shannon", "shannon", default_risk=RiskLevel.INTRUSIVE),
             SubHarnessAdapter("stride_gpt", "stride_gpt", default_risk=RiskLevel.PASSIVE),
             SubHarnessAdapter("vulnhuntr", "vulnhuntr", default_risk=RiskLevel.PASSIVE),

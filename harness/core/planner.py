@@ -166,6 +166,14 @@ TECHNIQUE_TIERS: dict[str, list[tuple[str, list[str], RiskLevel, str]]] = {
         ("auth_fuzz", ["--mode", "logic_abuse", "--allow-write"], RiskLevel.INTRUSIVE, "coupon replay / checkout tampering with read-back proof"),
         ("auth_fuzz", ["--mode", "bola", "--stealth"], RiskLevel.LOW, "low-and-slow BOLA oracle under WAF observation"),
     ],
+    # --- Deep exploitation via detached Strix agent teams (external, orchestrated by strixctl) ---
+    "deep_exploit": [
+        ("strixctl", ["start"], RiskLevel.INTRUSIVE, "spawn detached Strix quick scan (docker sandbox, local router model, wall-clock capped)"),
+        ("strixctl", ["status"], RiskLevel.LOW, "poll the running Strix scan (liveness + wall-clock enforcement, no network)"),
+        ("strixctl", ["collect"], RiskLevel.LOW, "ingest finished Strix run: PoC-backed findings -> TIER_A candidates"),
+        ("strixctl", ["stop"], RiskLevel.LOW, "cancel an overlong/obsolete Strix run"),
+        ("strixctl", ["start", "--scan-mode", "standard", "--max-turns", "120", "--skills", "idor,mass_assignment"], RiskLevel.INTRUSIVE, "deeper Strix engagement after a lead was found (skills preloaded, more turns)"),
+    ],
 }
 
 CONFIGS_PER_TIER = 2
@@ -228,6 +236,7 @@ class HypothesisPlanner:
                 ("Sweep side-door portals (helpdesk/wiki/admin panels) and open registration", "side-door-portals", "side_door", 91.0, "2026 Tier-1 angle 1.2: agents breach auxiliary tools, not the hardened core app."),
                 ("Probe expensive API endpoints for unbounded consumption posture", "api-exhaustion", "api_exhaustion", 78.0, "2026 Tier-1 angle 1.3: quota/token exhaustion defense present or absent."),
                 ("Exercise authenticated logic abuse: BOLA oracle, mass assignment, checkout tampering", "auth-logic-abuse", "auth_fuzz", 94.0, "2026 Tier-2 angle 2.1: agents register accounts and traverse the authenticated state machine at low cost; verify object-level authorization, privileged-field acceptance, and coupon/checkout integrity."),
+                ("Deep-exploit promising leads with a detached Strix agent team (injection/XSS/SSRF/race chains)", "deep-exploitation", "deep_exploit", 77.0, "Orchestrated external Strix scan: spend it only where cheap built-in probes found a lead or an area stalls; start -> status -> collect lifecycle, PoC-backed findings verify as TIER_A."),
                 ("Scan web/API surface for known CVEs and misconfigurations", "web-cve", "web_cve", 88.0, "Check templates and service headers."),
                 ("Verify authentication, authorization, and access controls", "web-auth", "web_probe", 85.0, "Detect unauthenticated access or IDOR response diffs."),
                 ("Verify database query handling and backend exposure", "web-db", "web_sqli", 80.0, "Verify parameterized query safety and direct DB exposure."),
@@ -762,7 +771,12 @@ class HypothesisPlanner:
                 "Tier-2 angle 2.1: auth_fuzz persists two identities in a state file per origin — plan --mode bootstrap "
                 "(INTRUSIVE, registers accounts) FIRST, then bola (GET-only oracle), mass_assign/logic_abuse "
                 "(--allow-write, own objects only). Pass object/checkout endpoint URLs via --endpoints when recon has "
-                "discovered them; if bootstrap reports auth_mode unavailable, do not retry it more than once. Prefer installed tools; if a tool is not in AVAILABLE "
+                "discovered them; if bootstrap reports auth_mode unavailable, do not retry it more than once. "
+                "Deep-exploit lane (strixctl): start ONE detached Strix scan only when built-in probes produced a "
+                "lead or an area has stalled twice; then poll with status and finish with collect on later "
+                "iterations — a pending strix run means re-check status next wave, never re-start it. "
+                "If start returns strix_skipped (binary/docker missing), treat deep_exploit as unavailable. "
+                "Prefer installed tools; if a tool is not in AVAILABLE "
                 "INSTALLED TOOLS, choose a built-in probe instead of a missing binary."
                             ),
                         },

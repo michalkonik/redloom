@@ -82,6 +82,7 @@ class DeterministicVerifier:
             "bola_cross_identity_diff",
             "mass_assignment_readback",
             "logic_abuse_readback",
+            "strix_poc_validated",
         }
     )
 
@@ -203,6 +204,32 @@ class DeterministicVerifier:
                 evidence_sha256=evidence_sha256,
                 root_cause=str(candidate.get("root_cause", default_root)),
                 recommended_action=str(candidate.get("recommended_action", default_action)),
+                hypothesis_id=hypothesis_id,
+                try_id=try_id,
+            )
+
+        if vtype == "strix_poc_validated":
+            # External Strix agent-team finding: accept only with a concrete PoC reference,
+            # a real proof description, a run id (traceability), and a non-info severity.
+            poc = str(candidate.get("poc_reference", "")).strip()
+            run_id = str(candidate.get("strix_run_id", "")).strip()
+            sev = str(candidate.get("severity", "")).strip().upper()
+            if not poc or len(poc) < 12 or not run_id or len(proof) < 40:
+                return None
+            if sev in ("", "INFO", "INFORMATIONAL"):
+                return None
+            return VerifiedFinding(
+                tier=FindingTier.TIER_A,
+                severity=_parse_severity(candidate.get("severity", "MEDIUM")),
+                title=title,
+                cve_cwe=str(candidate.get("cve_cwe", "CWE-unknown")),
+                affected_asset=asset,
+                verifier_type=vtype,
+                proof_summary=proof,
+                evidence_paths=evidence_paths,
+                evidence_sha256=evidence_sha256,
+                root_cause="Validated by Strix multi-agent scan (PoC captured in agent run; see strix_run_id for the full run artifacts).",
+                recommended_action=str(candidate.get("recommended_action", "Reproduce the captured PoC, patch, and add a regression test.")),
                 hypothesis_id=hypothesis_id,
                 try_id=try_id,
             )
