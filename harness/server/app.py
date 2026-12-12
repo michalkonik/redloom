@@ -22,6 +22,7 @@ from harness.core.event_log import EventCategory, EventLogger
 from harness.core.memory import PlaybookMemoryStore
 from harness.core.onboarding import OnboardingOrchestrator
 from harness.core.orchestrator import MissionOrchestrator
+from harness.core.profile_library import ProfileLibrary
 from harness.core.profiler import TargetProfiler
 from harness.core.resource_guard import ResourceGuard
 from harness.models import OFFENSIVE_MODE_POLICY, OffensiveMode
@@ -36,6 +37,12 @@ from harness.models import Allowlist, ApprovalStatus, AutonomyMode
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
+
+
+class AttachmentPayload(BaseModel):
+    filename: str
+    content: str
+    content_type: str = "text/plain"
 
 
 class StartMissionRequest(BaseModel):
@@ -54,6 +61,18 @@ class StartMissionRequest(BaseModel):
     local_paths: list[str] = Field(default_factory=list)
     excluded_hosts: list[str] = Field(default_factory=list)
     max_steps: int | None = None
+    attachments: list[AttachmentPayload] = Field(default_factory=list)
+    additional_context: str = ""
+
+
+class RetestProfileRequest(BaseModel):
+    additional_info: str = ""
+    autonomy_mode: AutonomyMode = AutonomyMode.SEMI_AUTONOMOUS
+    offensive_mode: str | None = None
+    max_hours: float = 6.0
+    max_steps: int | None = None
+    extra_allowlist: list[str] = Field(default_factory=list)
+    attachments: list[AttachmentPayload] = Field(default_factory=list)
 
 
 class SteerRequest(BaseModel):
@@ -76,6 +95,7 @@ class ChatMessageRequest(BaseModel):
     mission_id: str | None = None
     extra_allowlist: list[str] = Field(default_factory=list)
     offensive_mode: str | None = None  # posture | aggressive | full-spectrum (None = server default)
+    attachments: list[AttachmentPayload] = Field(default_factory=list)
 
 
 class ModelAssignRequest(BaseModel):
@@ -177,6 +197,21 @@ class HarnessRuntime:
             event_logger=self.event_logger,
         )
         self.dossier = TargetDossierStore(self.logs_dir / "target_dossier.json")
+        if runtime_dir is not None:
+            # Isolated test/custom runtime: store profiles inside runtime_dir without remote git push
+            self.profile_library = ProfileLibrary(
+                self.runtime_dir / "profiles",
+                auto_sync=False,
+                event_logger=self.event_logger,
+            )
+        else:
+            self.profile_library = ProfileLibrary(
+                self.runtime_dir / "profiles",
+                repo_dir=self.config.paths.resolve_profiles_repo_dir(),
+                repo_url=self.config.paths.profiles_repo_url,
+                auto_sync=self.config.paths.profiles_auto_sync,
+                event_logger=self.event_logger,
+            )
         self.chat_agent = OperatorChatAgent(
             config=self.config,
             router=self.router,
@@ -186,6 +221,7 @@ class HarnessRuntime:
             on_ui_event=self.hub.broadcast,
             custom_executor=custom_executor,
             dossier=self.dossier,
+            profile_library=self.profile_library,
             max_iterations=self.config.mission.chat_max_iterations,
         )
         self.custom_executor = custom_executor
@@ -452,12 +488,14 @@ def create_app(
                 "coverage": active_orch.coverage.snapshot(active_orch.mission_id),
             }
 
+        raw_attachments = [a.model_dump() for a in req.attachments[:5]]
         turn = await rt.chat_agent.handle_message(
             req.message,
             active_mission=active_info,
             autonomy_mode=req.autonomy_mode,
             extra_allowlist=req.extra_allowlist,
             offensive_mode=(req.offensive_mode or rt.config.offensive.default_mode),
+            attachments=raw_attachments,
         )
         started_mission_id: str | None = None
 
@@ -474,12 +512,22 @@ def create_app(
                 cidrs=list(dict.fromkeys(turn.detected_cidrs + extra_cidrs)),
                 hosts=list(dict.fromkeys(turn.detected_hosts + extra_hosts)),
                 urls=turn.detected_urls,
+                attachments=req.attachments[:5],
             )
             started = await create_and_start_mission(start_req)
             started_mission_id = started["mission_id"]
         elif turn.should_steer_mission and active_orch is not None:
-            active_orch.steer(req.message)
-            await rt.hub.broadcast("chat", {"mission_id": active_orch.mission_id, "role": "operator", "content": req.message})
+            steer_text = req.message
+            if raw_attachments:
+                att_summary = "\n\n".join(
+                    f"[Attached File: {a['filename']}]\n{a['content'][:4000]}"
+                    for a in raw_attachments
+                    if a.get("content")
+                )
+                if att_summary:
+                    steer_text = f"{req.message}\n\n{att_summary}".strip()
+            active_orch.steer(steer_text)
+            await rt.hub.broadcast("chat", {"mission_id": active_orch.mission_id, "role": "operator", "content": steer_text})
 
         if turn.detected_target:
             await rt.hub.broadcast("target_detected", {"target": turn.detected_target, "mission_id": started_mission_id or req.mission_id})
@@ -515,6 +563,70 @@ def create_app(
         snap = rt.dossier.build_snapshot(rt.missions)
         await rt.hub.broadcast("dossier_updated", snap)
         return snap
+
+    # --- Permanent Profiled Applications Library (Private GitHub Repo Backed) ---
+    @app.get("/api/profiles")
+    async def list_profiled_applications():
+        return {
+            "profiles": rt.profile_library.list_profiles(),
+            "repo": rt.profile_library.get_repo_status(),
+        }
+
+    @app.post("/api/profiles/sync")
+    async def sync_profiles_repo():
+        pull_res = await asyncio.to_thread(rt.profile_library.pull_from_remote)
+        push_res = await asyncio.to_thread(rt.profile_library.sync_to_remote, "", "manual sync")
+        return {
+            "pull": pull_res,
+            "push": push_res,
+            "repo": rt.profile_library.get_repo_status(),
+            "profiles": rt.profile_library.list_profiles(),
+        }
+
+    @app.get("/api/profiles/{slug}")
+    async def get_profiled_application(slug: str):
+        prof = rt.profile_library.get_profile(slug)
+        if prof is None:
+            raise HTTPException(status_code=404, detail=f"Profile '{slug}' not found")
+        return {"profile": prof, "repo": rt.profile_library.get_repo_status()}
+
+    @app.get("/api/profiles/{slug}/raw")
+    async def get_profiled_application_markdown(slug: str):
+        prof = rt.profile_library.get_profile(slug)
+        if prof is None:
+            raise HTTPException(status_code=404, detail=f"Profile '{slug}' not found")
+        return PlainTextResponse(str(prof.get("markdown", "")), media_type="text/markdown; charset=utf-8")
+
+    @app.post("/api/profiles/{slug}/retest")
+    async def retest_profiled_application(slug: str, req: RetestProfileRequest):
+        prof = rt.profile_library.get_profile(slug)
+        if prof is None:
+            raise HTTPException(status_code=404, detail=f"Profile '{slug}' not found")
+        target = str(prof["target"])
+        kind = str(prof.get("kind") or "url")
+        cmd_prefix = "/pen-test-app" if kind == "url" else "/pen-test-device"
+        prompt = f"{cmd_prefix} {target}"
+        if req.additional_info.strip():
+            prompt += f"\n\nAdditional operator instructions:\n{req.additional_info.strip()}"
+        extra_cidrs = [x.strip() for x in req.extra_allowlist if "/" in x]
+        extra_hosts = [x.strip() for x in req.extra_allowlist if x.strip() and "/" not in x]
+        start_req = StartMissionRequest(
+            prompt=prompt,
+            target=target,
+            autonomy_mode=req.autonomy_mode,
+            offensive_mode=(req.offensive_mode or rt.config.offensive.default_mode),
+            written_authorization_ref="operator-retest-profile",
+            max_hours=req.max_hours,
+            max_steps=req.max_steps,
+            cidrs=extra_cidrs,
+            hosts=extra_hosts,
+            urls=[target] if target.startswith(("http://", "https://")) else [],
+            attachments=req.attachments[:5],
+            additional_context=req.additional_info.strip(),
+        )
+        started = await create_and_start_mission(start_req)
+        await rt.hub.broadcast("target_detected", {"target": target, "mission_id": started["mission_id"]})
+        return {**started, "target": target, "slug": slug}
 
     @app.get("/api/architecture")
     async def get_architecture():
@@ -640,6 +752,9 @@ def create_app(
                 resource_guard=rt.resource_guard,
                 custom_executor=rt.custom_executor,
                 on_ui_event=rt.hub.broadcast,
+                profile_library=rt.profile_library,
+                operator_attachments=[a.model_dump() for a in req.attachments[:5]],
+                additional_context=req.additional_context,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

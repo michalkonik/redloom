@@ -32,6 +32,7 @@ from harness.core.dossier import TargetDossierStore
 from harness.core.event_log import EventCategory, EventLogger
 from harness.core.host_doctor import HostDoctor
 from harness.core.planner import detect_command_type
+from harness.core.profile_library import ProfileLibrary
 from harness.core.resource_guard import ResourceGuard
 from harness.core.runner import ToolExecutorFn
 from harness.llm.router import LlamaSwapRouter
@@ -334,6 +335,7 @@ class OperatorChatAgent:
         on_ui_event: EventCallback | None = None,
         custom_executor: ToolExecutorFn | None = None,
         dossier: TargetDossierStore | None = None,
+        profile_library: ProfileLibrary | None = None,
         max_iterations: int = 10,
     ) -> None:
         self.config = config
@@ -341,6 +343,7 @@ class OperatorChatAgent:
         self.resource_guard = resource_guard
         self.tools_root = Path(tools_root)
         self.dossier = dossier or TargetDossierStore(self.tools_root / "logs" / "target_dossier.json")
+        self.profile_library = profile_library
         self.doctor = HostDoctor(tools_root=self.tools_root)
         self.adapters = adapters or AdapterRegistry(
             auto_discover=bool(getattr(config.offensive, "auto_discover_installed_tools", True)),
@@ -1318,23 +1321,44 @@ class OperatorChatAgent:
         autonomy_mode: AutonomyMode = AutonomyMode.SEMI_AUTONOMOUS,
         extra_allowlist: list[str] | None = None,
         offensive_mode: str | None = None,
+        attachments: list[dict[str, Any]] | None = None,
     ) -> ChatTurnResult:
         if offensive_mode:
             self.offensive_mode = offensive_mode
+        att_list = list(attachments or [])
+        combined_message = message
+        if att_list:
+            att_blocks = []
+            for att in att_list:
+                fname = str(att.get("filename") or "instructions.txt").strip()
+                content = str(att.get("content") or "").strip()
+                if content:
+                    att_blocks.append(f"[Attached Instruction File: {fname}]\n{content[:12000]}")
+            if att_blocks:
+                combined_message = (message.strip() + "\n\n" + "\n\n".join(att_blocks)).strip()
+
         has_active = bool(active_mission and active_mission.get("status") not in ("COMPLETE", "STOPPED", "FAILED"))
-        target, cidrs, hosts, urls = extract_target_from_text(message)
+        target, cidrs, hosts, urls = extract_target_from_text(combined_message)
         if target:
             self.last_detected_target = target
+            if self.profile_library is not None and att_list:
+                self.profile_library.add_operator_context(
+                    target,
+                    mission_id=str((active_mission or {}).get("mission_id") or "chat"),
+                    operator_attachments=att_list,
+                    operator_notes=message,
+                    kind="url" if target.startswith(("http://", "https://")) else "host",
+                )
 
-        self.history.append({"role": "user", "content": message})
+        self.history.append({"role": "user", "content": combined_message[:6000]})
         self.history = self.history[-16:]
 
         # 1. Explicit request to launch a multi-hour background MissionOrchestrator campaign
-        if target and self._wants_full_mission(message):
-            cmd_type = detect_command_type(message)
+        if target and self._wants_full_mission(combined_message):
+            cmd_type = detect_command_type(combined_message)
             reply = (
                 f"Target detected: `{target}` (workflow: `{cmd_type}`). "
-                f"Launching multi-hour background mission in `{autonomy_mode.value}` mode."
+                f"Launching multi-hour background mission with Phase-0 deep profiling in `{autonomy_mode.value}` mode."
             )
             self.history.append({"role": "assistant", "content": reply})
             return ChatTurnResult(
@@ -1345,7 +1369,7 @@ class OperatorChatAgent:
                 detected_hosts=hosts,
                 detected_urls=urls,
                 should_start_mission=True,
-                metadata={"command_type": cmd_type},
+                metadata={"command_type": cmd_type, "attachments_count": len(att_list)},
             )
 
         # 2. If a background mission is actively running and the user is steering it (not asking a pure host question)
@@ -1362,7 +1386,7 @@ class OperatorChatAgent:
         ctx = self._gather_live_context(active_mission=active_mission)
 
         # 3. Pure host/config/tools/policy Q&A (no target, no discovery, no investigation verb)
-        if self._is_pure_info_question(message, target):
+        if not att_list and self._is_pure_info_question(message, target):
             reply = await self._answer_info_question(message, ctx)
             self.history.append({"role": "assistant", "content": reply})
             return ChatTurnResult(
@@ -1372,6 +1396,7 @@ class OperatorChatAgent:
             )
 
         # 4. Iterative ReAct Tool-Calling Loop (discovery, LAN device investigation, web/app assessment, etc.)
+        message = combined_message
         self._stop_requested = False
         self.is_running = True
         tool_runs: list[ToolRunRecord] = []
@@ -1601,6 +1626,25 @@ class OperatorChatAgent:
                     await self._emit("chat_tool_result", rec.to_dict())
                     self.dossier.record_tool_run(rec.to_dict())
                     await self._emit("dossier_updated", self.dossier.build_snapshot())
+                    if self.profile_library is not None and rec.target and rec.target not in ("local-lan", "unknown"):
+                        updated_prof = self.profile_library.record_increment(
+                            rec.target,
+                            mission_id="chat",
+                            tool_name=rec.tool,
+                            summary=rec.summary,
+                            ports=list(rec.discovered_ports or []),
+                            endpoints=list(rec.discovered_endpoints or []),
+                            candidate_findings=list(rec.candidate_findings or []),
+                            kind="url" if rec.target.startswith(("http://", "https://")) else "host",
+                        )
+                        await self._emit(
+                            "profile_library_updated",
+                            {
+                                "slug": updated_prof["slug"],
+                                "target": updated_prof["target"],
+                                "last_updated": updated_prof["last_updated"],
+                            },
+                        )
                     updated_plan = self._build_dynamic_plan(
                         message=message,
                         target=effective_target,

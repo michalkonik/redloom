@@ -114,6 +114,7 @@ class TargetProfiler:
         endpoints: list[str] = []
         services: list[str] = []
         notes: list[str] = []
+        tools_used: list[dict[str, Any]] = []
         steps_used = 0
 
         for tool, component, args, risk in _recon_actions(target, target_kind):
@@ -135,6 +136,7 @@ class TargetProfiler:
             if special in ("SCOPE_BLOCKED", "DEFERRED_RAM", "DUPLICATE_TRY"):
                 notes.append(f"{tool} {' '.join(args)}: {special} — {result.summary_text}")
                 continue
+            tools_used.append({"tool": tool, "summary": result.summary_text[:180]})
             for asset in result.discovered_assets:
                 for p in asset.get("ports") or []:
                     pnum = int(p.get("port", 0)) if isinstance(p, dict) else 0
@@ -181,6 +183,7 @@ class TargetProfiler:
         profile_obj.narrative = narrative
         profile_obj.mark_profiled(steps_used=steps_used)
         profile = profile_obj.to_dict()
+        profile["tools_used"] = tools_used
         md_path.write_text(self._render_markdown(profile), encoding="utf-8")
         self.store.add_chat_message(
             mission_id,
