@@ -10,6 +10,15 @@ from typing import Any, Awaitable, Callable
 from harness.adapters.registry import AdapterRegistry
 from harness.config import HarnessConfig
 from harness.core.autoresearch import ResultsLedger, TargetProfile, derive_negative_constraint
+from harness.core.bounty_docs import BountyProgramLibrary
+from harness.core.bounty_planner import (
+    AssessmentPlan,
+    BountyBriefContext,
+    BountyPlanRefiner,
+    PlanIterationRecord,
+    build_bounty_context,
+)
+from harness.core.bounty_reports import BountyReportLibrary
 from harness.core.coverage import CoverageMatrix, classify_target_kind
 from harness.core.event_log import EventCategory, EventLogger
 from harness.core.gate import ApprovalGate
@@ -59,6 +68,8 @@ class MissionOrchestrator:
         custom_executor: ToolExecutorFn | None = None,
         on_ui_event: EventCallback | None = None,
         profile_library: ProfileLibrary | None = None,
+        bounty_library: BountyProgramLibrary | None = None,
+        bounty_report_library: BountyReportLibrary | None = None,
         operator_attachments: list[dict[str, Any]] | None = None,
         additional_context: str = "",
         bounty_id: str = "",
@@ -74,9 +85,15 @@ class MissionOrchestrator:
         self.on_ui_event = on_ui_event
         self.event_logger = event_logger
         self.profile_library = profile_library
+        self.bounty_library = bounty_library
+        self.bounty_report_library = bounty_report_library
         self.operator_attachments: list[dict[str, Any]] = list(operator_attachments or [])
         self.additional_context: str = (additional_context or "").strip()
         self.bounty_id: str = (bounty_id or "").strip().upper()
+        self.profile_id: str = ""
+        self.bounty_context: BountyBriefContext | None = None
+        self.assessment_plan: AssessmentPlan | None = None
+        self.bounty_reports_created: list[dict[str, Any]] = []
 
         self.store = MissionStore(self.mission_dir)
         self.audit = AuditLogger(self.mission_dir / "audit.jsonl")
@@ -217,6 +234,47 @@ class MissionOrchestrator:
         mission_row = self.store.get_mission(mission_id) or {}
         self.command_type = str(mission_row.get("command_type") or detect_command_type(prompt))
         self.target_kind = classify_target_kind(target, self.command_type)
+        self._intake_bounty_knowledge()
+
+    def _intake_bounty_knowledge(self) -> BountyBriefContext:
+        """Phase 0a: Consolidate bounty brief, attached .md files, and vault rules before probing."""
+        bounty_meta: dict[str, Any] | None = None
+        if self.bounty_library is not None:
+            if self.bounty_id:
+                bounty_meta = self.bounty_library.get_bounty(self.bounty_id)
+            if bounty_meta is None:
+                bounty_meta = self.bounty_library.find_bounty_for_target(self.target)
+                if bounty_meta is not None and not self.bounty_id:
+                    self.bounty_id = str(bounty_meta.get("bounty_id") or "").upper()
+
+        ctx = build_bounty_context(
+            bounty_meta=bounty_meta,
+            operator_attachments=self.operator_attachments,
+            additional_context=self.additional_context,
+        )
+        if ctx.bounty_id and not self.bounty_id:
+            self.bounty_id = ctx.bounty_id
+        self.bounty_context = ctx
+
+        # Enforce out-of-scope exclusions in ScopeGuard BEFORE any Phase-0 probe runs
+        if ctx.out_of_scope_targets:
+            from urllib.parse import urlparse
+
+            for raw_oos in ctx.out_of_scope_targets:
+                host = (urlparse(raw_oos).hostname or raw_oos).strip().lower().split("/")[0]
+                if host and host not in self.allowlist.excluded_hosts:
+                    self.allowlist.excluded_hosts.append(host)
+
+        # Record bounty program Must-Not-Do guardrails as hard negative constraints
+        for rule in ctx.must_not_do[:10]:
+            self.store.add_constraint(
+                self.mission_id,
+                scope_key="*",
+                constraint_type="BOUNTY_PROHIBITED",
+                pattern=rule[:80],
+                remediation=f"Bounty policy guardrail: {rule[:200]}",
+            )
+        return ctx
 
     async def _emit_ui(self, event_type: str, payload: dict[str, Any]) -> None:
         if self.on_ui_event is None:
@@ -433,9 +491,37 @@ class MissionOrchestrator:
                 )
                 self.planner.seed_from_coverage(self.mission_id, target=self.target)
             return
+        # Phase 0a: Check all existing knowns (bounty brief, attached .md files, existing vault profile)
+        bounty_ctx = self.bounty_context or self._intake_bounty_knowledge()
+        existing_vault_prof = (
+            self.profile_library.get_profile(self.target) if self.profile_library is not None else None
+        )
+        await self._set_activity(
+            "INTAKE_ANALYSIS",
+            (
+                f"Phase 0a: reviewed known intelligence for {self.target} "
+                f"(bounty={bounty_ctx.bounty_id or 'standalone'}, "
+                f"qualifying_criteria={len(bounty_ctx.qualifying_findings)}, "
+                f"guardrails={len(bounty_ctx.must_not_do)}, "
+                f"existing_profile={'yes' if existing_vault_prof else 'no'})."
+            ),
+        )
+        if bounty_ctx.has_bounty_rules or existing_vault_prof is not None:
+            intake_msg = (
+                f"Phase 0a Intake complete for `{self.target}`: "
+                f"bounty `{bounty_ctx.bounty_id or 'attached .md'}` "
+                f"({len(bounty_ctx.qualifying_findings)} qualifying criteria, "
+                f"{len(bounty_ctx.must_not_do)} Must-Not-Do guardrails, "
+                f"{len(bounty_ctx.test_accounts)} test account(s), "
+                f"prior vault profile: {'found' if existing_vault_prof else 'none'})."
+            )
+            self.store.add_chat_message(self.mission_id, "system", intake_msg)
+            await self._emit_ui("chat", {"role": "system", "content": intake_msg})
+
+        # Phase 0b: Initial profiling & creation of initial target .md profile
         await self._set_activity(
             "PROFILING",
-            f"Phase 0: profiling target {self.target} (architecture + tech stack) before any hypothesis test...",
+            f"Phase 0b: initial profiling of {self.target} (architecture + tech stack) to create initial .md profile...",
         )
         profiler = TargetProfiler(
             store=self.store,
@@ -471,6 +557,7 @@ class MissionOrchestrator:
                 operator_notes=self.additional_context,
                 bounty_id=self.bounty_id,
             )
+            self.profile_id = str(saved_prof.get("profile_id") or "")
             plan_ctx = self.profile_library.build_planning_context(self.target)
             if plan_ctx:
                 self.context_compiler.rolling_brief = (
@@ -482,24 +569,116 @@ class MissionOrchestrator:
                 "profile_library_updated",
                 {
                     "slug": saved_prof["slug"],
+                    "profile_id": self.profile_id,
                     "target": saved_prof["target"],
                     "last_updated": saved_prof["last_updated"],
                     "selected_tools": saved_prof.get("selected_tools") or [],
                     "selected_harnesses": saved_prof.get("selected_harnesses") or [],
                 },
             )
+
+        # Phase 0c: Multi-round iterative plan & tooling refinement BEFORE execution starts
+        plan_rounds = max(1, int(getattr(self.config.mission, "planning_iterations", 3)))
+        refiner = BountyPlanRefiner(router=self.router)
+
+        async def _on_plan_round(rec: PlanIterationRecord) -> None:
+            await self._set_activity(
+                "PLAN_REFINEMENT",
+                (
+                    f"Phase 0c Planning Round {rec.round_num}/{plan_rounds} ({rec.stage}, "
+                    f"score {rec.quality_score}/100): "
+                    f"{(rec.improvements_applied[0] if rec.improvements_applied else 'refining plan & tooling')}..."
+                ),
+            )
+            await self._emit_ui("plan_refinement_round", rec.to_dict())
+
+        self.assessment_plan = await refiner.refine_plan(
+            target=self.target,
+            target_kind=self.target_kind,
+            initial_profile=profile,
+            bounty_ctx=bounty_ctx,
+            existing_profile=existing_vault_prof,
+            available_tools=set(self.adapters.list_tools()),
+            profile_id=self.profile_id,
+            mission_dir=self.mission_dir,
+            rounds=plan_rounds,
+            on_round=_on_plan_round,
+        )
+        import json as _json
+
+        (self.mission_dir / "assessment_plan.json").write_text(
+            _json.dumps(self.assessment_plan.to_dict(), indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        (self.mission_dir / "assessment_plan.md").write_text(
+            self.assessment_plan.to_markdown(),
+            encoding="utf-8",
+        )
+        if self.profile_library is not None:
+            updated_prof = self.profile_library.apply_refined_plan(
+                self.target,
+                mission_id=self.mission_id,
+                plan_dict=self.assessment_plan.to_dict(),
+            )
+            if updated_prof is not None:
+                await self._emit_ui(
+                    "profile_library_updated",
+                    {
+                        "slug": updated_prof["slug"],
+                        "profile_id": updated_prof.get("profile_id", self.profile_id),
+                        "target": updated_prof["target"],
+                        "last_updated": updated_prof["last_updated"],
+                        "selected_tools": updated_prof.get("selected_tools") or [],
+                        "selected_harnesses": updated_prof.get("selected_harnesses") or [],
+                    },
+                )
+        plan_summary = self.assessment_plan.to_prompt_summary()
+        if plan_summary:
+            self.context_compiler.rolling_brief = (
+                (self.context_compiler.rolling_brief + "\n\n" + plan_summary).strip()
+                if self.context_compiler.rolling_brief
+                else plan_summary
+            )
+        await self._emit_ui("assessment_plan_ready", self.assessment_plan.to_dict())
+
         self.coverage.initialize(
             self.mission_id,
             target_kind=self.target_kind,
             command_type=self.command_type,
             evidence={"ports": profile.get("open_ports") or []},
         )
+        # Apply policy exclusions from the refined plan before seeding hypotheses
+        excluded_reasons = self.assessment_plan.excluded_layer_reasons
+        if excluded_reasons:
+            for row in self.coverage.rows(self.mission_id):
+                rlayer = str(row.get("layer") or "")
+                if rlayer in excluded_reasons:
+                    self.store.update_coverage_area(
+                        self.mission_id,
+                        str(row["area_key"]),
+                        status="NOT_APPLICABLE",
+                        reason=excluded_reasons[rlayer],
+                    )
+
         seeded = self.planner.seed_from_coverage(self.mission_id, target=self.target)
+        # Apply reward-optimized layer priority boosts from the iteratively refined plan
+        prio_overrides = self.assessment_plan.layer_priority_overrides
+        if prio_overrides:
+            for h in self.store.list_hypotheses(self.mission_id):
+                hlayer = str(h.get("layer") or "")
+                if hlayer in prio_overrides:
+                    self.store.update_hypothesis(int(h["id"]), priority=prio_overrides[hlayer])
+
         snap = self.coverage.snapshot(self.mission_id)
+        top_layers_str = ", ".join(
+            f"`{x['layer']}`" for x in self.assessment_plan.prioritized_layers[:5]
+        )
         msg = (
-            f"Phase 0 complete in {steps_used} step(s): coverage matrix initialized with "
-            f"{snap['counts']['total']} area(s) ({snap['counts']['open']} applicable, "
-            f"{snap['counts']['not_applicable']} not applicable with reason), {len(seeded)} area hypothesis(ies) seeded."
+            f"Phase 0 complete ({steps_used} profiling step(s) + {self.assessment_plan.rounds_completed} iterative planning rounds): "
+            f"coverage matrix has {snap['counts']['open']} applicable area(s) ({snap['counts']['not_applicable']} excluded/N/A), "
+            f"{len(seeded)} hypothesis(ies) seeded. Top prioritized layers: {top_layers_str or 'default'}. "
+            f"Selected {len(self.assessment_plan.selected_tools)} tool(s) & "
+            f"{len(self.assessment_plan.selected_harnesses)} secondary harness(es). Starting execution now."
         )
         self.store.add_chat_message(self.mission_id, "system", msg)
         await self._emit_ui("chat", {"role": "system", "content": msg})
@@ -929,7 +1108,15 @@ class MissionOrchestrator:
                     tech_stack=inc_stack,
                     endpoints=list(result.discovered_endpoints or []),
                     params=list(result.discovered_params or []),
-                    waf=str(self.target_profile.waf) if self.target_profile else "",
+                    waf=(
+                        str(
+                            (getattr(self.target_profile, "data", None) or {}).get("waf")
+                            or getattr(self.target_profile, "waf", "")
+                            or ""
+                        )
+                        if self.target_profile
+                        else ""
+                    ),
                     verified_findings=[vf.model_dump() for vf in verified],
                     candidate_findings=list(result.candidate_findings or []),
                     kind=self.target_kind,
@@ -955,6 +1142,41 @@ class MissionOrchestrator:
                     msg = f"Verified {vf.tier.value} [{vf.severity.value}] {vf.title} on {vf.affected_asset} ({vf.verifier_type})"
                     self.store.add_chat_message(self.mission_id, "agent", msg, {"finding": vf.model_dump()})
                     await self._emit_ui("finding_verified", vf.model_dump())
+                    if self.bounty_report_library is not None:
+                        rpt_res = await self.bounty_report_library.create_finding_report(
+                            finding=vf.model_dump(),
+                            bounty_ctx=self.bounty_context,
+                            mission_id=self.mission_id,
+                            profile_id=self.profile_id,
+                            tool_name=action.tool,
+                            tool_args=list(action.args),
+                            only_if_qualifies=True,
+                            sync_remote=True,
+                        )
+                        if rpt_res.get("created") and isinstance(rpt_res.get("report"), dict):
+                            rpt = rpt_res["report"]
+                            self.bounty_reports_created.append(rpt)
+                            rpt_msg = (
+                                f"Generated submission-ready bounty finding report **`{rpt['report_id']}`** "
+                                f"(`{rpt['qualification_status']}`, est. reward: `{rpt['estimated_reward_tier']}`) "
+                                f"at `reports/{rpt['file_stem']}.md` in the vault."
+                            )
+                            self.store.add_chat_message(self.mission_id, "agent", rpt_msg)
+                            await self._emit_ui("chat", {"role": "agent", "content": rpt_msg})
+                            await self._emit_ui(
+                                "bounty_report_created",
+                                {
+                                    "report_id": rpt["report_id"],
+                                    "bounty_id": rpt.get("bounty_id", ""),
+                                    "profile_id": rpt.get("profile_id", ""),
+                                    "file_stem": rpt["file_stem"],
+                                    "finding_title": rpt["finding_title"],
+                                    "severity": rpt["severity"],
+                                    "qualification_status": rpt["qualification_status"],
+                                    "estimated_reward_tier": rpt["estimated_reward_tier"],
+                                    "created_at": rpt["created_at"],
+                                },
+                            )
             else:
                 zero_streak = self._consecutive_zero_signal_on_hypothesis(hid)
                 if eval_rep.ratchet_decision.value == "KEEP":
@@ -1092,4 +1314,9 @@ class MissionOrchestrator:
             "tries": tries_rows,
             "lessons": lessons_rows,
             "report_paths": {k: str(v) for k, v in self.last_report_paths.items()},
+            "assessment_plan": self.assessment_plan.to_dict() if self.assessment_plan is not None else None,
+            "bounty_reports": [
+                {k: v for k, v in r.items() if k != "markdown"}
+                for r in self.bounty_reports_created
+            ],
         }

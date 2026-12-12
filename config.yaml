@@ -49,6 +49,7 @@ mission:
   layer_stagnation_pivot_tries: 4   # pivot away from a layer after 4 straight discards
   profiling_enabled: true       # Phase 0 target architecture/tech-stack profiling
   profiling_iterations: 5       # Phase 0 step budget (auto-shrinks for short max_steps runs)
+  planning_iterations: 3        # Iterative pre-execution plan & tool-selection refinement rounds
   chat_max_iterations: 30       # OperatorChatAgent deep-investigation step budget
 
 offensive:

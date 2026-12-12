@@ -111,6 +111,7 @@ class MissionConfig(BaseModel):
     layer_stagnation_pivot_tries: int = 4
     profiling_enabled: bool = True
     profiling_iterations: int = 5
+    planning_iterations: int = 3
     chat_max_iterations: int = 30
 
     @model_validator(mode="after")
@@ -123,6 +124,8 @@ class MissionConfig(BaseModel):
             )
         if self.profiling_iterations < 0:
             raise ValueError("mission.profiling_iterations must be >= 0")
+        if self.planning_iterations < 1:
+            raise ValueError("mission.planning_iterations must be >= 1")
         return self
 
 

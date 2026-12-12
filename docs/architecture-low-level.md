@@ -356,7 +356,10 @@ erDiagram
 | `GET /api/missions/{id}/artifacts/{filename}` | Download hashed mission artifacts (`target_profile.md`, `results.tsv`, `report.md`, `report.sarif`, `handoff.json`). |
 | `GET /api/events` · `GET /api/diagnostics/startup` · `POST /api/diagnostics/apply` | Query `events.jsonl`, inspect previous-run diagnostics, and apply validated `config.yaml` patches. |
 | `GET /api/onboarding/status` · `POST /api/onboarding/plan` · `/step` · `/complete` | Drive the AI-orchestrated first-run setup wizard. |
-| `WS /ws` · `GET /api/stream` | Real-time WebSocket and SSE streams for activity heartbeats, tool runs, tries, findings, dossier updates, and RAM alerts. |
+| `GET /api/profiles` · `GET /api/profiles/{id}` · `GET /api/profiles/{id}/raw` · `POST /api/profiles/{id}/retest` · `POST /api/profiles/sync` | List, view, download, re-test, and GitHub-sync permanent target `.md` profiles (`profiles/BP-XXXX-APP-NN-*.md`). |
+| `GET /api/bounties` · `POST /api/bounties/create` · `GET /api/bounties/{id}` · `POST /api/bounties/{id}/accounts` | Manage bug bounty program briefs (`bounties/BP-XXXX-*.md`) and operator-provided test accounts. |
+| `GET /api/reports` · `GET /api/reports/{id}` · `GET /api/reports/{id}/raw` | List, view, and download submission-ready qualifying bounty finding reports (`reports/BP-XXXX-RPT-NN-*.md`). |
+| `WS /ws` · `GET /api/stream` | Real-time WebSocket and SSE streams for activity heartbeats, planning ratchet rounds, tool runs, tries, findings, dossier/vault updates, and RAM alerts. |
 
 ---
 
@@ -386,9 +389,30 @@ erDiagram
 | `harness/core/learner.py` | Deterministic outcome classification, info-gain scoring, Keep/Discard ratchet, typed negative constraints, lesson distillation. |
 | `harness/core/verifiers.py` | `EvidenceStore` (`SHA256SUMS`) and 14 deterministic Tier A / Tier B finding verifiers. |
 | `harness/core/orchestrator.py` | Outer multi-hour bounded (50–60 iter) campaign state machine, watchdogs, live steering, pause/resume checkpoints. |
-| `harness/core/chat_agent.py` | Conversational ReAct `OperatorChatAgent` for live Q&A, LAN discovery, and iterative tool investigations. |
+| `harness/core/bounty_docs.py` | `/create-bounty-document` analyzer & `/add-bounty-account` store (`bounties/BP-XXXX-*.md` in private vault). |
+| `harness/core/profile_library.py` | Persistent per-target Markdown profile library (`profiles/BP-XXXX-APP-NN-*.md`) with private GitHub vault sync (`profiles/`, `bounties/`, `reports/`). |
+| `harness/core/bounty_planner.py` | Phase 0a bounty/attachment `.md` intake + Phase 0c `BountyPlanRefiner` Karpathy Keep/Discard planning ratchet (`plan_results.tsv`, 6-axis `score_assessment_plan()`). |
+| `harness/core/bounty_reports.py` | `BountyReportLibrary` & `assess_finding_qualification()` generating submission-ready `reports/BP-XXXX-RPT-NN-*.md` with reward justification and vault sync. |
+| `harness/core/chat_agent.py` | Conversational ReAct `OperatorChatAgent` for live Q&A, skills (`/create-bounty-document`, `/add-bounty-account`), `BP-XXXX`/`APP-NN` ID resolution, `.md` attachments, and iterative tool investigations. |
 | `harness/adapters/` | First-class tool adapters (`network.py`, `web.py`, `surface.py`, `auth.py`, `strix.py`, `code_and_host.py`, `wireless_and_social.py`, `registry.py`). |
 | `harness/tools/` | Built-in zero-dependency Python probes and controllers (`http_probe.py`, `tier1_surface.py`, `tier2_auth.py`, `strixctl.py`). |
 | `harness/reporting/exporter.py` | Exports `report.md`, `report.sarif` (SARIF 2.1.0), and `handoff.json`. |
-| `harness/server/` | FastAPI localhost control plane (`127.0.0.1:8787`), WebSocket/SSE hub, and 6-tab HTML/CSS/JS operator UI. |
+| `harness/server/` | FastAPI localhost control plane (`127.0.0.1:8787`), WebSocket/SSE hub, and 7-tab HTML/CSS/JS operator UI. |
 | `harness/cli.py` | CLI commands: `harness serve`, `harness setup`, `harness doctor`, `harness diagnostics`, `harness verify-scope`. |
+
+---
+
+## 10. Bounty-Driven Pre-Execution Karpathy Planning Ratchet & Qualifying Reports
+
+When a mission launches with a bounty brief (`BP-XXXX` or an attached `.md` file in chat), `MissionOrchestrator` executes a strict 5-stage sequence before and during execution:
+
+```mermaid
+flowchart LR
+    A["Phase 0a: Intake<br/>Parse BP-XXXX / attached .md<br/>+ Vault Profile + Test Accounts<br/>Enforce Out-of-Scope & Must-Not-Do"] --> B["Phase 0b: Initial Profiling<br/>TargetProfiler -> Initial .md Profile<br/>profiles/BP-XXXX-APP-NN-slug.md"]
+    B --> C["Phase 0c: Karpathy Plan Ratchet<br/>BountyPlanRefiner (N rounds)<br/>6-Axis Metric -> KEEP / DISCARD<br/>plan_results.tsv + assessment_plan.md"]
+    C --> D["Execution: OODA Campaign<br/>Excluded layers = NOT_APPLICABLE<br/>Hypotheses ordered by reward ROI"]
+    D --> E["Qualifying Finding Reports<br/>assess_finding_qualification()<br/>reports/BP-XXXX-RPT-NN-slug.md<br/>Auto-commit & push to Private Vault"]
+```
+
+- **Karpathy Planning Ratchet (`BountyPlanRefiner`):** Reuses `ResultsLedger` (`mission_dir/plan_results.tsv`) and evaluates every candidate plan mutation against a deterministic 100-point rubric (`policy_compliance` 25 pts, `reward_alignment` 25 pts, `tool_realism` 20 pts, `surface_leverage` 15 pts, `harness_staging` 10 pts, `breadth_clarity` 5 pts). Strictly higher-scoring mutations are kept (`KEEP`); regressions are discarded (`DISCARD`) and logged so later rounds do not repeat failed mutations.
+- **Submission-Ready Qualifying Reports (`BountyReportLibrary`):** Whenever `DeterministicVerifier` confirms a Tier A or Tier B finding, `assess_finding_qualification()` checks in-scope/out-of-scope rules, non-qualifying exclusions, qualifying vulnerability matches, and reward-tier tables. Qualifying findings are persisted to `reports/BP-XXXX-RPT-NN-<slug>.md` in `michalkonik/bounties-hunter-vault`, synced automatically, and surfaced in the UI with one-click **Copy .md** and **Download .md**.

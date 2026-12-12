@@ -324,7 +324,7 @@ class ProfileLibrary:
         if not self.repo_dir or not (self.repo_dir / ".git").exists():
             return {"ok": False, "status": "not_a_git_repo", **self.get_repo_status()}
         with self._git_lock:
-            add_paths = [f"{d}/" for d in ("profiles", "bounties") if (self.repo_dir / d).exists()]
+            add_paths = [f"{d}/" for d in ("profiles", "bounties", "reports") if (self.repo_dir / d).exists()]
             if not add_paths:
                 return {"ok": False, "status": "nothing_to_stage", **self.get_repo_status()}
             rc_add, _, err_add = self._run_git(["add", *add_paths])
@@ -803,6 +803,56 @@ class ProfileLibrary:
             timestamp=now,
         )
         return self._save_profile(meta)
+
+    def apply_refined_plan(
+        self,
+        target: str,
+        *,
+        mission_id: str,
+        plan_dict: dict[str, Any],
+    ) -> dict[str, Any] | None:
+        """Persist the iteratively refined assessment plan & tooling selection onto the target profile."""
+        norm = normalize_profile_target(target)
+        slug = target_to_slug(norm)
+        meta = self._load_meta(slug)
+        if meta is None:
+            return None
+        now = _utc_now()
+        selected_tools = [str(t) for t in (plan_dict.get("selected_tools") or []) if str(t).strip()]
+        selected_harnesses = [str(h) for h in (plan_dict.get("selected_harnesses") or []) if str(h).strip()]
+        if selected_tools:
+            meta["selected_tools"] = selected_tools
+        if selected_harnesses:
+            meta["selected_harnesses"] = selected_harnesses
+        plan_steps: list[dict[str, str]] = []
+        for idx, item in enumerate(plan_dict.get("prioritized_layers") or [], 1):
+            tools_s = ", ".join(item.get("tools") or [])
+            harnesses_s = ", ".join(item.get("harnesses") or [])
+            t_label = f"{tools_s}{(' + harnesses: ' + harnesses_s) if harnesses_s else ''}"
+            plan_steps.append(
+                {
+                    "phase": f"P{idx} [{item.get('layer', 'area')}] (prio {int(round(float(item.get('priority', 80))))})",
+                    "tools": t_label or "auto",
+                    "goal": str(item.get("rationale") or "Assess target surface"),
+                }
+            )
+        if plan_steps:
+            meta["recommended_plan"] = plan_steps
+        meta["refined_plan_rounds"] = int(plan_dict.get("rounds_completed") or 0)
+        meta["last_updated"] = now
+        meta.setdefault("update_log", []).append(
+            {
+                "timestamp": now,
+                "mission_id": mission_id,
+                "tool": "bounty_plan_refiner",
+                "summary": (
+                    f"Completed {plan_dict.get('rounds_completed', 3)}-round iterative plan refinement: "
+                    f"{len(selected_tools)} tool(s), {len(selected_harnesses)} secondary harness(es), "
+                    f"{len(plan_dict.get('excluded_layers') or [])} policy exclusion(s)."
+                ),
+            }
+        )
+        return self._save_profile(meta, sync_reason=f"refined plan ({plan_dict.get('rounds_completed', 3)} rounds)")
 
     @staticmethod
     def _touch_tool_used(meta: dict[str, Any], *, tool_name: str, summary: str, timestamp: str) -> None:
