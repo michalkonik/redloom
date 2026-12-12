@@ -1236,7 +1236,11 @@ function connectWS() {
       appendChat("system", `Negative constraint learned [${p.constraint_type}] ${p.pattern}: ${p.remediation}`);
     }
     if (msg.type === "layer_pivot") {
-      appendChat("system", `LAYER PIVOT: ${p.layer} marked DEAD_VECTOR after ${p.streak} straight discards — loop moves to the next coverage area.`);
+      const why = p.streak ? `after ${p.streak} straight discards` : (p.reason || "stagnation");
+      appendChat("system", `LAYER PIVOT: ${p.layer} marked DEAD_VECTOR ${why} — loop moves to the next coverage area.`);
+    }
+    if (msg.type === "status_change") {
+      appendChat("system", `Mission status: ${p.status || p.from || "?"}${p.to ? " \u2192 " + p.to : ""}${p.reason ? " (" + p.reason + ")" : ""}`);
     }
     if (msg.type === "coverage_update") {
       if (p.iterations) {

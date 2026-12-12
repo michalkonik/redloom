@@ -119,6 +119,18 @@ class CoverageMatrix:
     def rows(self, mission_id: str) -> list[dict[str, Any]]:
         return self.store.list_coverage_areas(mission_id)
 
+    def mark_layer_saturated(self, mission_id: str, layer: str, *, reason: str) -> int:
+        """Close APPLICABLE/IN_PROGRESS areas of a layer whose tier-ceiling commands keep
+        reproducing identical (duplicate) commands. Without this the below-floor requeue
+        can livelock: duplicates never advance tier_tested, so the same capped area is
+        picked forever and no iteration ever gets counted."""
+        closed = 0
+        for row in self.rows(mission_id):
+            if str(row["layer"]) == layer and str(row["status"]) in ("APPLICABLE", "IN_PROGRESS"):
+                self.store.update_coverage_area(mission_id, str(row["area_key"]), status="COVERED", reason=reason)
+                closed += 1
+        return closed
+
     def register_try(self, mission_id: str, *, layer: str, tier: int, proven: bool) -> None:
         """Record one executed iteration against the first area matching the layer."""
         for row in self.rows(mission_id):

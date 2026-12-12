@@ -56,6 +56,7 @@ class ToolRunner:
         tools_root: Path | None = None,
         custom_executor: ToolExecutorFn | None = None,
         on_heartbeat: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
+        replay_below_floor: Callable[[], bool] | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -67,7 +68,16 @@ class ToolRunner:
         self.event_logger = event_logger
         self.tools_root = tools_root
         self._custom_executor = custom_executor
+        # Below the iteration floor, one replay per command per wave is allowed: a wave
+        # brings new knowledge (profile, assets, constraints), so re-testing a known
+        # command is a legitimate new experiment. reset_replay_allowance() re-arms it.
+        self._replay_below_floor = replay_below_floor
+        self._replayed_hashes: set[str] = set()
         self._on_heartbeat = on_heartbeat
+
+    def reset_replay_allowance(self) -> None:
+        """Re-arm one replay per command (called on each wave escalation)."""
+        self._replayed_hashes.clear()
 
     async def _exec_subprocess(
         self,
@@ -209,7 +219,10 @@ class ToolRunner:
 
             # 2. Anti-loop duplicate command check
             prior = self.store.find_try_by_hash(mission_id, last_hash)
-            if prior is not None:
+            if prior is not None and self._replay_below_floor is not None and self._replay_below_floor() and last_hash not in self._replayed_hashes:
+                # Wave re-test: identical command, but new wave knowledge — run it once this wave.
+                self._replayed_hashes.add(last_hash)
+            elif prior is not None:
                 if self.event_logger:
                     self.event_logger.info(
                         EventCategory.TOOL,

@@ -331,6 +331,10 @@ class HypothesisPlanner:
         if open_same:
             return [int(open_same[0]["id"])]
         new_tier = min(int(area["tier_tested"]) + 1, max_tier)
+        if new_tier == int(area["tier_tested"]):
+            # Already at the tier ceiling: a same-tier re-queue would re-run an identical
+            # command (duplicate-guard bait). Hand control to wave follow-up synthesis.
+            return []
         hid = self.store.add_hypothesis(
             mission_id,
             title=f"Deepen {area['title']} — tier {new_tier} ({target})",
@@ -419,6 +423,41 @@ class HypothesisPlanner:
                 )
         return created
 
+    def synthesize_retest_wave(self, mission_id: str, *, target: str, wave: int) -> list[int]:
+        """Deterministic wave fallback: queue one re-test per previously-tested layer.
+
+        Used when deepening and asset cross-seeding are exhausted but the iteration
+        floor is still unmet. Commands may repeat; the runner allows one replay per
+        command per wave (the wave brings new knowledge, making it a new experiment).
+        Layers already blacklisted as DEAD_VECTOR are skipped.
+        """
+        dead = {
+            str(c.get("pattern") or "")
+            for c in self.store.list_constraints(mission_id)
+            if str(c.get("constraint_type")) == "DEAD_VECTOR"
+        }
+        created: list[int] = []
+        seen_layers: set[str] = set()
+        for row in CoverageMatrix(self.store).rows(mission_id):
+            layer = str(row["layer"])
+            if layer in seen_layers or layer in dead or int(row["tries"]) < 1:
+                continue
+            seen_layers.add(layer)
+            hid = self.store.add_hypothesis(
+                mission_id,
+                title=f"Wave {wave} re-test {layer} with updated knowledge ({target})",
+                component=f"area-{row['area_key']}",
+                layer=layer,
+                priority=float(row["priority"]) + 1.0 * wave,
+                tier=max(1, int(row["tier_tested"])),
+                rationale=(
+                    f"Wave {wave}: deepening and follow-ups exhausted below the iteration floor; "
+                    f"re-test {layer} — replayed with the current profile, assets, and constraints this time."
+                ),
+            )
+            created.append(hid)
+        return created
+
     async def synthesize_wave(
         self,
         mission_id: str,
@@ -445,7 +484,7 @@ class HypothesisPlanner:
             target=target,
             min_tries_per_area=min_tries_per_area,
             max_tier=max_tier,
-        ) or self.synthesize_followup_hypotheses(mission_id, wave)
+        ) or self.synthesize_followup_hypotheses(mission_id, wave) or self.synthesize_retest_wave(mission_id, target=target, wave=wave)
         if self.router is None:
             return created
 

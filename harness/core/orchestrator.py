@@ -127,6 +127,7 @@ class MissionOrchestrator:
             event_logger=event_logger,
             tools_root=config.paths.resolve_tools_root(),
             custom_executor=custom_executor,
+            replay_below_floor=lambda: self.current_wave > 1 and self.iterations_counted < self.config.mission.min_iterations,
             on_heartbeat=lambda hb: self._emit_ui("tool_heartbeat", hb),
         )
 
@@ -143,6 +144,7 @@ class MissionOrchestrator:
         self.target_profile = TargetProfile.load_existing(self.target, self.mission_dir)
         self.current_wave = 1
         self._layer_discard_streak: dict[str, int] = {}
+        self._layer_dup_streak: dict[str, int] = {}
         self._pause_event = asyncio.Event()
         self._pause_event.set()  # set == running, clear == paused
         self._stop_requested = False
@@ -583,6 +585,7 @@ class MissionOrchestrator:
     async def _escalate_wave(self, *, reason: str) -> list[int]:
         """Adaptive wave: synthesize the next hypothesis batch from everything learned so far."""
         self.current_wave += 1
+        self.runner.reset_replay_allowance()  # wave knowledge changed: re-tests become new experiments
         under: list[str] = []
         for row in self.coverage.rows(self.mission_id):
             if str(row["status"]) in ("COVERED", "NOT_APPLICABLE", "CLOSED"):
@@ -778,6 +781,35 @@ class MissionOrchestrator:
             if special == "DUPLICATE_TRY":
                 attempts = int(hyp["attempts"]) + 1
                 self.store.update_hypothesis(hid, attempts=attempts, status="EXHAUSTED" if attempts >= int(hyp["max_attempts"]) else "PENDING")
+                dup_layer = str(hyp.get("layer") or "")
+                if dup_layer:
+                    dup_streak = self._layer_dup_streak.get(dup_layer, 0) + 1
+                    self._layer_dup_streak[dup_layer] = dup_streak
+                    if dup_streak >= self.config.mission.layer_stagnation_pivot_tries:
+                        # The layer's technique genealogy is exhausted at its tier ceiling:
+                        # close its areas and blacklist the layer so the below-floor requeue
+                        # moves on instead of livelocking on identical duplicate commands.
+                        self._layer_dup_streak[dup_layer] = 0
+                        closed = self.coverage.mark_layer_saturated(
+                            self.mission_id,
+                            dup_layer,
+                            reason=(
+                                f"duplicate-guard saturation: {dup_streak} consecutive identical commands "
+                                f"at tier ceiling in layer {dup_layer}"
+                            ),
+                        )
+                        if closed:
+                            self.store.add_constraint(
+                                self.mission_id,
+                                scope_key=dup_layer,
+                                constraint_type="DEAD_VECTOR",
+                                pattern=dup_layer,
+                                remediation="Deeper tiers reproduce identical commands; pivot to other layers or wave follow-ups.",
+                            )
+                            await self._emit_ui(
+                                "layer_pivot",
+                                {"layer": dup_layer, "reason": "duplicate-guard saturation", "areas_closed": closed},
+                            )
                 continue
 
             if special == "DEFERRED_RAM":
@@ -806,6 +838,7 @@ class MissionOrchestrator:
             attempts = int(hyp["attempts"]) + 1
             proven = eval_rep.outcome_class in (OutcomeClass.PROOF_A, OutcomeClass.PROOF_B)
             self.iterations_counted += 1
+            self._layer_dup_streak[str(hyp.get("layer") or "")] = 0
             self.coverage.register_try(
                 self.mission_id,
                 layer=str(hyp["layer"]),
