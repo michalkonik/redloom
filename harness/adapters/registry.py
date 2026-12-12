@@ -17,6 +17,7 @@ from harness.adapters.code_and_host import (
     TrivyAdapter,
 )
 from harness.adapters.network import NetExecAdapter, NmapAdapter, TestSSLAdapter
+from harness.adapters.surface import ApiExhaustionAdapter, SideDoorAdapter, SurfaceIntelAdapter
 from harness.adapters.web import HttpProbeAdapter, NucleiAdapter, ReconWebAdapter, SqlmapAdapter
 from harness.adapters.wireless_and_social import (
     SocialPostureAdapter,
@@ -53,6 +54,9 @@ class AdapterRegistry:
             ReconWebAdapter(),
             SqlmapAdapter(),
             HttpProbeAdapter(),
+            SurfaceIntelAdapter(),
+            SideDoorAdapter(),
+            ApiExhaustionAdapter(),
             SemgrepAdapter(),
             GitleaksAdapter(),
             TrivyAdapter(),

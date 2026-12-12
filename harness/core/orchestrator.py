@@ -109,6 +109,7 @@ class MissionOrchestrator:
             router=router,
             offensive_mode=allowlist.offensive_mode,
             breadth_first_tries=config.mission.min_tries_per_area,
+            check_tool_availability=custom_executor is None,
         )
         self.learner = LearningRatchet(
             self.store,

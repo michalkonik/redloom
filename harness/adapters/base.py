@@ -62,6 +62,16 @@ class ToolAdapter(ABC):
             return ["kali-run", exe]
         return [exe]
 
+    def binary_available(self, tools_root: Path | None = None) -> bool:
+        """True when resolve_binary points at an existing executable. Planners use this to
+        stop wasting iterations on tools that are not installed on this host (the exit-127
+        TOOL_CRASH class that burned 3/8 iterations in the first live ITC campaign)."""
+        cmd = self.resolve_binary(tools_root)
+        if not cmd:
+            return False
+        exe = cmd[0]
+        return Path(exe).exists() or shutil.which(exe) is not None
+
     def build_command(
         self,
         target: str,
