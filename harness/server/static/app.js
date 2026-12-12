@@ -11,6 +11,8 @@ let renderedApprovalIds = new Set();
 let approvalSummaries = {};
 let archState = { core: {}, tools: [], plan: [] };
 let expandedTools = new Set();
+let dossierState = { targets: [], total_targets: 0, total_verified_findings: 0, total_candidate_findings: 0, total_tools_run: 0 };
+let collapsedDossiers = new Set();
 let liveActivity = {
   phase: "IDLE",
   status: "IDLE",
@@ -46,6 +48,275 @@ function selectTab(name) {
   document.querySelectorAll(".tab-panel").forEach((p) => p.classList.toggle("active", p.id === "tab-" + name));
   if (name === "events") loadEvents();
   if (name === "architecture") loadArchitecture();
+  if (name === "findings") loadFindingsDossier();
+}
+
+function initWorkspaceResizer() {
+  const resizer = document.getElementById("workspace-resizer");
+  const ws = document.querySelector(".workspace");
+  if (!resizer || !ws) return;
+  const saved = localStorage.getItem("bh_left_pane_pct");
+  if (saved) ws.style.setProperty("--left-pane-width", saved);
+
+  let dragging = false;
+  resizer.addEventListener("mousedown", (e) => {
+    dragging = true;
+    resizer.classList.add("dragging");
+    document.body.style.cursor = "col-resize";
+    e.preventDefault();
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    const rect = ws.getBoundingClientRect();
+    if (rect.width <= 0) return;
+    const pct = Math.min(72, Math.max(28, ((e.clientX - rect.left) / rect.width) * 100));
+    const val = `${pct.toFixed(1)}%`;
+    ws.style.setProperty("--left-pane-width", val);
+    localStorage.setItem("bh_left_pane_pct", val);
+  });
+  window.addEventListener("mouseup", () => {
+    if (!dragging) return;
+    dragging = false;
+    resizer.classList.remove("dragging");
+    document.body.style.cursor = "";
+  });
+}
+
+function isChatNearBottom() {
+  const stream = document.getElementById("chat-stream");
+  if (!stream) return true;
+  return stream.scrollHeight - stream.scrollTop - stream.clientHeight < 120;
+}
+
+function scrollChatIfNearBottom(force = false) {
+  const stream = document.getElementById("chat-stream");
+  const btn = document.getElementById("btn-jump-latest");
+  if (!stream) return;
+  if (force || isChatNearBottom()) {
+    stream.scrollTop = stream.scrollHeight;
+    if (btn) btn.classList.remove("visible");
+  } else if (btn) {
+    btn.classList.add("visible");
+  }
+}
+
+function jumpChatToBottom() {
+  scrollChatIfNearBottom(true);
+}
+
+function initChatScrollWatcher() {
+  const stream = document.getElementById("chat-stream");
+  const btn = document.getElementById("btn-jump-latest");
+  if (!stream || !btn) return;
+  stream.addEventListener("scroll", () => {
+    if (isChatNearBottom()) btn.classList.remove("visible");
+  });
+}
+
+async function loadFindingsDossier() {
+  try {
+    const resp = await fetch("/api/findings");
+    if (!resp.ok) return;
+    dossierState = await resp.json();
+    renderFindingsDossier();
+  } catch (_err) {
+    // ignore transient fetch errors
+  }
+}
+
+function toggleDossierCard(targetKey) {
+  if (collapsedDossiers.has(targetKey)) collapsedDossiers.delete(targetKey);
+  else collapsedDossiers.add(targetKey);
+  renderFindingsDossier();
+}
+
+async function exportFindingsMarkdown() {
+  try {
+    const resp = await fetch("/api/findings/export");
+    const text = resp.ok ? await resp.text() : `Failed to export dossier (${resp.status})`;
+    document.getElementById("artifact-title").textContent = "target_findings_dossier.md";
+    document.getElementById("artifact-body").textContent = text;
+    document.getElementById("artifact-modal").classList.add("open");
+  } catch (err) {
+    appendChat("error", "Failed to export findings: " + String(err));
+  }
+}
+
+async function clearFindingsDossier() {
+  try {
+    const resp = await fetch("/api/findings/clear", { method: "POST" });
+    if (resp.ok) {
+      dossierState = await resp.json();
+      collapsedDossiers.clear();
+      renderFindingsDossier();
+    }
+  } catch (_err) {
+    // ignore
+  }
+}
+
+function renderFindingsDossier() {
+  const listEl = document.getElementById("findings-list");
+  if (!listEl) return;
+  const targets = dossierState.targets || [];
+  const totalTargets = dossierState.total_targets ?? targets.length;
+  const totalVerified = dossierState.total_verified_findings ?? 0;
+  const totalSignals = dossierState.total_candidate_findings ?? 0;
+  const totalTools = dossierState.total_tools_run ?? 0;
+
+  const setText = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = String(val); };
+  setText("stat-targets", totalTargets);
+  setText("stat-verified", totalVerified);
+  setText("stat-signals", totalSignals);
+  setText("stat-tools", totalTools);
+
+  const fCnt = document.getElementById("cnt-findings");
+  if (fCnt) {
+    const badgeVal = totalVerified + totalSignals > 0 ? totalVerified + totalSignals : totalTargets;
+    fCnt.textContent = String(badgeVal);
+    fCnt.classList.toggle("alert", totalVerified > 0);
+  }
+
+  const filterEl = document.getElementById("findings-filter");
+  const q = filterEl ? filterEl.value.trim().toLowerCase() : "";
+  const filtered = q
+    ? targets.filter((t) => JSON.stringify(t).toLowerCase().includes(q))
+    : targets;
+
+  if (!filtered.length) {
+    listEl.innerHTML = `<div class="msg system">${
+      targets.length
+        ? "No documented targets match the current filter."
+        : "No targets or findings documented yet. Run a LAN discovery, target investigation, or mission to populate this dossier incrementally."
+    }</div>`;
+    return;
+  }
+
+  const kindLabel = (k) => {
+    if (k === "web_app") return "WEB APP";
+    if (k === "device") return "DEVICE";
+    if (k === "network") return "NETWORK";
+    return "HOST";
+  };
+
+  listEl.innerHTML = filtered.map((t, idx) => {
+    const tKey = String(t.target || "unknown");
+    const isCollapsed = collapsedDossiers.has(tKey);
+    const verified = t.verified_findings || [];
+    const candidates = t.candidate_findings || [];
+    const ports = t.ports || [];
+    const endpoints = t.endpoints || [];
+    const tools = t.tools_used || [];
+    const ident = t.identity || {};
+    const identEntries = Object.entries(ident).filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== "");
+    const updatedShort = String(t.last_updated || "").slice(11, 19);
+
+    return `
+      <div class="dossier-card ${verified.length ? "has-verified" : ""}">
+        <div class="dossier-card-head" onclick="toggleDossierCard('${escapeHtml(tKey).replaceAll("'", "&#39;")}')">
+          <div class="row" style="min-width:0; flex:1;">
+            <span class="badge badge-info">${kindLabel(t.kind)}</span>
+            <span class="dossier-target-title">${escapeHtml(tKey)}</span>
+          </div>
+          <div class="row" style="flex-shrink:0; gap:5px;">
+            ${verified.length ? `<span class="badge badge-RED">${verified.length} VERIFIED</span>` : ""}
+            ${candidates.length ? `<span class="badge badge-ORANGE">${candidates.length} SIGNALS</span>` : ""}
+            ${ports.length ? `<span class="badge badge-GREEN">${ports.length} PORTS</span>` : ""}
+            <span class="badge badge-muted">${tools.length} TOOLS</span>
+            ${updatedShort ? `<span class="mono" style="font-size:10px;color:var(--muted);">${escapeHtml(updatedShort)}</span>` : ""}
+            <span class="mono" style="color:var(--muted);">${isCollapsed ? "+" : "&minus;"}</span>
+          </div>
+        </div>
+        ${isCollapsed ? "" : `
+          <div class="dossier-card-body">
+            ${identEntries.length ? `
+              <div>
+                <div class="dossier-section-title">Target Identity &amp; Metadata</div>
+                <div class="dossier-kv-grid">
+                  ${identEntries.map(([k, v]) => `<div class="dossier-kv"><span>${escapeHtml(k)}:</span><strong>${escapeHtml(v)}</strong></div>`).join("")}
+                </div>
+              </div>
+            ` : ""}
+
+            ${verified.length ? `
+              <div>
+                <div class="dossier-section-title">Verified Tier A/B Findings (${verified.length})</div>
+                ${verified.map((f) => `
+                  <div class="dossier-finding-item verified">
+                    <div class="row" style="justify-content:space-between;">
+                      <div><span class="badge badge-RED">${escapeHtml(f.tier || "A")} / ${escapeHtml(f.severity || "HIGH")}</span> <strong>${escapeHtml(f.title || "")}</strong></div>
+                      ${f.cve_cwe ? `<span class="mono" style="color:var(--muted);">${escapeHtml(f.cve_cwe)}</span>` : ""}
+                    </div>
+                    <div class="mono" style="font-size:11px;color:var(--muted);">Asset: ${escapeHtml(f.affected_asset || tKey)} | Verifier: ${escapeHtml(f.verifier_type || "deterministic")}</div>
+                    <div>${escapeHtml(f.proof_summary || "")}</div>
+                  </div>
+                `).join("")}
+              </div>
+            ` : ""}
+
+            ${candidates.length ? `
+              <div>
+                <div class="dossier-section-title">Observed Signals &amp; Candidate Findings (${candidates.length})</div>
+                ${candidates.map((c) => `
+                  <div class="dossier-finding-item">
+                    <div class="row" style="justify-content:space-between;">
+                      <div><span class="badge badge-ORANGE">${escapeHtml(c.severity || "INFO")}</span> <strong>${escapeHtml(c.title || "")}</strong></div>
+                      <span class="badge badge-muted">${escapeHtml(c.tool || "")}</span>
+                    </div>
+                    ${c.evidence ? `<div class="mono" style="font-size:11px;color:var(--muted);">${escapeHtml(c.evidence)}</div>` : ""}
+                  </div>
+                `).join("")}
+              </div>
+            ` : ""}
+
+            ${ports.length ? `
+              <div>
+                <div class="dossier-section-title">Open Ports &amp; Services (${ports.length})</div>
+                <div class="port-pill-list">
+                  ${ports.map((p) => `<span class="port-pill">${escapeHtml(p.port)}/${escapeHtml(p.proto || "tcp")} ${escapeHtml(p.service || "")}${p.version ? ` (${escapeHtml(p.version)})` : ""}</span>`).join("")}
+                </div>
+              </div>
+            ` : ""}
+
+            ${endpoints.length ? `
+              <div>
+                <div class="dossier-section-title">Discovered Endpoints (${endpoints.length})</div>
+                <div class="mono" style="font-size:11px;display:flex;flex-direction:column;gap:2px;">
+                  ${endpoints.slice(0, 25).map((ep) => `<div>&bull; ${escapeHtml(ep)}</div>`).join("")}
+                  ${endpoints.length > 25 ? `<div style="color:var(--muted);">...and ${endpoints.length - 25} more</div>` : ""}
+                </div>
+              </div>
+            ` : ""}
+
+            <div>
+              <div class="dossier-section-title">Tools Used (${tools.length})</div>
+              ${tools.length ? tools.slice().reverse().map((tr, tIdx) => {
+                const argsStr = Array.isArray(tr.args) && tr.args.length ? tr.args.join(" ") : "";
+                const preId = `dos-pre-${idx}-${tIdx}`;
+                const isErr = tr.status === "ERROR";
+                return `
+                  <div class="dossier-tool-row">
+                    <div class="row" style="justify-content:space-between;">
+                      <div class="row" style="gap:6px;">
+                        <strong class="mono">${escapeHtml(tr.tool)}</strong>
+                        <span class="badge ${isErr ? "badge-RED" : "badge-GREEN"}">${escapeHtml(tr.status || "DONE")}</span>
+                        <span class="mono" style="color:var(--muted);">${Number(tr.duration_s || 0).toFixed(1)}s</span>
+                        ${tr.timestamp ? `<span class="mono" style="font-size:10px;color:var(--muted);">${escapeHtml(String(tr.timestamp).slice(11, 19))}</span>` : ""}
+                      </div>
+                      ${tr.stdout_excerpt ? `<button class="small" onclick="const el=document.getElementById('${preId}'); el.style.display=el.style.display==='none'?'block':'none';">Output</button>` : ""}
+                    </div>
+                    ${argsStr ? `<div class="mono" style="font-size:11px;color:var(--muted);">Args: ${escapeHtml(argsStr)}</div>` : ""}
+                    ${tr.summary ? `<div style="font-size:12px;">${escapeHtml(tr.summary)}</div>` : ""}
+                    ${tr.stdout_excerpt ? `<pre id="${preId}" class="dossier-tool-pre mono" style="display:none;">${escapeHtml(tr.stdout_excerpt)}</pre>` : ""}
+                  </div>
+                `;
+              }).join("") : `<div style="color:var(--muted);">Discovered passively (no active tools run against this target yet).</div>`}
+            </div>
+          </div>
+        `}
+      </div>
+    `;
+  }).join("");
 }
 
 async function loadArchitecture() {
@@ -319,11 +590,12 @@ function tickActivityTimers() {
 
 function appendChat(role, text, extraHtml = "") {
   const stream = document.getElementById("chat-stream");
+  const shouldStick = role === "operator" || isChatNearBottom();
   const div = document.createElement("div");
   div.className = "msg " + role;
   div.innerHTML = `<div class="msg-meta"><span>${role.toUpperCase()}</span><span>${nowTimeStr()}</span></div><div>${escapeHtml(text)}</div>${extraHtml}`;
   stream.appendChild(div);
-  stream.scrollTop = stream.scrollHeight;
+  scrollChatIfNearBottom(shouldStick);
 }
 
 function renderTryCard(t) {
@@ -355,7 +627,7 @@ function renderTryCard(t) {
     <div><strong>Lesson:</strong> ${escapeHtml(t.lesson_learned || "")}</div>
   `;
   stream.appendChild(div);
-  stream.scrollTop = stream.scrollHeight;
+  scrollChatIfNearBottom();
 }
 
 async function openArtifact(filename) {
@@ -463,7 +735,7 @@ function renderChatToolStart(p) {
     ${p.rationale ? `<div>${escapeHtml(p.rationale)}</div>` : ""}
   `;
   stream.appendChild(div);
-  stream.scrollTop = stream.scrollHeight;
+  scrollChatIfNearBottom();
 }
 
 function renderChatToolResult(r) {
@@ -494,7 +766,7 @@ function renderChatToolResult(r) {
     ${r.stdout_excerpt ? `<pre id="${rawId}" class="mono" style="display:none;margin:6px 0 0;padding:6px;background:rgba(0,0,0,0.25);border-radius:4px;max-height:240px;overflow:auto;white-space:pre-wrap;">${escapeHtml(r.stdout_excerpt)}</pre>` : ""}
   `;
   if (!existing) stream.appendChild(div);
-  stream.scrollTop = stream.scrollHeight;
+  scrollChatIfNearBottom();
 }
 
 function renderApprovalCard(card) {
@@ -519,7 +791,7 @@ function renderApprovalCard(card) {
     </div>
   `;
   stream.appendChild(div);
-  stream.scrollTop = stream.scrollHeight;
+  scrollChatIfNearBottom();
 }
 
 function markApprovalResolvedUI(approvalId, decision) {
@@ -745,14 +1017,8 @@ async function refreshMission() {
   `).join("");
 
   const fl = document.getElementById("findings-list");
-  if (findings.length) {
-    fl.innerHTML = findings.map((f) => `
-      <div class="step-card" style="margin-bottom:8px;">
-        <div><span class="badge badge-RED">${escapeHtml(f.tier)} / ${escapeHtml(f.severity)}</span> <strong>${escapeHtml(f.title)}</strong></div>
-        <div class="mono">Asset: ${escapeHtml(f.affected_asset)} | Verifier: ${escapeHtml(f.verifier_type)} | ${escapeHtml(f.cve_cwe)}</div>
-        <div>${escapeHtml(f.proof_summary)}</div>
-      </div>
-    `).join("");
+  if (fl && (findings.length || tries.length)) {
+    loadFindingsDossier();
   }
 }
 
@@ -928,13 +1194,19 @@ function connectWS() {
     }
     if (msg.type === "approval_requested") renderApprovalCard(p);
     if (msg.type === "approval_resolved") markApprovalResolvedUI(p.approval_id, p.decision);
+    if (msg.type === "dossier_updated") {
+      dossierState = p;
+      renderFindingsDossier();
+    }
     if (msg.type === "try_recorded") {
       renderTryCard(p);
       refreshMission();
+      loadFindingsDossier();
     }
     if (msg.type === "finding_verified") {
       appendChat("agent", `PROVEN [${p.tier}/${p.severity}] ${p.title} on ${p.affected_asset}`);
       refreshMission();
+      loadFindingsDossier();
     }
     if (msg.type === "resource_alert") {
       appendChat(p.level === "RED" || p.level === "ORANGE" ? "error" : "system", `[RAM ${p.level}] ${p.message}`);
@@ -962,8 +1234,11 @@ function connectWS() {
   };
 }
 
+initWorkspaceResizer();
+initChatScrollWatcher();
 loadHealth();
 loadArchitecture();
+loadFindingsDossier();
 loadModels();
 loadStartupDiagnostics();
 loadEvents();

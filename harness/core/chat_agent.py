@@ -28,6 +28,7 @@ from typing import Any, Awaitable, Callable
 
 from harness.adapters.registry import AdapterRegistry
 from harness.config import HarnessConfig
+from harness.core.dossier import TargetDossierStore
 from harness.core.event_log import EventCategory, EventLogger
 from harness.core.host_doctor import HostDoctor
 from harness.core.planner import detect_command_type
@@ -316,12 +317,14 @@ class OperatorChatAgent:
         event_logger: EventLogger | None = None,
         on_ui_event: EventCallback | None = None,
         custom_executor: ToolExecutorFn | None = None,
+        dossier: TargetDossierStore | None = None,
         max_iterations: int = 10,
     ) -> None:
         self.config = config
         self.router = router
         self.resource_guard = resource_guard
         self.tools_root = Path(tools_root)
+        self.dossier = dossier or TargetDossierStore(self.tools_root / "logs" / "target_dossier.json")
         self.doctor = HostDoctor(tools_root=self.tools_root)
         self.adapters = adapters or AdapterRegistry(
             auto_discover=bool(getattr(config.offensive, "auto_discover_installed_tools", True)),
@@ -732,6 +735,11 @@ class OperatorChatAgent:
             by_ip[ip] for ip in sorted(by_ip.keys(), key=lambda x: tuple(int(p) for p in x.split(".")))
         ]
         self.last_discovered_devices = sorted_devices
+        self.dossier.record_lan_devices(
+            sorted_devices,
+            subnet=primary_subnet,
+            wifi_ssid=str(net.get("wifi_ssid") or ""),
+        )
 
         lines = [
             f"WiFi SSID: {net.get('wifi_ssid') or 'Not detected / Wired LAN'}",
@@ -1571,6 +1579,8 @@ class OperatorChatAgent:
                     }
 
                     await self._emit("chat_tool_result", rec.to_dict())
+                    self.dossier.record_tool_run(rec.to_dict())
+                    await self._emit("dossier_updated", self.dossier.build_snapshot())
                     updated_plan = self._build_dynamic_plan(
                         message=message,
                         target=effective_target,

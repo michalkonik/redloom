@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Bounties Hunter — Local Security Assessment Harness</title>
-  <link rel="stylesheet" href="/static/styles.css?v=6" />
+  <link rel="stylesheet" href="/static/styles.css?v=7" />
 </head>
 <body>
   <header class="topbar">
@@ -86,8 +86,11 @@
         </div>
       </div>
 
-      <div id="chat-stream" class="chat-stream">
-        <div class="msg system"><div class="msg-meta"><span>SYSTEM</span></div><div>Ask anything about this host, installed tools, configuration, local network, or limitations — or describe a target directly in chat to start an assessment. The session target will be highlighted automatically.</div></div>
+      <div id="chat-stream-wrap" class="chat-stream-wrap">
+        <div id="chat-stream" class="chat-stream">
+          <div class="msg system"><div class="msg-meta"><span>SYSTEM</span></div><div>Ask anything about this host, installed tools, configuration, local network, or limitations — or describe a target directly in chat to start an assessment. The session target will be highlighted automatically.</div></div>
+        </div>
+        <button id="btn-jump-latest" class="jump-latest" onclick="jumpChatToBottom()">&darr; Jump to latest</button>
       </div>
 
       <div class="chat-input-bar">
@@ -95,6 +98,8 @@
         <button id="btn-send" class="primary" onclick="sendPromptOrSteer()">Send</button>
       </div>
     </section>
+
+    <div id="workspace-resizer" class="workspace-resizer" title="Drag to resize panes"></div>
 
     <!-- Right: Live Side Panels -->
     <aside class="side-pane">
@@ -134,21 +139,54 @@
         </div>
 
         <div id="tab-hypotheses" class="tab-panel">
-          <table>
-            <thead><tr><th>#</th><th>Status</th><th>Tries</th><th>Prio</th><th>Hypothesis</th></tr></thead>
-            <tbody id="hypotheses-body"></tbody>
-          </table>
+          <div class="table-wrap">
+            <table class="fixed-table">
+              <colgroup>
+                <col style="width:42px;" />
+                <col style="width:110px;" />
+                <col style="width:58px;" />
+                <col style="width:48px;" />
+                <col />
+              </colgroup>
+              <thead><tr><th>#</th><th>Status</th><th>Tries</th><th>Prio</th><th>Hypothesis</th></tr></thead>
+              <tbody id="hypotheses-body"></tbody>
+            </table>
+          </div>
         </div>
 
         <div id="tab-tries" class="tab-panel">
-          <table>
-            <thead><tr><th>#</th><th>Tool</th><th>Outcome</th><th>Dur</th><th>Ratchet</th><th>Lesson</th></tr></thead>
-            <tbody id="tries-body"></tbody>
-          </table>
+          <div class="table-wrap">
+            <table class="fixed-table">
+              <colgroup>
+                <col style="width:42px;" />
+                <col style="width:92px;" />
+                <col style="width:120px;" />
+                <col style="width:54px;" />
+                <col style="width:78px;" />
+                <col />
+              </colgroup>
+              <thead><tr><th>#</th><th>Tool</th><th>Outcome</th><th>Dur</th><th>Ratchet</th><th>Lesson</th></tr></thead>
+              <tbody id="tries-body"></tbody>
+            </table>
+          </div>
         </div>
 
         <div id="tab-findings" class="tab-panel">
-          <div id="findings-list">No verified Tier A/B findings yet.</div>
+          <div class="dossier-toolbar">
+            <div class="dossier-stats" id="dossier-stats">
+              <span class="stat-chip">Targets: <strong id="stat-targets">0</strong></span>
+              <span class="stat-chip">Verified: <strong id="stat-verified">0</strong></span>
+              <span class="stat-chip">Signals: <strong id="stat-signals">0</strong></span>
+              <span class="stat-chip">Tools Run: <strong id="stat-tools">0</strong></span>
+            </div>
+            <div class="row" style="gap:6px;">
+              <input id="findings-filter" placeholder="Filter target, port, tool..." oninput="renderFindingsDossier()" style="flex:1; min-width:140px; padding:4px 8px; font-size:12px;" />
+              <button class="small" onclick="loadFindingsDossier()">Refresh</button>
+              <button class="small" onclick="exportFindingsMarkdown()">Export MD</button>
+              <button class="small danger" onclick="clearFindingsDossier()">Clear</button>
+            </div>
+          </div>
+          <div id="findings-list" class="dossier-list">No targets or findings documented yet. Run a LAN discovery, target investigation, or mission to populate this dossier incrementally.</div>
         </div>
 
         <div id="tab-events" class="tab-panel">
@@ -161,10 +199,18 @@
             </select>
             <button onclick="loadEvents()">Refresh</button>
           </div>
-          <table>
-            <thead><tr><th>Time</th><th>Sev</th><th>Code</th><th>Message</th></tr></thead>
-            <tbody id="events-body"></tbody>
-          </table>
+          <div class="table-wrap">
+            <table class="fixed-table">
+              <colgroup>
+                <col style="width:68px;" />
+                <col style="width:82px;" />
+                <col style="width:155px;" />
+                <col />
+              </colgroup>
+              <thead><tr><th>Time</th><th>Sev</th><th>Code</th><th>Message</th></tr></thead>
+              <tbody id="events-body"></tbody>
+            </table>
+          </div>
         </div>
       </div>
     </aside>
@@ -202,6 +248,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=6"></script>
+  <script src="/static/app.js?v=7"></script>
 </body>
 </html>
