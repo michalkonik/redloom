@@ -320,7 +320,10 @@ class ProfileLibrary:
         if not self.repo_dir or not (self.repo_dir / ".git").exists():
             return {"ok": False, "status": "not_a_git_repo", **self.get_repo_status()}
         with self._git_lock:
-            rc_add, _, err_add = self._run_git(["add", "profiles/"])
+            add_paths = [f"{d}/" for d in ("profiles", "bounties") if (self.repo_dir / d).exists()]
+            if not add_paths:
+                return {"ok": False, "status": "nothing_to_stage", **self.get_repo_status()}
+            rc_add, _, err_add = self._run_git(["add", *add_paths])
             if rc_add != 0:
                 self._last_sync_status = "add_failed"
                 self._last_sync_error = err_add[:240]

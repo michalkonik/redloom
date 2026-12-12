@@ -1238,8 +1238,14 @@ function connectWS() {
     }
     if (msg.type === "profile_library_updated") {
       loadProfiles();
-      if (activeProfileSlug && p.slug === activeProfileSlug) {
+      if (activeProfileSlug && activeVaultKind === "profile" && p.slug === activeProfileSlug) {
         openProfile(activeProfileSlug, false);
+      }
+    }
+    if (msg.type === "bounty_document_created") {
+      loadBounties();
+      if (activeProfileSlug && activeVaultKind === "bounty" && p.slug === activeProfileSlug) {
+        openBounty(activeProfileSlug, false);
       }
     }
     if (msg.type === "wave_synthesized") {
@@ -1290,7 +1296,9 @@ function connectWS() {
 let pendingAttachments = [];
 let retestAttachments = [];
 let profilesState = { profiles: [], repo: {} };
+let bountiesState = { bounties: [], repo: {} };
 let activeProfileSlug = null;
+let activeVaultKind = "profile"; // "profile" | "bounty"
 
 function readFilesAsAttachments(fileList, maxFiles = 5, maxBytes = 200000) {
   const files = Array.from(fileList || []).slice(0, maxFiles);
@@ -1487,13 +1495,82 @@ async function syncProfilesRepo() {
     const resp = await fetch("/api/profiles/sync", { method: "POST" });
     const data = await resp.json();
     profilesState = { profiles: data.profiles || [], repo: data.repo || {} };
+    bountiesState = { bounties: data.bounties || [], repo: data.repo || {} };
     renderProfilesList();
+    renderBountiesList();
     if (repoEl) {
       const r = data.repo || {};
-      repoEl.textContent = `Profiles repo: ${r.repo_url || r.repo_dir} [${r.last_sync_status || "done"}]`;
+      repoEl.textContent = `Vault repo: ${r.repo_url || r.repo_dir} [${r.last_sync_status || "done"}]`;
     }
   } catch (err) {
     if (repoEl) repoEl.textContent = "Sync failed: " + String(err);
+  }
+}
+
+async function loadBounties() {
+  try {
+    const resp = await fetch("/api/bounties");
+    if (!resp.ok) return;
+    bountiesState = await resp.json();
+    const cnt = document.getElementById("cnt-bounties");
+    if (cnt) cnt.textContent = String((bountiesState.bounties || []).length);
+    renderBountiesList();
+  } catch (err) {
+    // ignore transient poll errors
+  }
+}
+
+function renderBountiesList() {
+  const listEl = document.getElementById("bounties-list");
+  if (!listEl) return;
+  const q = String((document.getElementById("profiles-filter") || {}).value || "").trim().toLowerCase();
+  const items = (bountiesState.bounties || []).filter((b) => {
+    if (!q) return true;
+    const hay = [b.program_name, b.organization, b.platform, b.source_url, b.reward_summary].join(" ").toLowerCase();
+    return hay.includes(q);
+  });
+  if (!items.length) {
+    listEl.innerHTML = `<div class="msg system">No bounty program briefs yet. Run <code>/create-bounty-document &lt;url&gt;</code> in chat.</div>`;
+    return;
+  }
+  listEl.innerHTML = items
+    .map((b) => `
+      <div class="profile-row" onclick="openBounty('${escapeHtml(b.slug)}')">
+        <div class="row" style="justify-content:space-between; align-items:center;">
+          <strong class="mono">${escapeHtml(b.program_name || b.slug)}</strong>
+          <span class="badge badge-GREEN">${escapeHtml(b.platform || "Bounty")}</span>
+        </div>
+        <div class="row" style="gap:10px; margin-top:4px; font-size:11px; color:var(--muted); flex-wrap:wrap;">
+          <span>Reward: <strong class="mono">${escapeHtml(b.reward_summary || "See brief")}</strong></span>
+          <span>In-Scope: <strong>${b.in_scope_count || 0}</strong></span>
+          <span>Qualifying: <strong>${b.qualifying_count || 0}</strong></span>
+          <span>Updated: <strong class="mono">${escapeHtml(b.last_updated || "-")}</strong></span>
+        </div>
+      </div>
+    `)
+    .join("");
+}
+
+async function openBounty(slug, scrollTop = true) {
+  try {
+    const resp = await fetch(`/api/bounties/${encodeURIComponent(slug)}`);
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const b = data.bounty;
+    activeProfileSlug = slug;
+    activeVaultKind = "bounty";
+    document.getElementById("profiles-list").style.display = "none";
+    const bSec = document.getElementById("bounties-section");
+    if (bSec) bSec.style.display = "none";
+    const detail = document.getElementById("profile-detail-view");
+    detail.style.display = "block";
+    document.getElementById("retest-panel").style.display = "none";
+    document.getElementById("profile-detail-title").textContent = b.program_name || slug;
+    document.getElementById("profile-detail-meta").textContent = `Bounty Brief | ${b.platform || ""} | Reward: ${b.reward_summary || "-"} | Last Updated: ${b.last_updated || "-"}`;
+    document.getElementById("profile-md-render").innerHTML = renderMarkdownToHtml(b.markdown || "");
+    if (scrollTop) detail.scrollTop = 0;
+  } catch (err) {
+    appendChat("error", "Failed to load bounty brief: " + String(err));
   }
 }
 
@@ -1541,7 +1618,10 @@ async function openProfile(slug, scrollTop = true) {
     const data = await resp.json();
     const prof = data.profile;
     activeProfileSlug = slug;
+    activeVaultKind = "profile";
     document.getElementById("profiles-list").style.display = "none";
+    const bSec = document.getElementById("bounties-section");
+    if (bSec) bSec.style.display = "none";
     const detail = document.getElementById("profile-detail-view");
     detail.style.display = "block";
     document.getElementById("profile-detail-title").textContent = prof.target || slug;
@@ -1558,11 +1638,14 @@ function closeProfileDetail() {
   document.getElementById("profile-detail-view").style.display = "none";
   document.getElementById("retest-panel").style.display = "none";
   document.getElementById("profiles-list").style.display = "flex";
+  const bSec = document.getElementById("bounties-section");
+  if (bSec) bSec.style.display = "block";
 }
 
 function downloadActiveProfileMd() {
   if (!activeProfileSlug) return;
-  window.open(`/api/profiles/${encodeURIComponent(activeProfileSlug)}/raw`, "_blank");
+  const base = activeVaultKind === "bounty" ? "/api/bounties/" : "/api/profiles/";
+  window.open(`${base}${encodeURIComponent(activeProfileSlug)}/raw`, "_blank");
 }
 
 function toggleRetestPanel(forceState) {
@@ -1631,6 +1714,7 @@ loadHealth();
 loadArchitecture();
 loadFindingsDossier();
 loadProfiles();
+loadBounties();
 loadModels();
 loadStartupDiagnostics();
 loadEvents();
