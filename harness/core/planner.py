@@ -12,6 +12,7 @@ Deep iterative loop additions:
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
 
@@ -135,6 +136,27 @@ TECHNIQUE_TIERS: dict[str, list[tuple[str, list[str], RiskLevel, str]]] = {
         ("local_browser_audit", ["--check", "endpoint-browser"], RiskLevel.PASSIVE, "extension/session hygiene"),
         ("dns_email_audit", ["--check", "recovery-dns", "--attempt", "2"], RiskLevel.PASSIVE, "MX/DMARC policy deep check"),
     ],
+    # --- Tier-1 2026 AI-agent attack angles (built-in probes, no external binaries) ---
+    "surface_exposure": [
+        ("surface_intel", ["--mode", "ct_logs"], RiskLevel.PASSIVE, "CT-log subdomain mining (BOSSAI first move)"),
+        ("surface_intel", ["--mode", "origin_exposure"], RiskLevel.LOW, "CDN-bypass / unshielded origin IP probe"),
+        ("surface_intel", ["--mode", "baas_mining"], RiskLevel.LOW, "BaaS key mining + Supabase/Firebase/GraphQL data-plane proof"),
+        ("surface_intel", ["--mode", "baas_mining", "--attempt", "2"], RiskLevel.LOW, "second-pass bundle mining with learned origins"),
+        ("surface_intel", ["--mode", "origin_exposure", "--attempt", "2"], RiskLevel.LOW, "origin re-check on alternate scheme/port"),
+        ("surface_intel", ["--mode", "ct_logs", "--attempt", "2"], RiskLevel.PASSIVE, "CT-log delta re-check for freshly issued certs"),
+    ],
+    "side_door": [
+        ("side_door_probe", ["--mode", "subdomain_sweep"], RiskLevel.LOW, "aux hostname resolve+probe sweep"),
+        ("side_door_probe", ["--mode", "side_door"], RiskLevel.LOW, "off-the-shelf panel + open-registration fingerprint"),
+        ("side_door_probe", ["--mode", "side_door", "--attempt", "2"], RiskLevel.LOW, "secondary panel paths + default-credential posture"),
+        ("side_door_probe", ["--mode", "subdomain_sweep", "--attempt", "2"], RiskLevel.LOW, "re-sweep seeded with CT-log discoveries"),
+        ("side_door_probe", ["--mode", "side_door", "--stealth"], RiskLevel.LOW, "low-and-slow panel sweep under WAF"),
+    ],
+    "api_exhaustion": [
+        ("api_exhaustion", ["--mode", "exhaustion"], RiskLevel.LOW, "bounded burst vs expensive endpoints; quota posture"),
+        ("api_exhaustion", ["--mode", "exhaustion", "--attempt", "2"], RiskLevel.LOW, "burst second discovered expensive endpoint"),
+        ("api_exhaustion", ["--mode", "exhaustion", "--stealth"], RiskLevel.LOW, "slow quota probe (WAF-safe) with header observation"),
+    ],
 }
 
 CONFIGS_PER_TIER = 2
@@ -161,6 +183,7 @@ class HypothesisPlanner:
         router: LlamaSwapRouter | None = None,
         offensive_mode: str = "posture",
         breadth_first_tries: int = 3,
+        check_tool_availability: bool = True,
     ) -> None:
         self.store = store
         self.adapters = adapters
@@ -168,6 +191,9 @@ class HypothesisPlanner:
         self.router = router
         self.offensive_mode = offensive_mode
         self.breadth_first_tries = max(1, breadth_first_tries)
+        # Gate planning on real binary presence only when tools actually execute as host
+        # subprocesses; a custom/lab executor emulates installs and must keep old planning.
+        self.check_tool_availability = check_tool_availability
 
     def seed_initial_hypotheses(
         self,
@@ -189,6 +215,9 @@ class HypothesisPlanner:
             ],
             "pen-test-app": [
                 ("Discover application endpoints, routes, and parameters", "web-recon", "web_recon", 95.0, "Map reachable HTTP routes and inputs."),
+                ("Mine CT logs, origin IPs, and BaaS keys for unauthenticated exposure", "subdomain-exposure", "surface_exposure", 93.0, "2026 Tier-1 angle 1.1: shadow subdomains, CDN bypass, exposed Supabase/Firebase/GraphQL data planes."),
+                ("Sweep side-door portals (helpdesk/wiki/admin panels) and open registration", "side-door-portals", "side_door", 91.0, "2026 Tier-1 angle 1.2: agents breach auxiliary tools, not the hardened core app."),
+                ("Probe expensive API endpoints for unbounded consumption posture", "api-exhaustion", "api_exhaustion", 78.0, "2026 Tier-1 angle 1.3: quota/token exhaustion defense present or absent."),
                 ("Scan web/API surface for known CVEs and misconfigurations", "web-cve", "web_cve", 88.0, "Check templates and service headers."),
                 ("Verify authentication, authorization, and access controls", "web-auth", "web_probe", 85.0, "Detect unauthenticated access or IDOR response diffs."),
                 ("Verify database query handling and backend exposure", "web-db", "web_sqli", 80.0, "Verify parameterized query safety and direct DB exposure."),
@@ -545,6 +574,24 @@ class HypothesisPlanner:
             pass
         return created
 
+    def _tool_available(self, tool: str) -> bool:
+        """Adapter-level install check so no iteration is spent on a missing binary."""
+        if not self.check_tool_availability:
+            return True
+        try:
+            return bool(self.adapters.get(tool).binary_available())
+        except Exception:
+            return False
+
+    def _installed_tool_names(self) -> list[str]:
+        if not self.check_tool_availability:
+            return self.adapters.list_tools()
+        seen: dict[str, None] = {}
+        for name in self.adapters.list_tools():
+            if self._tool_available(name):
+                seen.setdefault(name, None)
+        return list(seen)
+
     def _deterministic_plan(
         self,
         hypothesis: dict[str, Any],
@@ -557,6 +604,8 @@ class HypothesisPlanner:
         attempt_idx = len(past_tries)
         tier = int(hypothesis.get("tier") or 1)
         variation = _tiered_variation(layer, tier, attempt_idx)
+        if variation is not None and not self._tool_available(variation[0]):
+            variation = None
         if variation is not None:
             tool, args, risk, hint = variation
             args = list(args)
@@ -576,12 +625,23 @@ class HypothesisPlanner:
                 risk_level=risk,
                 rationale=f"{str(hypothesis.get('rationale', ''))} Escalated variation: {hint}.".strip(),
             )
+        # Fallback: best-effort with the always-available built-in probe. Commands must stay
+        # unique per component — otherwise the novelty gate collides areas on identical
+        # fallbacks and starves whole layers to EXHAUSTED with zero tries.
+        fallback_mode = {
+            "web_cve": "headers",
+            "tls": "headers",
+            "api_surface": "api",
+            "web_probe": "api",
+            "web_sqli": "diff",
+        }.get(layer, "recon")
+        comp_tag = int(hashlib.sha256(f"{component}#{hypothesis['id']}".encode("utf-8")).hexdigest(), 16) % 1_000_003
         return PlannedAction(
             hypothesis_id=int(hypothesis["id"]),
             component=component,
             tool="http_probe",
             target=target,
-            args=["--mode", "recon", "--step", str(attempt_idx + 1)],
+            args=["--mode", fallback_mode, "--attempt", str(comp_tag), "--step", str(attempt_idx + 1)],
             expected_signal=f"Verify hypothesis: {hypothesis['title']}",
             risk_level=RiskLevel.LOW,
             rationale=str(hypothesis.get("rationale", "")),
@@ -625,6 +685,8 @@ class HypothesisPlanner:
             if not table:
                 break
             tool, args, risk, hint = table[idx]
+            if not self._tool_available(tool):
+                continue
             args = [a for a in args if (tool, a) not in bad_flags]
             if waf_limited and layer in ("web_recon", "web_cve", "web_probe", "web_sqli", "api_surface") and "--stealth" not in args:
                 args = args + ["--stealth"]
@@ -682,7 +744,12 @@ class HypothesisPlanner:
                                 "brute-force, exploit) because it is aggressive or targets a third-party app/device: the operator "
                                 "pre-authorized offensive testing and the ScopeGuard is the only boundary. Always prefer the most "
                                 "capable relevant tool from AVAILABLE TOOLS. "
-                                "Output ONLY valid JSON matching the PlannedAction schema. Never repeat past failed commands."
+                                "Output ONLY valid JSON matching the PlannedAction schema. Never repeat past failed commands. "
+                "Tier-1 2026 angles: for web targets, surface_intel (ct_logs/origin_exposure/baas_mining), "
+                "side_door_probe (subdomain_sweep/side_door) and api_exhaustion are always-available built-in probes — "
+                "use them to enumerate shadow subdomains, BaaS keys, aux portals and expensive endpoints, then retarget "
+                "follow-up tries at the discovered hostnames. Prefer installed tools; if a tool is not in AVAILABLE "
+                "INSTALLED TOOLS, choose a built-in probe instead of a missing binary."
                             ),
                         },
                         {
@@ -694,6 +761,7 @@ class HypothesisPlanner:
                                 f"TYPED NEGATIVE CONSTRAINTS (violating them wastes the iteration): {json.dumps([{'type': c['constraint_type'], 'pattern': c['pattern'], 'remediation': c['remediation']} for c in constraints])[:800]}\n"
                                 f"OPERATOR HINTS: {hint_block or 'None'}\n"
                                 f"AVAILABLE TOOLS: {self.adapters.list_tools()}\n"
+                    f"AVAILABLE INSTALLED TOOLS: {self._installed_tool_names()}\n"
                                 f"TARGET: {target}\n"
                                 "Return strict JSON for the single best next try within the current offensive mode."
                             ),
@@ -715,7 +783,7 @@ class HypothesisPlanner:
                     if action is not None:
                         # Novelty gate: reject LLM actions that duplicate any prior try.
                         h = compute_command_hash(action.tool, action.target, action.args)
-                        if self.store.find_try_by_hash(mission_id, h) is None:
+                        if self.store.find_try_by_hash(mission_id, h) is None and self._tool_available(action.tool):
                             return action
                         return novel[0] if novel else self._deterministic_plan(hypothesis, target, past_tries, lessons)
             except Exception:

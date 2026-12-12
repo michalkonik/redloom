@@ -41,12 +41,16 @@ AREA_CATALOG: tuple[AreaSpec, ...] = (
     AreaSpec("wireless", "wifi", "WiFi association, WPS/PMF posture, guest/IoT VLAN isolation", 95.0, ("wifi",)),
     AreaSpec("account-posture", "account_takeover", "Account takeover exposure: browser/session hygiene, breach reuse", 82.0, ("account", "host")),
     AreaSpec("email-recovery", "account_takeover", "Recovery email domain SPF/DKIM/DMARC and spoofing chain", 78.0, ("account",)),
+    AreaSpec("subdomain-exposure", "surface_exposure", "Shadow subdomains (CT logs), unauthenticated BaaS/API keys, unshielded origin IPs", 90.0, ("url", "host")),
+    AreaSpec("side-door-portals", "side_door", "Aux portals (helpdesk/wiki/admin panels), open registration, default-credential posture", 87.0, ("url", "host")),
+    AreaSpec("api-exhaustion", "api_exhaustion", "Unbounded consumption: expensive API/token quota and cost-exhaustion posture", 74.0, ("url",)),
 )
 
 AREA_BY_KEY: dict[str, AreaSpec] = {a.area_key: a for a in AREA_CATALOG}
 
 # Layers that an HTTP endpoint/URL finding can deepen (cross-seeding targets).
-WEB_LAYERS = ("web_recon", "web_cve", "web_probe", "web_sqli", "api_surface", "tls")
+WEB_LAYERS = ("web_recon", "web_cve", "web_probe", "web_sqli", "api_surface", "tls",
+              "surface_exposure", "side_door", "api_exhaustion")
 
 
 def classify_target_kind(target: str, command_type: str) -> str:
@@ -88,7 +92,7 @@ class CoverageMatrix:
             applicable = target_kind in area.applies_to
             reason = ""
             if not applicable:
-                if area.area_key in ("web-recon", "web-cve", "web-auth", "web-injection", "api-surface") and has_http:
+                if area.area_key in ("web-recon", "web-cve", "web-auth", "web-injection", "api-surface", "subdomain-exposure", "side-door-portals", "api-exhaustion") and has_http:
                     applicable = True  # HTTP evidence promotes web areas even for host targets
                     reason = "Applicable: HTTP service discovered."
                 elif area.area_key in ("lan-shares", "db-exposure", "host-os", "ports-services", "network-l3") and has_lan:
