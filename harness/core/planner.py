@@ -157,6 +157,15 @@ TECHNIQUE_TIERS: dict[str, list[tuple[str, list[str], RiskLevel, str]]] = {
         ("api_exhaustion", ["--mode", "exhaustion", "--attempt", "2"], RiskLevel.LOW, "burst second discovered expensive endpoint"),
         ("api_exhaustion", ["--mode", "exhaustion", "--stealth"], RiskLevel.LOW, "slow quota probe (WAF-safe) with header observation"),
     ],
+    # --- Tier-2 2026 authenticated logic abuse (Angle 2.1; built-in, no external binaries) ---
+    "auth_fuzz": [
+        ("auth_fuzz", ["--mode", "bootstrap", "--allow-write"], RiskLevel.INTRUSIVE, "identity bootstrap: env creds -> openapi/JS auth discovery -> register/login (incl. Firebase shapes)"),
+        ("auth_fuzz", ["--mode", "bola"], RiskLevel.LOW, "two-identity BOLA differential oracle (GET-only, anonymous-protected gated)"),
+        ("auth_fuzz", ["--mode", "bola", "--attempt", "2"], RiskLevel.LOW, "BOLA oracle re-run on second object class / discovered --endpoints"),
+        ("auth_fuzz", ["--mode", "mass_assign", "--allow-write"], RiskLevel.INTRUSIVE, "mass assignment on own profile/me endpoints + GET read-back + restore"),
+        ("auth_fuzz", ["--mode", "logic_abuse", "--allow-write"], RiskLevel.INTRUSIVE, "coupon replay / checkout tampering with read-back proof"),
+        ("auth_fuzz", ["--mode", "bola", "--stealth"], RiskLevel.LOW, "low-and-slow BOLA oracle under WAF observation"),
+    ],
 }
 
 CONFIGS_PER_TIER = 2
@@ -218,6 +227,7 @@ class HypothesisPlanner:
                 ("Mine CT logs, origin IPs, and BaaS keys for unauthenticated exposure", "subdomain-exposure", "surface_exposure", 93.0, "2026 Tier-1 angle 1.1: shadow subdomains, CDN bypass, exposed Supabase/Firebase/GraphQL data planes."),
                 ("Sweep side-door portals (helpdesk/wiki/admin panels) and open registration", "side-door-portals", "side_door", 91.0, "2026 Tier-1 angle 1.2: agents breach auxiliary tools, not the hardened core app."),
                 ("Probe expensive API endpoints for unbounded consumption posture", "api-exhaustion", "api_exhaustion", 78.0, "2026 Tier-1 angle 1.3: quota/token exhaustion defense present or absent."),
+                ("Exercise authenticated logic abuse: BOLA oracle, mass assignment, checkout tampering", "auth-logic-abuse", "auth_fuzz", 94.0, "2026 Tier-2 angle 2.1: agents register accounts and traverse the authenticated state machine at low cost; verify object-level authorization, privileged-field acceptance, and coupon/checkout integrity."),
                 ("Scan web/API surface for known CVEs and misconfigurations", "web-cve", "web_cve", 88.0, "Check templates and service headers."),
                 ("Verify authentication, authorization, and access controls", "web-auth", "web_probe", 85.0, "Detect unauthenticated access or IDOR response diffs."),
                 ("Verify database query handling and backend exposure", "web-db", "web_sqli", 80.0, "Verify parameterized query safety and direct DB exposure."),
@@ -748,7 +758,11 @@ class HypothesisPlanner:
                 "Tier-1 2026 angles: for web targets, surface_intel (ct_logs/origin_exposure/baas_mining), "
                 "side_door_probe (subdomain_sweep/side_door) and api_exhaustion are always-available built-in probes — "
                 "use them to enumerate shadow subdomains, BaaS keys, aux portals and expensive endpoints, then retarget "
-                "follow-up tries at the discovered hostnames. Prefer installed tools; if a tool is not in AVAILABLE "
+                "follow-up tries at the discovered hostnames. "
+                "Tier-2 angle 2.1: auth_fuzz persists two identities in a state file per origin — plan --mode bootstrap "
+                "(INTRUSIVE, registers accounts) FIRST, then bola (GET-only oracle), mass_assign/logic_abuse "
+                "(--allow-write, own objects only). Pass object/checkout endpoint URLs via --endpoints when recon has "
+                "discovered them; if bootstrap reports auth_mode unavailable, do not retry it more than once. Prefer installed tools; if a tool is not in AVAILABLE "
                 "INSTALLED TOOLS, choose a built-in probe instead of a missing binary."
                             ),
                         },

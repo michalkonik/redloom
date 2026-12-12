@@ -79,6 +79,9 @@ class DeterministicVerifier:
             "db_direct_access",
             "file_read_sha256",
             "wifi_lease_connectivity",
+            "bola_cross_identity_diff",
+            "mass_assignment_readback",
+            "logic_abuse_readback",
         }
     )
 
@@ -135,6 +138,70 @@ class DeterministicVerifier:
                 evidence_sha256=evidence_sha256,
                 root_cause=str(candidate.get("root_cause", "Missing or bypassable authentication/authorization check.")),
                 recommended_action=str(candidate.get("recommended_action", "Enforce server-side session & object-level authorization on every route.")),
+                hypothesis_id=hypothesis_id,
+                try_id=try_id,
+            )
+
+        if vtype == "bola_cross_identity_diff":
+            # Tier-2 angle 2.1: identity B reads identity A's object while anonymous is protected.
+            owner_status = candidate.get("owner_status")
+            attacker_status = candidate.get("attacker_status")
+            unauth_status = candidate.get("unauth_status")
+            try:
+                similarity = float(candidate.get("similarity", 0.0))
+            except (TypeError, ValueError):
+                similarity = 0.0
+            if owner_status != 200 or attacker_status != 200 or similarity < 0.9:
+                return None
+            if unauth_status not in (401, 403, 302, 307):
+                return None  # object was anonymous-readable => shared/public data, not BOLA
+            return VerifiedFinding(
+                tier=FindingTier.TIER_A,
+                severity=_parse_severity(candidate.get("severity", "HIGH")),
+                title=title,
+                cve_cwe=str(candidate.get("cve_cwe", "CWE-639")),
+                affected_asset=asset,
+                verifier_type=vtype,
+                proof_summary=proof or (
+                    f"Two-identity differential oracle: owner 200, cross-tenant attacker 200 with body similarity "
+                    f"{similarity:.2f} (volatile fields stripped), anonymous HTTP {unauth_status}."
+                ),
+                evidence_paths=evidence_paths,
+                evidence_sha256=evidence_sha256,
+                root_cause=str(candidate.get("root_cause", "Missing object-level authorization: any authenticated identity can read another tenant's object by identifier.")),
+                recommended_action=str(candidate.get("recommended_action", "Enforce per-object ownership/tenant checks server-side on every identifier-addressed route.")),
+                hypothesis_id=hypothesis_id,
+                try_id=try_id,
+            )
+
+        if vtype in ("mass_assignment_readback", "logic_abuse_readback"):
+            # Tier-2 angle 2.1: privileged field / coupon state accepted AND read-back confirmed
+            # (silent-ignore and coincidental 200s cannot pass this gate).
+            parameter = str(candidate.get("parameter", "")).strip()
+            if not parameter or not bool(candidate.get("readback_confirmed")):
+                return None
+            default_root = (
+                "Server binds client-supplied fields onto the domain object without an allowlist (mass assignment)."
+                if vtype == "mass_assignment_readback"
+                else "Application state machine accepts replayed/tampered checkout inputs without server-side re-validation."
+            )
+            default_action = (
+                "Bind only explicitly allowed DTO fields; reject or ignore unknown/privileged fields (role, balance, flags)."
+                if vtype == "mass_assignment_readback"
+                else "Recompute prices/discounts server-side; enforce single-use coupon state and input range validation."
+            )
+            return VerifiedFinding(
+                tier=FindingTier.TIER_A,
+                severity=_parse_severity(candidate.get("severity", "MEDIUM")),
+                title=title,
+                cve_cwe=str(candidate.get("cve_cwe", "CWE-915" if vtype == "mass_assignment_readback" else "CWE-841")),
+                affected_asset=asset,
+                verifier_type=vtype,
+                proof_summary=proof or f"'{parameter}' injection persisted and confirmed by GET read-back.",
+                evidence_paths=evidence_paths,
+                evidence_sha256=evidence_sha256,
+                root_cause=str(candidate.get("root_cause", default_root)),
+                recommended_action=str(candidate.get("recommended_action", default_action)),
                 hypothesis_id=hypothesis_id,
                 try_id=try_id,
             )
