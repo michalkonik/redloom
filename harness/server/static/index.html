@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Bounties Hunter — Local Security Assessment Harness</title>
-  <link rel="stylesheet" href="/static/styles.css?v=9" />
+  <link rel="stylesheet" href="/static/styles.css?v=10" />
 </head>
 <body>
   <header class="topbar">
@@ -60,6 +60,7 @@
           <button onclick="applyTemplate('/pen-test-device ')">Device</button>
           <button onclick="applyTemplate('/pen-test-social-media-account ')">Social</button>
           <button onclick="applyTemplate('/create-bounty-document ')">Bounty Doc</button>
+          <button onclick="applyTemplate('/add-bounty-account ')">Add Account</button>
           <label style="font-size:12px; color:var(--muted);" for="offensive-mode">Offensive mode:</label>
           <select id="offensive-mode" onchange="setOffensiveMode(this.value)" title="posture: passive 3rd-party checks · aggressive: active scanning/exploits on allowlisted targets incl. 3rd-party platforms · full-spectrum: aggressive + destructive (needs written authorization)">
             <option value="posture" selected>posture</option>
@@ -314,6 +315,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=9"></script>
+  <script src="/static/app.js?v=10"></script>
 </body>
 </html>

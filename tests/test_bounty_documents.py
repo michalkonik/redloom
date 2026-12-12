@@ -175,3 +175,93 @@ def test_chat_create_bounty_document_then_confirm_pentest(tmp_path: Path, monkey
         assert d2["started_mission"] is True
         assert d2["detected_target"] == "https://shop.demo.test"
         assert d2["mission_id"].startswith("m-")
+
+
+def test_unique_bp_and_app_ids_account_skill_and_chat_id_resolution(tmp_path: Path, monkeypatch) -> None:
+    async def _fake_fetch(url: str, *, timeout_s: float = 25.0):
+        data = _mock_ywh_payload()
+        return {
+            "ok": True,
+            "source": "public_api",
+            "fetched_url": url,
+            "status_code": 200,
+            "blocked_by_antibot": False,
+            "json_data": data,
+            "text": json.dumps(data),
+            "title": data["title"],
+        }
+
+    monkeypatch.setattr(bounty_docs, "fetch_bounty_page", _fake_fetch)
+
+    def _mock_exec(cmd: list[str], _env: dict[str, str], _timeout: float):
+        return 0, json.dumps({"status_code": 200, "endpoints": [], "assets": [], "candidate_findings": [], "signals": {}}), "", False
+
+    cfg = HarnessConfig()
+    cfg.mission.min_iterations = 1
+    cfg.mission.max_iterations = 1
+    router = LlamaSwapRouter(cfg.llm)
+    app = create_app(cfg, runtime_dir=tmp_path, router=router, custom_executor=_mock_exec)
+    app.state.runtime.resource_guard._memory_reader = _fake_mem
+
+    with TestClient(app) as client:
+        # 1. Create bounty doc -> gets unique BP-0001 ID in filename & content
+        r1 = client.post(
+            "/api/chat",
+            json={"message": "/create-bounty-document https://yeswehack.com/programs/demo-shop"},
+        )
+        assert r1.status_code == 200
+        assert "BP-0001" in r1.json()["reply"]
+
+        b = client.get("/api/bounties/BP-0001").json()["bounty"]
+        assert b["bounty_id"] == "BP-0001"
+        assert Path(b["md_path"]).name.startswith("BP-0001-")
+        assert "# [BP-0001]" in b["markdown"]
+
+        # 2. Use /add-bounty-account skill with BP-0001 to store test account details
+        r_acc = client.post(
+            "/api/chat",
+            json={
+                "message": "/add-bounty-account BP-0001 email=hunter1@demo.test password=SecretPass123 role=lite login_url=https://shop.demo.test/login"
+            },
+        )
+        assert r_acc.status_code == 200
+        assert r_acc.json()["intent"] == "add_bounty_account"
+        assert "BP-0001" in r_acc.json()["reply"]
+
+        b_after = client.get("/api/bounties/BP-0001").json()["bounty"]
+        assert len(b_after["test_accounts"]) == 1
+        assert "hunter1@demo.test" in b_after["markdown"]
+        assert "SecretPass123" in b_after["markdown"]
+        assert "https://shop.demo.test/login" in b_after["markdown"]
+
+        # 3. Create linked profile for https://shop.demo.test -> gets matching BP-0001-APP-01 ID
+        rt = app.state.runtime
+        prof = rt.profile_library.upsert_initial_profile(
+            "https://shop.demo.test",
+            kind="url",
+            mission_id="m-link",
+            profile_dict={"open_ports": [], "tech_stack": ["nginx"], "endpoint_samples": []},
+            bounty_id="BP-0001",
+        )
+        assert prof["profile_id"] == "BP-0001-APP-01"
+        assert prof["bounty_id"] == "BP-0001"
+        assert Path(prof["md_path"]).name.startswith("BP-0001-APP-01-")
+        assert "# [BP-0001-APP-01]" in prof["markdown"]
+        assert "Linked Bounty Program ID:** `BP-0001`" in prof["markdown"]
+
+        # 4. Operator talks to the hunter using the Profile ID (BP-0001-APP-01) -> resolves target & starts mission
+        r_go = client.post(
+            "/api/chat",
+            json={"message": "/pen-test-app BP-0001-APP-01 focus on checkout", "autonomy_mode": "autonomous"},
+        )
+        assert r_go.status_code == 200
+        assert r_go.json()["started_mission"] is True
+        assert r_go.json()["detected_target"] == "https://shop.demo.test"
+
+        # 5. Also verify REST API account addition by linked Profile ID (BP-0001-APP-01 -> BP-0001)
+        r_api_acc = client.post(
+            "/api/bounties/BP-0001-APP-01/accounts",
+            json={"email": "hunter2@demo.test", "token": "tok_second_user", "role": "user_b"},
+        )
+        assert r_api_acc.status_code == 200
+        assert len(r_api_acc.json()["bounty"]["test_accounts"]) == 2
