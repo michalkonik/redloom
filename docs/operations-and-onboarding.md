@@ -13,7 +13,7 @@
    ```bash
    .venv/bin/harness doctor
    ```
-   Reports OS/architecture, total/available host RAM, free disk space, GPUs, WiFi monitor-mode capability, Docker & `cybersec-kali` status, reachable local LLM endpoints, and installed vs. missing tools across all 39 Section 7 tools.
+   Reports OS/architecture, total/available host RAM, free disk space, GPUs, WiFi monitor-mode capability, Docker & `cybersec-kali` status, reachable local LLM endpoints (`llama-swap`, `ollama`, `lm-studio`, `vllm-local`), and installed vs. missing tools across the 39 curated tools.
 3. **Run the AI-orchestrated first-run setup wizard:**
    ```bash
    .venv/bin/harness setup
@@ -23,13 +23,42 @@
    - Calibrates `config.yaml` RAM watermarks and Docker cgroup limits for the host's actual RAM (backing up existing `config.yaml` first).
    - Walks step-by-step through installing Go tools, isolated Python venv tools, git/binary tools, building `cybersec-kali`, and running `scripts/solo_test_tools.py`.
    - If any installation step fails, your AI model automatically inspects `stderr` and suggests a targeted fix command.
-   - You can also complete the exact same onboarding flow visually inside the **First-Run Setup Wizard** modal at `http://127.0.0.1:8787`.
+   - The exact same onboarding flow is available visually in the **Setup Wizard** modal at `http://127.0.0.1:8787`.
 
 ---
 
-## 2. Event Log & Startup Diagnostics Reference
+## 2. Key Configuration & Environment Variables
 
-All significant operational events are appended to `~/.tools/logs/events.jsonl` (or `.runtime/logs/events.jsonl` if `~/.tools` is unwritable). Each record contains `event_id`, `run_id`, `seq`, `timestamp`, `severity`, `category`, `event_code`, `mission_id`, `component`, `message`, `details`, and `remediation_hint`.
+### `config.yaml` Highlights
+
+| Section / Key | Default | Purpose |
+|---|---|---|
+| `server.host` / `server.port` | `127.0.0.1` / `8787` | Loopback-only UI & API bind (non-loopback refused in code). |
+| `llm.base_url` | `http://127.0.0.1:8080/v1` | Local OpenAI-compatible `llama-swap` endpoint (cloud URLs refused). |
+| `llm.roles.*` | `qwen3.8-flash-next-uncensored` (`utility_compactor`: `gemma-4-26b-a4b-pool`) | Per-component model routing (`orchestrator`, `strix`, `shannon`, `stride_gpt`, `vulnhuntr`, `utility_compactor`), overridable live in the UI. |
+| `mission.min_iterations` / `max_iterations` | `50` / `60` | Bounded deep-assessment loop floor (before stagnation exit) and hard ceiling. |
+| `mission.min_tries_per_area` / `max_technique_tiers` | `3` / `4` | Per-area breadth-first coverage depth and escalating `TECHNIQUE_TIERS` cap. |
+| `mission.profiling_enabled` / `profiling_iterations` | `true` / `5` | Phase 0 `TargetProfiler` toggle and step budget. |
+| `mission.chat_max_iterations` | `30` | Maximum ReAct tool iterations per `OperatorChatAgent` investigation. |
+| `offensive.default_mode` | `posture` | `posture`, `aggressive`, or `full-spectrum` (switchable live in the UI). |
+| `offensive.auto_discover_installed_tools` | `true` | Auto-registers 70+ installed security binaries from `~/.tools` and `PATH`. |
+| `resource_guard.*` | `4.5 / 2.5 / 0.45 GB` (`92 / 96.5 / 99.4%`) | `GREEN / YELLOW / ORANGE / RED` RAM watermarks with `2.0 GB` hysteresis and `120 s` cooldown. |
+
+### Optional Tool Environment Variables
+
+- **Tier-2 Authenticated Probes (`harness/tools/tier2_auth.py`):**
+  - `BH_AUTH_TOKEN_A`, `BH_AUTH_TOKEN_B` — pre-authenticated bearer tokens for two identities.
+  - `BH_AUTH_USER_A`, `BH_AUTH_PASS_A`, `BH_AUTH_USER_B`, `BH_AUTH_PASS_B` — login credentials.
+  - `BH_AUTH_LOGIN_URL`, `BH_AUTH_REGISTER_URL`, `BH_AUTH_EMAIL_DOMAIN`, `BH_AUTH_STATE_DIR` (default `/tmp/bh-auth-state`, `0600` files).
+- **Strix Sub-Harness (`harness/tools/strixctl.py`):**
+  - `BH_STRIX_BIN` (default `~/.venvs/strix/bin/strix`), `BH_STRIX_STATE_DIR` (default `/tmp/bh-strix-state`), `BH_STRIX_REQUIRE_DOCKER` (`1` by default).
+  - `LLM_API_BASE` (default `http://127.0.0.1:8080/v1`), `STRIX_LLM` (default `openai/qwen3.8-flash-next-uncensored`), `LLM_API_KEY` (default `dummy`).
+
+---
+
+## 3. Event Log & Startup Diagnostics Reference
+
+All operational events are appended to `~/.tools/logs/events.jsonl` (or `.runtime/logs/events.jsonl` if `~/.tools` is unwritable). Each record contains `event_id`, `run_id`, `seq`, `timestamp`, `severity`, `category`, `event_code`, `mission_id`, `component`, `message`, `details`, and `remediation_hint`.
 
 ### Automatic Previous-Run Diagnostics (`StartupDiagnosticsAnalyzer`)
 
@@ -51,26 +80,46 @@ Every applied proposal automatically saves a timestamped backup (`config.yaml.ba
 
 ---
 
-## 3. Deterministic Dual-Proof Verifier Matrix
+## 4. Deterministic Dual-Proof Verifier Matrix (`harness/core/verifiers.py`)
 
-The LLM never self-grades findings. Every reported finding must satisfy one of the objective checks in `harness/core/verifiers.py`:
+The LLM never self-grades findings. Every reported finding must satisfy one of the **14 objective verifiers** backed by hashed artifacts in `SHA256SUMS`:
 
 | Tier | `verifier_type` | Required Deterministic Evidence |
 |---|---|---|
-| **Tier A (PoC)** | `http_auth_bypass_diff` | Unauthenticated HTTP `200` with verified protected payload marker or confirmed privileged share access |
+| **Tier A (PoC)** | `http_auth_bypass_diff` | Unauthenticated HTTP `200` with verified protected payload marker (`>=3` chars) or confirmed privileged share/BaaS access |
+| **Tier A (PoC)** | `bola_cross_identity_diff` | Two-identity differential oracle: owner HTTP `200`, cross-tenant attacker HTTP `200` with normalized body similarity `>= 0.92`, and anonymous HTTP `401`/`403`/`302`/`307` |
+| **Tier A (PoC)** | `mass_assignment_readback` | Privileged parameter injected on own profile/settings endpoint AND confirmed persisted via GET read-back (`readback_confirmed=True`) |
+| **Tier A (PoC)** | `logic_abuse_readback` | Replayed coupon or tampered checkout parameter accepted AND confirmed via state read-back (`readback_confirmed=True`) |
+| **Tier A (PoC)** | `strix_poc_validated` | Detached Strix agent finding with non-info severity, `strix_run_id` traceability, concrete PoC reference (`>=12` chars), and proof summary (`>=40` chars) |
 | **Tier A (PoC)** | `sqli_data_read` | Confirmed injectable parameter + DBMS banner or benign non-sensitive row marker |
 | **Tier A (PoC)** | `db_direct_access` | Direct DB client response containing verified database version/banner (`PostgreSQL`, `MySQL`, `redis_version`, `PONG`, `SQLite`) |
 | **Tier A (PoC)** | `file_read_sha256` | Valid 64-hex SHA256 digest of benign marker file read |
 | **Tier A (PoC)** | `wifi_lease_connectivity` | NetworkManager IP lease and connectivity verification on allowlisted SSID |
-| **Tier B (Exposure)** | `cve_kev_match` | Explicit `CVE-YYYY-NNNNN` or matched deterministic template ID |
-| **Tier B (Exposure)** | `exposed_port_or_service` | Open high-risk port/service banner or SMB signing disabled (`signing:False`) |
-| **Tier B (Exposure)** | `tls_crypto_weakness` | Explicit weak/deprecated TLS protocol (`TLS 1.0`/`1.1`/`SSLv3`) or expired certificate |
+| **Tier B (Exposure)** | `cve_kev_match` | Explicit `CVE-YYYY-NNNNN` or matched deterministic Nuclei/Trivy template ID |
+| **Tier B (Exposure)** | `exposed_port_or_service` | Open high-risk port/service banner, CDN origin-IP exposure, or SMB signing disabled (`signing:False`) |
+| **Tier B (Exposure)** | `tls_crypto_weakness` | Explicit weak/deprecated TLS protocol (`TLS 1.0`/`1.1`/`SSLv3`), Heartbleed, or expired certificate |
 | **Tier B (Exposure)** | `secret_or_sast_match` | File path + line number + rule ID from `gitleaks` or `semgrep` (secret values redacted) |
-| **Tier B (Exposure)** | `account_posture_exposure` | Verified missing SPF/DKIM/DMARC, suspicious local endpoint extension/persistence, or weak wireless config |
+| **Tier B (Exposure)** | `account_posture_exposure` | Verified missing SPF/DKIM/DMARC, suspicious local endpoint posture, weak wireless config, or unbounded API consumption |
 
 ---
 
-## 4. Running the Isolated Local Dress-Rehearsal Lab
+## 5. Persistent Artifacts & Target Dossier
+
+- **Per-Mission Directory (`~/.tools/missions/<mission_id>/`):**
+  - `mission.db` — SQLite WAL database (hypotheses, tries, lessons, findings, approvals, checkpoints, `coverage_areas`, `constraints`).
+  - `target_profile.md` & `target_profile.json` — Phase 0 architecture & tech-stack profile (also acts as the resume marker).
+  - `results.tsv` — Append-only Karpathy-style experiment ledger (one row per counted iteration).
+  - `tries.jsonl` & `audit.jsonl` — Full try stream and SHA256 hash-chained policy audit log.
+  - `artifacts/` + `artifacts/SHA256SUMS` — Raw tool outputs with integrity hashes.
+  - `report.md`, `report.sarif` (SARIF 2.1.0), `handoff.json` — Final mission handoff reports.
+- **Cross-Session State (`~/.tools/`):**
+  - `playbook_memory.db` — Anonymized cross-mission technique priors.
+  - `logs/events.jsonl` — Structured cross-run event log.
+  - `logs/target_dossier.json` — Incremental `TargetDossierStore` powering the UI **Findings** tab (exportable as Markdown via `GET /api/findings/export`).
+
+---
+
+## 6. Running the Isolated Local Dress-Rehearsal Lab
 
 ```bash
 # Start 127.0.0.1-only lab containers (DVWA, OWASP Juice Shop, Postgres, Redis)
@@ -79,7 +128,7 @@ docker compose -f docker/lab/docker-compose.yml up -d
 # Solo-test installed tools and log versions
 python3 scripts/solo_test_tools.py --out ~/.tools/versions.txt
 
-# Run the automated unit + API + interactive/autonomous dress-rehearsal test suite
+# Run the full automated test suite (unit, API, deep loop, Tier-1/Tier-2, Strix, lab dress rehearsal)
 .venv/bin/python3 -m pytest -v
 
 # Tear down lab containers when done
