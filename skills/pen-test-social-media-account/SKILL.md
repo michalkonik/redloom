@@ -8,7 +8,7 @@ description: ToS-compliant account takeover resilience security assessment using
 Identify how an attacker could hijack (or previously hijacked) an operator's external social media account **without** probing or brute-forcing third-party platform servers.
 
 ## Hard Safety Policy
-- Never run automated login attempts, credential stuffing, or active scanning against third-party platform servers (enforced in code by `ScopeGuard`).
+- By default (`posture` offensive mode) never run automated login attempts, credential stuffing, or active scanning against third-party platform servers (enforced in code by `ScopeGuard`). In `aggressive`/`full-spectrum` offensive mode the operator pre-authorizes active probing of allowlisted platform domains (recorded `written_authorization_ref` required).
 
 ## Workflow
 1. **Local Endpoint & Browser Session Audit:** Inspect own devices (`osquery` / `local_browser_audit`) for suspicious browser extensions, unauthorized persistence indicators, and exposed profile/cookie stores.

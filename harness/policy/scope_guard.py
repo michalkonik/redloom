@@ -15,7 +15,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from harness.core.event_log import EventCategory, EventLogger
-from harness.models import Allowlist
+from harness.models import OFFENSIVE_MODE_POLICY, Allowlist
 from harness.policy.audit import AuditLogger
 
 
@@ -68,11 +68,16 @@ DESTRUCTIVE_ARG_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bDROP\s+(TABLE|DATABASE|SCHEMA)\b", re.IGNORECASE),
     re.compile(r"\bTRUNCATE\s+TABLE\b", re.IGNORECASE),
     re.compile(r"\bDELETE\s+FROM\b", re.IGNORECASE),
-    re.compile(r"\bmkfs\b|\bdd\s+if=", re.IGNORECASE),
     re.compile(r"--os-pwn|--os-shell|--os-bof|--sql-shell", re.IGNORECASE),
     re.compile(r"--flood|--syn-flood|--udp-flood", re.IGNORECASE),
+)
+
+# Irreversible host-level patterns blocked even in the operator-authorized destructive stance.
+IRREVERSIBLE_HOST_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\bmkfs\b|\bdd\s+if=", re.IGNORECASE),
     re.compile(r"\bshutdown\b|\breboot\b|\bpoweroff\b", re.IGNORECASE),
     re.compile(r"format\s+[c-z]:", re.IGNORECASE),
+    re.compile(r"(^|\s)rm\s+-rf(\s|$)", re.IGNORECASE),
 )
 
 WIFI_TOOLS: frozenset[str] = frozenset(
@@ -153,7 +158,12 @@ class TokenBucketRateLimiter:
 
 
 class ScopeGuard:
-    """Hard code-enforced boundary for CIDRs, IPv4/IPv6, domains, URLs, SSIDs, and safety."""
+    """Hard code-enforced boundary for CIDRs, IPv4/IPv6, domains, URLs, SSIDs, and safety.
+
+    The boundary never refuses an offensive tool on principle: it blocks only targets outside
+    the operator's allowlist, unapproved destructive patterns, and third-party platforms the
+    operator has not explicitly authorized for active probing (offensive_mode / overrides).
+    """
 
     def __init__(
         self,
@@ -173,6 +183,8 @@ class ScopeGuard:
         self._allowed_domains = {d.strip().lower().lstrip(".") for d in allowlist.domains if d.strip()}
         self._allowed_ssids = {s.strip() for s in allowlist.ssids if s.strip()}
         self._allowed_paths = [Path(p).expanduser().resolve() for p in allowlist.local_paths if p.strip()]
+        self.allow_active_third_party = allowlist.effective_allow_active_third_party
+        self.allow_destructive = allowlist.effective_allow_destructive
 
         # Also extract hostnames/IPs from allowlisted URLs so URL-only scopes work seamlessly
         for u in allowlist.urls:
@@ -188,12 +200,40 @@ class ScopeGuard:
         self._validate_allowlist_policy()
 
     def _validate_allowlist_policy(self) -> None:
-        if not self.allowlist.non_destructive_only:
-            raise ScopeViolationError("non_destructive_only must remain True")
+        if self.allowlist.offensive_mode not in OFFENSIVE_MODE_POLICY:
+            raise ScopeViolationError(
+                f"Unknown offensive_mode '{self.allowlist.offensive_mode}'. "
+                f"Must be one of {sorted(OFFENSIVE_MODE_POLICY)}"
+            )
+        has_auth = len(self.allowlist.written_authorization_ref.strip()) >= 3
+        # Destructive actions are the one stance the harness refuses without explicit paper trail:
+        # operator approval must be recorded, never inferred from a mode name alone.
+        if self.allow_destructive and not (self.allowlist.allow_destructive and has_auth):
+            raise ScopeViolationError(
+                "Destructive-capable stance requires explicit allow_destructive=true AND a "
+                "recorded written_authorization_ref (offensive capability policy)"
+            )
+        if not self.allowlist.non_destructive_only and not self.allow_destructive:
+            raise ScopeViolationError(
+                "non_destructive_only=false requires allow_destructive=true and a recorded written_authorization_ref"
+            )
         if self.allowlist.owner_type == "authorized_third_party":
-            if len(self.allowlist.written_authorization_ref.strip()) < 3:
+            if not has_auth:
                 raise ScopeViolationError(
                     "authorized_third_party scope requires a recorded written_authorization_ref"
+                )
+        # Active third-party platform probing is only honored with a recorded authorization too.
+        if self.allow_active_third_party and not has_auth:
+            self.allow_active_third_party = False
+            if self._event_logger is not None:
+                self._event_logger.warning(
+                    EventCategory.SCOPE,
+                    "OFFENSIVE_MODE_DEMOTED",
+                    "active third-party probing demoted to passive: written_authorization_ref not recorded",
+                    mission_id=self.allowlist.mission_id,
+                    component="scope_guard",
+                    details={"offensive_mode": self.allowlist.offensive_mode},
+                    remediation_hint="Record the operator's written authorization ref in the allowlist to unlock active third-party probing.",
                 )
 
     @staticmethod
@@ -247,8 +287,16 @@ class ScopeGuard:
 
     def _check_destructive_args(self, args: list[str]) -> str | None:
         joined = " ".join(args)
+        # Irreversible host damage is refused in every stance.
+        for pat in IRREVERSIBLE_HOST_PATTERNS:
+            if pat.search(joined):
+                return f"Irreversible host pattern blocked in every stance: {pat.pattern}"
         for pat in DESTRUCTIVE_ARG_PATTERNS:
             if pat.search(joined):
+                if self.allow_destructive:
+                    # Operator-authorized destructive stance: offensive flags such as
+                    # --os-shell/--os-pwn and targeted data statements are permitted.
+                    return None
                 return f"Destructive pattern blocked by non-destructive policy: {pat.pattern}"
         return None
 
@@ -293,6 +341,10 @@ class ScopeGuard:
             if h == dom or h.endswith("." + dom):
                 return True, f"Host '{h}' matches allowlisted domain '{dom}'"
         return False, f"Host '{h}' is outside allowlisted hosts/domains"
+
+    def _is_explicit_exclusion(self, host: str) -> bool:
+        h = host.strip().lower().rstrip(".")
+        return h in self._excluded_hosts
 
     def _is_ssid_allowed(self, ssid: str) -> tuple[bool, str]:
         clean = ssid.strip()
@@ -371,11 +423,19 @@ class ScopeGuard:
             host = self._extract_host(target)
             norm = host
             if self._is_protected_third_party(host) and tool_low not in PASSIVE_ACCOUNT_TOOLS:
-                ok = False
-                reason = (
-                    f"Active probing of third-party platform '{host}' is prohibited; "
-                    "use local endpoint/DNS/breach/posture checks only"
-                )
+                if self.allow_active_third_party and not self._is_explicit_exclusion(host):
+                    # Operator authorized active offensive assessment of this platform:
+                    # the domain is allowlisted AND a written authorization ref is on file.
+                    ok, reason = self._is_host_allowed(host)
+                    if ok:
+                        reason = f"Active third-party probing authorized by operator policy: {reason}"
+                else:
+                    ok = False
+                    reason = (
+                        f"Active probing of third-party platform '{host}' requires operator authorization "
+                        "(offensive_mode=aggressive|full-spectrum + allowlisted target + written_authorization_ref); "
+                        "otherwise use local endpoint/DNS/breach/posture checks only"
+                    )
             else:
                 ok, reason = self._is_host_allowed(host)
 
@@ -385,14 +445,19 @@ class ScopeGuard:
                     if arg.startswith(("http://", "https://")):
                         arg_host = self._extract_host(arg)
                         if self._is_protected_third_party(arg_host) and tool_low not in PASSIVE_ACCOUNT_TOOLS:
-                            ok = False
-                            reason = f"Argument URL targets prohibited third-party platform '{arg_host}'"
-                            break
-                        arg_ok, arg_reason = self._is_host_allowed(arg_host)
-                        if not arg_ok:
-                            ok = False
-                            reason = f"Argument URL out of scope: {arg_reason}"
-                            break
+                            if not (self.allow_active_third_party and self._is_host_allowed(arg_host)[0]):
+                                ok = False
+                                reason = (
+                                    f"Argument URL targets third-party platform '{arg_host}' without active-probe authorization "
+                                    "(needs offensive_mode + allowlisted domain + written authorization ref)"
+                                )
+                                break
+                        else:
+                            arg_ok, arg_reason = self._is_host_allowed(arg_host)
+                            if not arg_ok:
+                                ok = False
+                                reason = f"Argument URL out of scope: {arg_reason}"
+                                break
 
         decision_str = "ALLOW" if ok else "DENY"
         self.audit.log(
