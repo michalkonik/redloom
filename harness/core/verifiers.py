@@ -151,7 +151,8 @@ class DeterministicVerifier:
                 similarity = float(candidate.get("similarity", 0.0))
             except (TypeError, ValueError):
                 similarity = 0.0
-            if owner_status != 200 or attacker_status != 200 or similarity < 0.9:
+            # Mirror SIMILARITY_THRESHOLD in harness/tools/tier2_auth.py (0.92).
+            if owner_status != 200 or attacker_status != 200 or similarity < 0.92:
                 return None
             if unauth_status not in (401, 403, 302, 307):
                 return None  # object was anonymous-readable => shared/public data, not BOLA

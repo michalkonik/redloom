@@ -570,7 +570,12 @@ def mode_bootstrap(target: str, client, *, timeout_s: float, deadline: float, st
 # ---------------------------------------------------------------- bola oracle
 
 def _normalize_body(resp: _Resp) -> str:
-    """Comparable body view: JSON with volatile keys stripped, whitespace-collapsed, capped."""
+    """Comparable body view: JSON with volatile keys stripped, whitespace-collapsed, capped.
+
+    The 8 KB cap bounds similarity-comparison CPU on large pages; full reads are already
+    bounded by MAX_BODY_BYTES (2 MB) upstream. Truncation is symmetric (same cap both
+    sides), so it cannot invent a mismatch, only dilute score granularity on >8 KB bodies.
+    """
     raw = resp.content[:8000]
     try:
         data = json.loads(raw.decode("utf-8", "replace"))
@@ -968,6 +973,8 @@ def mode_logic_abuse(target: str, client, *, timeout_s: float, deadline: float, 
                 "readback_confirmed": True,
                 "proof_summary": f"PATCH {url} quantity=-1 accepted (HTTP {patched.status_code}) and read-back body differs from baseline: negative quantity not rejected server-side.",
             })
+        # Intentionally conservative: probe only the first matching checkout endpoint per
+        # run (each probe is a write). Later endpoints get tested in a follow-up wave.
         break
     signals["logic_abuse_candidates"] = len(candidates)
     return {"endpoints": coupon_urls[:4], "params": ["code", "quantity", "price"], "assets": [],
