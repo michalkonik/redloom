@@ -16,6 +16,7 @@ from harness.core.gate import ApprovalGate
 from harness.core.learner import LearningRatchet
 from harness.core.memory import ContextCompiler, MissionStore, PlaybookMemoryStore
 from harness.core.planner import HypothesisPlanner, detect_command_type
+from harness.core.profile_library import ProfileLibrary
 from harness.core.profiler import TargetProfiler
 from harness.core.resource_guard import MemorySnapshot, ResourceGuard
 from harness.core.runner import ToolExecutorFn, ToolRunner
@@ -57,6 +58,9 @@ class MissionOrchestrator:
         resource_guard: ResourceGuard | None = None,
         custom_executor: ToolExecutorFn | None = None,
         on_ui_event: EventCallback | None = None,
+        profile_library: ProfileLibrary | None = None,
+        operator_attachments: list[dict[str, Any]] | None = None,
+        additional_context: str = "",
     ) -> None:
         self.mission_id = mission_id
         self.prompt = prompt
@@ -68,6 +72,9 @@ class MissionOrchestrator:
         self.max_hours = max_hours if max_hours is not None else config.mission.default_max_hours
         self.on_ui_event = on_ui_event
         self.event_logger = event_logger
+        self.profile_library = profile_library
+        self.operator_attachments: list[dict[str, Any]] = list(operator_attachments or [])
+        self.additional_context: str = (additional_context or "").strip()
 
         self.store = MissionStore(self.mission_dir)
         self.audit = AuditLogger(self.mission_dir / "audit.jsonl")
@@ -150,6 +157,17 @@ class MissionOrchestrator:
         self._pause_event.set()  # set == running, clear == paused
         self._stop_requested = False
         self._steering_hints: list[str] = []
+        if self.additional_context:
+            self._steering_hints.append(f"Operator additional context: {self.additional_context[:1500]}")
+        if self.operator_attachments:
+            att_dir = self.mission_dir / "operator_attachments"
+            att_dir.mkdir(parents=True, exist_ok=True)
+            for att in self.operator_attachments:
+                fname = Path(str(att.get("filename") or "instructions.txt")).name
+                content = str(att.get("content") or "")
+                if content:
+                    (att_dir / fname).write_text(content, encoding="utf-8")
+                    self._steering_hints.append(f"Attached instruction file '{fname}':\n{content[:2000]}")
         self.last_report_paths: dict[str, Path] = {}
         self._activity_started_mono: float = time.monotonic()
         self.current_activity: dict[str, Any] = {
@@ -438,6 +456,35 @@ class MissionOrchestrator:
             next_step=_next_step,
         )
         self.target_profile = TargetProfile.load_existing(self.target, self.mission_dir)
+        # Update permanent per-target Markdown profile library & feed it into planning context
+        if self.profile_library is not None:
+            saved_prof = self.profile_library.upsert_initial_profile(
+                self.target,
+                kind=self.target_kind,
+                mission_id=self.mission_id,
+                profile_dict=profile,
+                tools_used=list(profile.get("tools_used") or []),
+                available_tools=set(self.adapters.list_tools()),
+                operator_attachments=self.operator_attachments,
+                operator_notes=self.additional_context,
+            )
+            plan_ctx = self.profile_library.build_planning_context(self.target)
+            if plan_ctx:
+                self.context_compiler.rolling_brief = (
+                    (self.context_compiler.rolling_brief + "\n\n" + plan_ctx).strip()
+                    if self.context_compiler.rolling_brief
+                    else plan_ctx
+                )
+            await self._emit_ui(
+                "profile_library_updated",
+                {
+                    "slug": saved_prof["slug"],
+                    "target": saved_prof["target"],
+                    "last_updated": saved_prof["last_updated"],
+                    "selected_tools": saved_prof.get("selected_tools") or [],
+                    "selected_harnesses": saved_prof.get("selected_harnesses") or [],
+                },
+            )
         self.coverage.initialize(
             self.mission_id,
             target_kind=self.target_kind,
@@ -860,6 +907,38 @@ class MissionOrchestrator:
                 result=result,
                 eval_rep=eval_rep,
             )
+            if self.profile_library is not None:
+                inc_ports: list[dict[str, Any]] = []
+                inc_stack: list[str] = []
+                for asset in result.discovered_assets:
+                    for p in asset.get("ports") or []:
+                        if isinstance(p, dict):
+                            inc_ports.append(p)
+                    for t in asset.get("tech_stack") or []:
+                        if t:
+                            inc_stack.append(str(t))
+                updated_prof = self.profile_library.record_increment(
+                    self.target,
+                    mission_id=self.mission_id,
+                    tool_name=action.tool,
+                    summary=eval_rep.lesson_learned or result.summary_text,
+                    ports=inc_ports,
+                    tech_stack=inc_stack,
+                    endpoints=list(result.discovered_endpoints or []),
+                    params=list(result.discovered_params or []),
+                    waf=str(self.target_profile.waf) if self.target_profile else "",
+                    verified_findings=[vf.model_dump() for vf in verified],
+                    candidate_findings=list(result.candidate_findings or []),
+                    kind=self.target_kind,
+                )
+                await self._emit_ui(
+                    "profile_library_updated",
+                    {
+                        "slug": updated_prof["slug"],
+                        "target": updated_prof["target"],
+                        "last_updated": updated_prof["last_updated"],
+                    },
+                )
             if self.iterations_counted % 5 == 0:
                 await self._emit_ui(
                     "coverage_update",

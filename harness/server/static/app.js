@@ -659,10 +659,16 @@ function resetForNewMission() {
 async function sendPromptOrSteer() {
   const input = document.getElementById("prompt-input");
   const text = input.value.trim();
-  if (!text) return;
+  const attachmentsToSend = pendingAttachments.slice();
+  if (!text && !attachmentsToSend.length) return;
   input.value = "";
+  pendingAttachments = [];
+  renderAttachmentChips();
 
-  appendChat("operator", text);
+  const displayMsg = attachmentsToSend.length
+    ? `${text || "(Attached instruction file(s))"} [Files: ${attachmentsToSend.map((a) => a.filename).join(", ")}]`
+    : text;
+  appendChat("operator", displayMsg);
   const rawAllow = document.getElementById("allowlist-cidrs").value.trim();
   const extraAllow = rawAllow ? rawAllow.split(",").map((x) => x.trim()).filter(Boolean) : [];
 
@@ -676,11 +682,12 @@ async function sendPromptOrSteer() {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
-        message: text,
+        message: text || `Execute pen-test using attached instruction file(s): ${attachmentsToSend.map((a) => a.filename).join(", ")}`,
         autonomy_mode: currentMode,
         mission_id: currentMissionId,
         extra_allowlist: extraAllow,
         offensive_mode: currentOffensiveMode,
+        attachments: attachmentsToSend,
       }),
     });
     const data = await resp.json();
@@ -1229,6 +1236,12 @@ function connectWS() {
     if (msg.type === "profile_updated" && p.new_discoveries && p.new_discoveries.length) {
       appendChat("system", `Profile enriched (iter ${p.iteration}, wave ${p.wave}): ${p.new_discoveries.join(", ")}`);
     }
+    if (msg.type === "profile_library_updated") {
+      loadProfiles();
+      if (activeProfileSlug && p.slug === activeProfileSlug) {
+        openProfile(activeProfileSlug, false);
+      }
+    }
     if (msg.type === "wave_synthesized") {
       appendChat("system", `Wave ${p.wave} synthesized: ${p.hypothesis_ids.length} new hypothesis(es) — ${p.reason}`);
     }
@@ -1271,11 +1284,353 @@ function connectWS() {
   };
 }
 
+// =========================================================================
+// Chat File Attachments & Profiled Applications Tab (Markdown Viewer + Retest)
+// =========================================================================
+let pendingAttachments = [];
+let retestAttachments = [];
+let profilesState = { profiles: [], repo: {} };
+let activeProfileSlug = null;
+
+function readFilesAsAttachments(fileList, maxFiles = 5, maxBytes = 200000) {
+  const files = Array.from(fileList || []).slice(0, maxFiles);
+  return Promise.all(
+    files.map(
+      (f) =>
+        new Promise((resolve) => {
+          const reader = new FileReader();
+          reader.onload = () => {
+            const raw = String(reader.result || "");
+            resolve({
+              filename: f.name,
+              content: raw.slice(0, maxBytes),
+              content_type: f.type || "text/plain",
+              size: f.size,
+            });
+          };
+          reader.onerror = () => resolve(null);
+          reader.readAsText(f);
+        })
+    )
+  ).then((arr) => arr.filter(Boolean));
+}
+
+async function handleChatFilesSelected(inputEl) {
+  const loaded = await readFilesAsAttachments(inputEl.files);
+  for (const item of loaded) {
+    if (pendingAttachments.length < 5) pendingAttachments.push(item);
+  }
+  inputEl.value = "";
+  renderAttachmentChips();
+}
+
+function removePendingAttachment(idx) {
+  pendingAttachments.splice(idx, 1);
+  renderAttachmentChips();
+}
+
+function renderAttachmentChips() {
+  const bar = document.getElementById("chat-attachments-bar");
+  if (!bar) return;
+  if (!pendingAttachments.length) {
+    bar.classList.remove("visible");
+    bar.innerHTML = "";
+    return;
+  }
+  bar.classList.add("visible");
+  bar.innerHTML = pendingAttachments
+    .map(
+      (a, idx) =>
+        `<span class="attachment-chip">${escapeHtml(a.filename)} (${Math.max(1, Math.round((a.content.length || 0) / 1024))} KB) <button onclick="removePendingAttachment(${idx})" title="Remove">&times;</button></span>`
+    )
+    .join("");
+}
+
+function formatInlineMd(text) {
+  let s = escapeHtml(text);
+  s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+  s = s.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  s = s.replace(/_([^_]+)_/g, "<em>$1</em>");
+  return s;
+}
+
+function renderMarkdownToHtml(md) {
+  const lines = String(md || "").replace(/\r\n/g, "\n").split("\n");
+  const out = [];
+  let inCode = false;
+  let codeBuf = [];
+  let inList = false;
+  let inTable = false;
+  let tableHeaderDone = false;
+
+  const closeList = () => {
+    if (inList) {
+      out.push("</ul>");
+      inList = false;
+    }
+  };
+  const closeTable = () => {
+    if (inTable) {
+      out.push("</tbody></table>");
+      inTable = false;
+      tableHeaderDone = false;
+    }
+  };
+
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.trim().startsWith("```")) {
+      closeList();
+      closeTable();
+      if (!inCode) {
+        inCode = true;
+        codeBuf = [];
+      } else {
+        out.push(`<pre><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`);
+        inCode = false;
+      }
+      continue;
+    }
+    if (inCode) {
+      codeBuf.push(line);
+      continue;
+    }
+
+    const trimmed = line.trim();
+    if (!trimmed) {
+      closeList();
+      closeTable();
+      continue;
+    }
+    if (trimmed === "---" || trimmed === "***") {
+      closeList();
+      closeTable();
+      out.push("<hr />");
+      continue;
+    }
+    if (trimmed.startsWith("|") && trimmed.endsWith("|")) {
+      closeList();
+      const cells = trimmed.slice(1, -1).split("|").map((c) => c.trim());
+      if (cells.every((c) => /^:?-+:?$/.test(c))) {
+        tableHeaderDone = true;
+        continue;
+      }
+      if (!inTable) {
+        inTable = true;
+        tableHeaderDone = false;
+        out.push("<table><thead><tr>" + cells.map((c) => `<th>${formatInlineMd(c)}</th>`).join("") + "</tr></thead><tbody>");
+      } else {
+        out.push("<tr>" + cells.map((c) => `<td>${formatInlineMd(c)}</td>`).join("") + "</tr>");
+      }
+      continue;
+    }
+    closeTable();
+
+    if (trimmed.startsWith("### ")) {
+      closeList();
+      out.push(`<h3>${formatInlineMd(trimmed.slice(4))}</h3>`);
+      continue;
+    }
+    if (trimmed.startsWith("## ")) {
+      closeList();
+      out.push(`<h2>${formatInlineMd(trimmed.slice(3))}</h2>`);
+      continue;
+    }
+    if (trimmed.startsWith("# ")) {
+      closeList();
+      out.push(`<h1>${formatInlineMd(trimmed.slice(2))}</h1>`);
+      continue;
+    }
+    if (trimmed.startsWith("- ") || trimmed.startsWith("* ")) {
+      if (!inList) {
+        out.push("<ul>");
+        inList = true;
+      }
+      out.push(`<li>${formatInlineMd(trimmed.slice(2))}</li>`);
+      continue;
+    }
+    closeList();
+    out.push(`<p>${formatInlineMd(trimmed)}</p>`);
+  }
+  closeList();
+  closeTable();
+  if (inCode) {
+    out.push(`<pre><code>${escapeHtml(codeBuf.join("\n"))}</code></pre>`);
+  }
+  return out.join("\n");
+}
+
+async function loadProfiles() {
+  try {
+    const resp = await fetch("/api/profiles");
+    if (!resp.ok) return;
+    profilesState = await resp.json();
+    const cnt = document.getElementById("cnt-profiles");
+    if (cnt) cnt.textContent = String((profilesState.profiles || []).length);
+    const repoEl = document.getElementById("profiles-repo-status");
+    if (repoEl) {
+      const r = profilesState.repo || {};
+      const label = r.repo_url || r.repo_dir || "local";
+      const st = r.last_sync_status ? ` [${r.last_sync_status}]` : "";
+      repoEl.textContent = `Profiles repo: ${label}${st}`;
+    }
+    renderProfilesList();
+  } catch (err) {
+    // ignore transient poll errors
+  }
+}
+
+async function syncProfilesRepo() {
+  const repoEl = document.getElementById("profiles-repo-status");
+  if (repoEl) repoEl.textContent = "Syncing with private GitHub repository...";
+  try {
+    const resp = await fetch("/api/profiles/sync", { method: "POST" });
+    const data = await resp.json();
+    profilesState = { profiles: data.profiles || [], repo: data.repo || {} };
+    renderProfilesList();
+    if (repoEl) {
+      const r = data.repo || {};
+      repoEl.textContent = `Profiles repo: ${r.repo_url || r.repo_dir} [${r.last_sync_status || "done"}]`;
+    }
+  } catch (err) {
+    if (repoEl) repoEl.textContent = "Sync failed: " + String(err);
+  }
+}
+
+function renderProfilesList() {
+  const listEl = document.getElementById("profiles-list");
+  if (!listEl) return;
+  const q = String((document.getElementById("profiles-filter") || {}).value || "").trim().toLowerCase();
+  const items = (profilesState.profiles || []).filter((p) => {
+    if (!q) return true;
+    const hay = [p.target, p.kind, ...(p.tech_stack || []), ...(p.tools_used || []), ...(p.harnesses_used || [])].join(" ").toLowerCase();
+    return hay.includes(q);
+  });
+  if (!items.length) {
+    listEl.innerHTML = `<div class="msg system">No profiled applications match${q ? ` "${escapeHtml(q)}"` : ""}. Trigger a pen-test to create a permanent target profile.</div>`;
+    return;
+  }
+  listEl.innerHTML = items
+    .map((p) => {
+      const toolsCount = (p.tools_used || []).length + (p.harnesses_used || []).length;
+      const stackText = (p.tech_stack || []).slice(0, 5).join(", ");
+      return `
+        <div class="profile-row" onclick="openProfile('${escapeHtml(p.slug)}')">
+          <div class="row" style="justify-content:space-between; align-items:center;">
+            <strong class="mono">${escapeHtml(p.target)}</strong>
+            <span class="badge badge-info">${escapeHtml(p.kind || "app")}</span>
+          </div>
+          <div class="row" style="gap:10px; margin-top:4px; font-size:11px; color:var(--muted); flex-wrap:wrap;">
+            <span>Last Updated: <strong class="mono">${escapeHtml(p.last_updated || "-")}</strong></span>
+            <span>Runs: <strong>${p.assessment_count || 1}</strong></span>
+            <span>Findings: <strong>${p.findings_count || 0}</strong></span>
+            <span>Ports: <strong>${p.ports_count || 0}</strong></span>
+            <span>Tools/Harnesses: <strong>${toolsCount}</strong></span>
+          </div>
+          ${stackText ? `<div class="mono" style="font-size:11px; color:var(--muted); margin-top:3px;">Stack: ${escapeHtml(stackText)}</div>` : ""}
+        </div>
+      `;
+    })
+    .join("");
+}
+
+async function openProfile(slug, scrollTop = true) {
+  try {
+    const resp = await fetch(`/api/profiles/${encodeURIComponent(slug)}`);
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const prof = data.profile;
+    activeProfileSlug = slug;
+    document.getElementById("profiles-list").style.display = "none";
+    const detail = document.getElementById("profile-detail-view");
+    detail.style.display = "block";
+    document.getElementById("profile-detail-title").textContent = prof.target || slug;
+    document.getElementById("profile-detail-meta").textContent = `Last Updated: ${prof.last_updated || "-"} | Runs: ${prof.assessment_count || 1} | Findings: ${(prof.findings || []).length}`;
+    document.getElementById("profile-md-render").innerHTML = renderMarkdownToHtml(prof.markdown || "");
+    if (scrollTop) detail.scrollTop = 0;
+  } catch (err) {
+    appendChat("error", "Failed to load profile: " + String(err));
+  }
+}
+
+function closeProfileDetail() {
+  activeProfileSlug = null;
+  document.getElementById("profile-detail-view").style.display = "none";
+  document.getElementById("retest-panel").style.display = "none";
+  document.getElementById("profiles-list").style.display = "flex";
+}
+
+function downloadActiveProfileMd() {
+  if (!activeProfileSlug) return;
+  window.open(`/api/profiles/${encodeURIComponent(activeProfileSlug)}/raw`, "_blank");
+}
+
+function toggleRetestPanel(forceState) {
+  const panel = document.getElementById("retest-panel");
+  if (!panel) return;
+  const show = typeof forceState === "boolean" ? forceState : panel.style.display === "none";
+  panel.style.display = show ? "flex" : "none";
+  if (show) {
+    const autoSel = document.getElementById("retest-autonomy-mode");
+    const offSel = document.getElementById("retest-offensive-mode");
+    if (autoSel) autoSel.value = currentMode;
+    if (offSel) offSel.value = currentOffensiveMode;
+  }
+}
+
+async function handleRetestFilesSelected(inputEl) {
+  retestAttachments = await readFilesAsAttachments(inputEl.files);
+  inputEl.value = "";
+  const lbl = document.getElementById("retest-files-label");
+  if (lbl) lbl.textContent = retestAttachments.length ? retestAttachments.map((a) => a.filename).join(", ") : "";
+}
+
+async function launchProfileRetest() {
+  if (!activeProfileSlug) return;
+  const additionalInfo = String((document.getElementById("retest-additional-info") || {}).value || "").trim();
+  const autonomyMode = String((document.getElementById("retest-autonomy-mode") || {}).value || currentMode);
+  const offensiveMode = String((document.getElementById("retest-offensive-mode") || {}).value || currentOffensiveMode);
+
+  try {
+    const resp = await fetch(`/api/profiles/${encodeURIComponent(activeProfileSlug)}/retest`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        additional_info: additionalInfo,
+        autonomy_mode: autonomyMode,
+        offensive_mode: offensiveMode,
+        attachments: retestAttachments,
+      }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      appendChat("error", "Re-test launch failed: " + (data.detail || resp.status));
+      return;
+    }
+    toggleRetestPanel(false);
+    document.getElementById("retest-additional-info").value = "";
+    retestAttachments = [];
+    const lbl = document.getElementById("retest-files-label");
+    if (lbl) lbl.textContent = "";
+
+    renderedTryIds.clear();
+    renderedApprovalIds.clear();
+    currentMissionId = data.mission_id;
+    setDetectedTarget(data.target);
+    appendChat("system", `Launched new pen-test (${data.mission_id}) on profiled application ${data.target}.` + (additionalInfo ? ` Additional context included.` : ""));
+    selectTab("tries");
+    refreshMission();
+  } catch (err) {
+    appendChat("error", "Re-test request failed: " + String(err));
+  }
+}
+
 initWorkspaceResizer();
 initChatScrollWatcher();
 loadHealth();
 loadArchitecture();
 loadFindingsDossier();
+loadProfiles();
 loadModels();
 loadStartupDiagnostics();
 loadEvents();
