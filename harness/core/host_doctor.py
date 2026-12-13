@@ -8,16 +8,208 @@ from __future__ import annotations
 
 import os
 import platform
+import shlex
 import shutil
 import subprocess
+import sys
+import threading
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Sequence
 
 import httpx
 import psutil
 
 from harness.models import utc_now_iso
+
+TOOL_STATE_READY = "READY"
+TOOL_STATE_BROKEN = "BROKEN"
+TOOL_STATE_MISSING = "MISSING"
+
+# Crash/broken-runtime signatures that invalidate a probe even if a tool prints text or exits 0.
+_BROKEN_OUTPUT_SIGNATURES: tuple[str, ...] = (
+    "traceback (most recent call last):",
+    "modulenotfounderror:",
+    "importerror:",
+    "syntaxerror:",
+    "err_module_not_found",
+    "cannot find module",
+    "command not found",
+    "cannot execute binary file",
+    "exec format error",
+    "error while loading shared libraries",
+    "bad interpreter",
+    "no such file or directory",
+)
+
+# Help/usage markers that indicate a CLI responded cleanly even when it exits 1/2 on --help.
+_USAGE_OUTPUT_MARKERS: tuple[str, ...] = (
+    "usage:",
+    "options:",
+    "flags:",
+    "commands:",
+    "--help",
+    " -h",
+    "version",
+)
+
+_PROBE_CACHE_LOCK = threading.Lock()
+_PROBE_CACHE: dict[tuple[str, ...], tuple[bool, str, str, str]] = {}
+_KALI_BINS_CACHE: dict[tuple[str, ...], dict[str, bool]] = {}
+
+
+def clear_probe_cache() -> None:
+    """Clear process-wide executable health probe caches (used on explicit refresh or in tests)."""
+    with _PROBE_CACHE_LOCK:
+        _PROBE_CACHE.clear()
+        _KALI_BINS_CACHE.clear()
+
+
+def _extract_meaningful_line(text: str, *, prefer_error: bool = False) -> str:
+    """Pick the most informative single line from stdout/stderr for diagnostics."""
+    lines = [ln.strip() for ln in (text or "").splitlines() if ln.strip()]
+    if not lines:
+        return ""
+    if prefer_error:
+        for ln in reversed(lines):
+            low = ln.lower()
+            if any(
+                tok in low
+                for tok in (
+                    "error",
+                    "exception",
+                    "not found",
+                    "missing",
+                    "denied",
+                    "cannot",
+                    "failed",
+                    "invalid",
+                    "no module",
+                )
+            ):
+                return ln[:240]
+        return lines[-1][:240]
+    for ln in lines:
+        if set(ln) <= {"#", "*", "=", "-", "_", " "}:
+            continue
+        return ln[:160]
+    return lines[0][:160]
+
+
+def _has_broken_signature(text: str) -> bool:
+    low = (text or "").lower()
+    return any(sig in low for sig in _BROKEN_OUTPUT_SIGNATURES)
+
+
+def _looks_like_usage(text: str) -> bool:
+    low = (text or "").lower()
+    return bool(low.strip()) and any(m in low for m in _USAGE_OUTPUT_MARKERS)
+
+
+def probe_executable(
+    base_cmd: Sequence[str],
+    *,
+    probe_flags: tuple[str, ...] = ("--version", "--help"),
+    timeout_s: float = 5.0,
+    refresh: bool = False,
+) -> tuple[bool, str, str, str]:
+    """Actively verify that an executable/script runs cleanly via a fast health probe.
+
+    Returns ``(ok, probe_command, probe_output, error)``. Results are cached per process
+    and can be invalidated via ``refresh=True`` or ``clear_probe_cache()``.
+    """
+    cmd_tuple = tuple(str(c) for c in base_cmd)
+    cache_key = (*cmd_tuple, "::", *probe_flags)
+    if not refresh:
+        with _PROBE_CACHE_LOCK:
+            cached = _PROBE_CACHE.get(cache_key)
+            if cached is not None:
+                return cached
+
+    flags_to_try = probe_flags or ("--version", "--help")
+    last_cmd_str = shlex.join(cmd_tuple)
+    last_error = ""
+    last_output = ""
+
+    for flag in flags_to_try:
+        full_cmd = [*cmd_tuple, flag]
+        cmd_str = shlex.join(full_cmd)
+        last_cmd_str = cmd_str
+        try:
+            proc = subprocess.run(
+                full_cmd,
+                capture_output=True,
+                text=True,
+                timeout=timeout_s,
+                check=False,
+                stdin=subprocess.DEVNULL,
+            )
+        except subprocess.TimeoutExpired:
+            last_error = f"Probe timed out after {timeout_s:.1f}s ({cmd_str})"
+            continue
+        except PermissionError as exc:
+            result = (False, cmd_str, "", f"Permission denied executing {cmd_tuple[0]}: {exc}")
+            with _PROBE_CACHE_LOCK:
+                _PROBE_CACHE[cache_key] = result
+            return result
+        except OSError as exc:
+            result = (False, cmd_str, "", f"OS error executing {cmd_tuple[0]}: {exc}")
+            with _PROBE_CACHE_LOCK:
+                _PROBE_CACHE[cache_key] = result
+            return result
+
+        combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
+        if _has_broken_signature(combined):
+            err_line = _extract_meaningful_line(combined, prefer_error=True)
+            last_error = f"Probe failed (exit {proc.returncode}): {err_line}"
+            last_output = err_line
+            # Runtime crash (e.g. ModuleNotFoundError / ERR_MODULE_NOT_FOUND) won't be fixed by another flag.
+            break
+
+        if proc.returncode == 0:
+            out_line = _extract_meaningful_line(combined, prefer_error=False) or "ok"
+            result = (True, cmd_str, out_line, "")
+            with _PROBE_CACHE_LOCK:
+                _PROBE_CACHE[cache_key] = result
+            return result
+
+        if proc.returncode in (1, 2) and _looks_like_usage(combined):
+            # Some CLI tools exit 1/2 when printing usage on --help; accept only on help flags
+            # or if this is the final fallback flag.
+            if flag in ("--help", "-h") or flag == flags_to_try[-1]:
+                out_line = _extract_meaningful_line(combined, prefer_error=False) or "ok"
+                result = (True, cmd_str, out_line, "")
+                with _PROBE_CACHE_LOCK:
+                    _PROBE_CACHE[cache_key] = result
+                return result
+
+        err_line = _extract_meaningful_line(combined, prefer_error=True)
+        last_output = err_line
+        last_error = (
+            f"Probe exited with code {proc.returncode}: {err_line}"
+            if err_line
+            else f"Probe exited with code {proc.returncode}"
+        )
+
+    result = (False, last_cmd_str, last_output, last_error or "Health probe failed")
+    with _PROBE_CACHE_LOCK:
+        _PROBE_CACHE[cache_key] = result
+    return result
+
+
+@dataclass
+class ToolHealthResult:
+    """Three-state health verification result for a single tool or secondary harness."""
+
+    status: str  # READY | BROKEN | MISSING
+    location: str = ""
+    probe_command: str = ""
+    probe_output: str = ""
+    error: str = ""
+
+    @property
+    def installed(self) -> bool:
+        return self.status == TOOL_STATE_READY
 
 
 @dataclass
@@ -28,6 +220,10 @@ class ToolSpec:
     binary: str
     install_source: str
     optional: bool = False
+    probe_args: tuple[str, ...] = ("--version", "--help")
+    binary_aliases: tuple[str, ...] = ()
+    src_entry: str = ""
+    src_dir_aliases: tuple[str, ...] = ()
 
 
 SECTION_7_TOOLS: tuple[ToolSpec, ...] = (
@@ -35,30 +231,30 @@ SECTION_7_TOOLS: tuple[ToolSpec, ...] = (
     ToolSpec("httpx", "web_recon", "go", "httpx", "github.com/projectdiscovery/httpx/cmd/httpx@latest"),
     ToolSpec("katana", "web_recon", "go", "katana", "github.com/projectdiscovery/katana/cmd/katana@latest"),
     ToolSpec("nuclei", "web_cve", "go", "nuclei", "github.com/projectdiscovery/nuclei/v3/cmd/nuclei@latest"),
-    ToolSpec("ffuf", "web_recon", "go", "ffuf", "github.com/ffuf/ffuf/v2@latest"),
-    ToolSpec("dalfox", "web_exploit", "go", "dalfox", "github.com/hahwul/dalfox/v2@latest"),
-    ToolSpec("gitleaks", "secrets", "go", "gitleaks", "github.com/gitleaks/gitleaks/v8@latest"),
+    ToolSpec("ffuf", "web_recon", "go", "ffuf", "github.com/ffuf/ffuf/v2@latest", probe_args=("-V", "-h")),
+    ToolSpec("dalfox", "web_exploit", "go", "dalfox", "github.com/hahwul/dalfox/v2@latest", probe_args=("version", "--help")),
+    ToolSpec("gitleaks", "secrets", "go", "gitleaks", "github.com/gitleaks/gitleaks/v8@latest", probe_args=("version", "--help")),
     ToolSpec("trivy", "host_cve", "binary", "trivy", "https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh"),
     ToolSpec("sqlmap", "web_sqli", "venv", "sqlmap", "sqlmap"),
-    ToolSpec("arjun", "web_recon", "venv", "arjun", "arjun"),
+    ToolSpec("arjun", "web_recon", "venv", "arjun", "arjun", probe_args=("--help",)),
     ToolSpec("wafw00f", "web_recon", "venv", "wafw00f", "wafw00f"),
-    ToolSpec("commix", "web_exploit", "venv", "commix", "commix"),
+    ToolSpec("commix", "web_exploit", "venv", "commix", "commix", probe_args=("--version", "-h")),
     ToolSpec("schemathesis", "web_api", "venv", "schemathesis", "schemathesis"),
     ToolSpec("mitmproxy", "http_proxy", "venv", "mitmdump", "mitmproxy"),
     ToolSpec("semgrep", "sast", "venv", "semgrep", "semgrep"),
-    ToolSpec("impacket", "host_posture", "venv", "impacket-smbclient", "impacket"),
+    ToolSpec("impacket", "host_posture", "venv", "impacket-smbclient", "impacket", probe_args=("--help",), binary_aliases=("smbclient.py",)),
     ToolSpec("sherlock", "account_takeover", "venv", "sherlock", "sherlock-project"),
-    ToolSpec("theharvester", "account_takeover", "venv", "theHarvester", "theHarvester @ git+https://github.com/laramies/theHarvester"),
-    ToolSpec("netexec", "lan_shares", "venv", "nxc", "netexec @ git+https://github.com/Pennyw0rth/NetExec"),
-    ToolSpec("strix", "sub_harness", "venv", "strix", "strix @ git+https://github.com/usestrix/strix"),
-    ToolSpec("vulnhuntr", "sast", "venv", "vulnhuntr", "vulnhuntr @ git+https://github.com/protectai/vulnhuntr"),
-    ToolSpec("jwt_tool", "http_proxy", "git", "jwt_tool.py", "https://github.com/ticarpi/jwt_tool.git"),
-    ToolSpec("testssl.sh", "tls", "git", "testssl.sh", "https://github.com/drwetter/testssl.sh.git"),
-    ToolSpec("routersploit", "router", "git", "rsf.py", "https://github.com/threat9/routersploit.git"),
-    ToolSpec("stride-gpt", "threat_model", "git", "main.py", "https://github.com/mrwadams/stride-gpt.git"),
-    ToolSpec("shannon", "sub_harness", "git", "README.md", "https://github.com/KeygraphHQ/shannon.git"),
-    ToolSpec("hexstrike-ai", "mcp", "git", "README.md", "https://github.com/0x4m4/hexstrike-ai.git"),
-    ToolSpec("pskracker", "wifi", "git", "README.md", "https://github.com/soxrok2212/PSKracker.git", optional=True),
+    ToolSpec("theharvester", "account_takeover", "venv", "theHarvester", "theHarvester @ git+https://github.com/laramies/theHarvester", probe_args=("--help",)),
+    ToolSpec("netexec", "lan_shares", "venv", "nxc", "netexec @ git+https://github.com/Pennyw0rth/NetExec", probe_args=("--version", "--help")),
+    ToolSpec("strix", "sub_harness", "venv", "strix", "strix @ git+https://github.com/usestrix/strix", probe_args=("--help", "--version")),
+    ToolSpec("vulnhuntr", "sast", "venv", "vulnhuntr", "vulnhuntr @ git+https://github.com/protectai/vulnhuntr", probe_args=("--help",)),
+    ToolSpec("jwt_tool", "http_proxy", "git", "jwt_tool.py", "https://github.com/ticarpi/jwt_tool.git", probe_args=("--help",), src_entry="jwt_tool.py"),
+    ToolSpec("testssl.sh", "tls", "git", "testssl.sh", "https://github.com/drwetter/testssl.sh.git", probe_args=("--version", "--help"), src_entry="testssl.sh", src_dir_aliases=("testssl",)),
+    ToolSpec("routersploit", "router", "git", "rsf.py", "https://github.com/threat9/routersploit.git", probe_args=("--help",), src_entry="rsf.py"),
+    ToolSpec("stride-gpt", "threat_model", "git", "main.py", "https://github.com/mrwadams/stride-gpt.git", probe_args=("--help",), src_entry="main.py"),
+    ToolSpec("shannon", "sub_harness", "git", "shannon", "https://github.com/KeygraphHQ/shannon.git", probe_args=("--help", "--version"), src_entry="shannon"),
+    ToolSpec("hexstrike-ai", "mcp", "git", "hexstrike_server.py", "https://github.com/0x4m4/hexstrike-ai.git", probe_args=("--help",), src_entry="hexstrike_server.py"),
+    ToolSpec("pskracker", "wifi", "git", "pskracker", "https://github.com/soxrok2212/PSKracker.git", optional=True, probe_args=("-h",), src_entry="src/pskracker"),
     ToolSpec("nmap", "network", "kali", "nmap", "cybersec-kali"),
     ToolSpec("smbmap", "lan_shares", "kali", "smbmap", "cybersec-kali"),
     ToolSpec("bettercap", "lan_shares", "kali", "bettercap", "cybersec-kali"),
@@ -98,6 +294,7 @@ class HostDiagnosis:
     detected_llm_endpoints: list[dict[str, Any]] = field(default_factory=list)
     tools: list[dict[str, Any]] = field(default_factory=list)
     installed_count: int = 0
+    broken_count: int = 0
     missing_count: int = 0
     recommended_config: dict[str, Any] = field(default_factory=dict)
 
@@ -119,6 +316,7 @@ class HostDiagnosis:
             "detected_llm_endpoints": self.detected_llm_endpoints,
             "tools": self.tools,
             "installed_count": self.installed_count,
+            "broken_count": self.broken_count,
             "missing_count": self.missing_count,
             "recommended_config": self.recommended_config,
         }
@@ -236,27 +434,210 @@ class HostDoctor:
                 continue
         return detected
 
-    def _check_tool_installed(self, spec: ToolSpec, kali_present: bool) -> tuple[bool, str]:
-        if spec.install_kind == "go" or spec.install_kind == "binary":
-            p = self.tools_root / "bin" / spec.binary
-            if p.exists() and os.access(p, os.X_OK):
-                return True, str(p)
+    @staticmethod
+    def _probe_kali_binaries(binaries: Sequence[str], *, refresh: bool = False) -> dict[str, bool]:
+        """Batch-verify which binaries exist inside the cybersec-kali Docker image."""
+        key = tuple(sorted(set(binaries)))
+        if not key:
+            return {}
+        if not refresh:
+            with _PROBE_CACHE_LOCK:
+                cached = _KALI_BINS_CACHE.get(key)
+                if cached is not None:
+                    return dict(cached)
+        if not shutil.which("docker"):
+            return {b: False for b in key}
+        quoted = " ".join(shlex.quote(b) for b in key)
+        script = (
+            f'for b in {quoted}; do '
+            'if command -v "$b" >/dev/null 2>&1; then echo "OK:$b"; else echo "MISS:$b"; fi; '
+            'done'
+        )
+        try:
+            proc = subprocess.run(
+                ["docker", "run", "--rm", "--entrypoint", "sh", "cybersec-kali", "-c", script],
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+                stdin=subprocess.DEVNULL,
+            )
+            if proc.returncode != 0:
+                return {b: False for b in key}
+            result = {b: False for b in key}
+            for line in proc.stdout.splitlines():
+                line = line.strip()
+                if line.startswith("OK:"):
+                    result[line[3:]] = True
+                elif line.startswith("MISS:"):
+                    result[line[5:]] = False
+            with _PROBE_CACHE_LOCK:
+                _KALI_BINS_CACHE[key] = dict(result)
+            return result
+        except Exception:
+            return {b: False for b in key}
+
+    def _probe_binary_path(
+        self,
+        path: Path,
+        probe_args: tuple[str, ...],
+        *,
+        refresh: bool = False,
+    ) -> ToolHealthResult:
+        if not path.is_file():
+            return ToolHealthResult(
+                status=TOOL_STATE_BROKEN,
+                location=str(path),
+                error=f"Expected executable file at {path}, but found a non-file entry",
+            )
+        if not os.access(path, os.X_OK):
+            return ToolHealthResult(
+                status=TOOL_STATE_BROKEN,
+                location=str(path),
+                error=f"Binary exists at {path} but is not executable (missing +x permission)",
+            )
+        ok, cmd_str, out_line, err = probe_executable([str(path)], probe_flags=probe_args, refresh=refresh)
+        if ok:
+            return ToolHealthResult(
+                status=TOOL_STATE_READY,
+                location=str(path),
+                probe_command=cmd_str,
+                probe_output=out_line,
+            )
+        return ToolHealthResult(
+            status=TOOL_STATE_BROKEN,
+            location=str(path),
+            probe_command=cmd_str,
+            probe_output=out_line,
+            error=err or f"Executable health probe failed for {path}",
+        )
+
+    def _resolve_git_python(self, repo_dir: Path, spec_name: str) -> str:
+        candidates = (
+            repo_dir / ".venv" / "bin" / "python",
+            repo_dir / ".venv" / "bin" / "python3",
+            self.tools_root / "venvs" / spec_name.lower() / "bin" / "python",
+            self.tools_root / "venvs" / spec_name.lower() / "bin" / "python3",
+        )
+        for cand in candidates:
+            if cand.is_file() and os.access(cand, os.X_OK):
+                return str(cand)
+        return shutil.which("python3") or sys.executable
+
+    def check_tool_health(
+        self,
+        spec: ToolSpec,
+        kali_present: bool,
+        *,
+        kali_bins: dict[str, bool] | None = None,
+        refresh: bool = False,
+    ) -> ToolHealthResult:
+        """Actively verify a Section 7 tool and classify it as READY, BROKEN, or MISSING."""
+        binary_candidates = (spec.binary, *spec.binary_aliases)
+
+        if spec.install_kind in ("go", "binary"):
+            for bname in binary_candidates:
+                p = self.tools_root / "bin" / bname
+                if p.exists() or p.is_symlink():
+                    if not p.exists():
+                        return ToolHealthResult(
+                            status=TOOL_STATE_BROKEN,
+                            location=str(p),
+                            error=f"Broken symlink at {p}",
+                        )
+                    return self._probe_binary_path(p, spec.probe_args, refresh=refresh)
+
         elif spec.install_kind == "venv":
-            p = self.tools_root / "venvs" / spec.name.lower() / "bin" / spec.binary
-            if p.exists():
-                return True, str(p)
+            venv_dir = self.tools_root / "venvs" / spec.name.lower()
+            bin_dir = venv_dir / "bin"
+            for bname in binary_candidates:
+                p = bin_dir / bname
+                if p.exists() or p.is_symlink():
+                    if not p.exists():
+                        return ToolHealthResult(
+                            status=TOOL_STATE_BROKEN,
+                            location=str(p),
+                            error=f"Broken symlink in virtualenv at {p}",
+                        )
+                    return self._probe_binary_path(p, spec.probe_args, refresh=refresh)
+            if venv_dir.exists():
+                return ToolHealthResult(
+                    status=TOOL_STATE_BROKEN,
+                    location=str(venv_dir),
+                    error=(
+                        f"Virtualenv exists at {venv_dir} but target binary "
+                        f"'{spec.binary}' is missing from {bin_dir}"
+                    ),
+                )
+
         elif spec.install_kind == "git":
-            p = self.tools_root / "src" / spec.name
-            if p.exists():
-                return True, str(p)
+            repo_candidates = [self.tools_root / "src" / spec.name]
+            repo_candidates.extend(self.tools_root / "src" / alias for alias in spec.src_dir_aliases)
+            repo_dir = next((d for d in repo_candidates if d.exists()), None)
+            if repo_dir is not None:
+                entry_rel = spec.src_entry or spec.binary
+                entry_path = repo_dir / entry_rel
+                if not entry_path.exists():
+                    return ToolHealthResult(
+                        status=TOOL_STATE_BROKEN,
+                        location=str(repo_dir),
+                        error=(
+                            f"Source directory exists at {repo_dir} but entrypoint "
+                            f"'{entry_rel}' is missing (build/install incomplete)"
+                        ),
+                    )
+                if entry_path.suffix == ".py":
+                    py_bin = self._resolve_git_python(repo_dir, spec.name)
+                    ok, cmd_str, out_line, err = probe_executable(
+                        [py_bin, str(entry_path)],
+                        probe_flags=spec.probe_args,
+                        refresh=refresh,
+                    )
+                    if ok:
+                        return ToolHealthResult(
+                            status=TOOL_STATE_READY,
+                            location=str(entry_path),
+                            probe_command=cmd_str,
+                            probe_output=out_line,
+                        )
+                    return ToolHealthResult(
+                        status=TOOL_STATE_BROKEN,
+                        location=str(entry_path),
+                        probe_command=cmd_str,
+                        probe_output=out_line,
+                        error=err or f"Python entrypoint probe failed for {entry_path}",
+                    )
+                return self._probe_binary_path(entry_path, spec.probe_args, refresh=refresh)
+
         elif spec.install_kind == "kali":
             if kali_present:
-                return True, f"docker:cybersec-kali/{spec.binary}"
+                in_image = True if kali_bins is None else bool(kali_bins.get(spec.binary, False))
+                if in_image:
+                    return ToolHealthResult(
+                        status=TOOL_STATE_READY,
+                        location=f"docker:cybersec-kali/{spec.binary}",
+                        probe_command=f"docker run --rm --entrypoint sh cybersec-kali -c 'command -v {spec.binary}'",
+                        probe_output=f"present in cybersec-kali ({spec.binary})",
+                    )
+                return ToolHealthResult(
+                    status=TOOL_STATE_BROKEN,
+                    location=f"docker:cybersec-kali/{spec.binary}",
+                    error=f"Docker image cybersec-kali is present, but '{spec.binary}' was not found inside it",
+                )
 
-        found = shutil.which(spec.binary)
-        if found:
-            return True, found
-        return False, ""
+        # Fallback: check system PATH (excluding hardcoded ~/.tools/bin so custom tools_root stays isolated)
+        sys_path = os.environ.get("PATH", "")
+        for bname in binary_candidates:
+            found = shutil.which(bname, path=sys_path)
+            if found:
+                return self._probe_binary_path(Path(found), spec.probe_args, refresh=refresh)
+
+        return ToolHealthResult(status=TOOL_STATE_MISSING)
+
+    def _check_tool_installed(self, spec: ToolSpec, kali_present: bool) -> tuple[bool, str]:
+        """Backward-compatible wrapper returning (is_ready, location)."""
+        res = self.check_tool_health(spec, kali_present)
+        return res.installed, res.location
 
     @staticmethod
     def calibrate_config_for_host(ram_total_gb: float, detected_llms: list[dict[str, Any]]) -> dict[str, Any]:
@@ -322,7 +703,12 @@ class HostDoctor:
             },
         }
 
-    def diagnose(self, extra_llm_endpoints: list[str] | None = None) -> HostDiagnosis:
+    def diagnose(
+        self,
+        extra_llm_endpoints: list[str] | None = None,
+        *,
+        refresh: bool = False,
+    ) -> HostDiagnosis:
         vm = psutil.virtual_memory()
         gib = 1024.0 ** 3
         ram_total = vm.total / gib
@@ -350,13 +736,26 @@ class HostDoctor:
         docker_ready, kali_present = self._check_docker()
         detected_llms = self._probe_llm_endpoints(extra_llm_endpoints)
 
+        kali_bins: dict[str, bool] | None = None
+        if kali_present:
+            kali_specs = [s.binary for s in SECTION_7_TOOLS if s.install_kind == "kali"]
+            kali_bins = self._probe_kali_binaries(kali_specs, refresh=refresh)
+
         tools_status: list[dict[str, Any]] = []
         installed_n = 0
+        broken_n = 0
         missing_n = 0
         for spec in SECTION_7_TOOLS:
-            ok, loc = self._check_tool_installed(spec, kali_present)
-            if ok:
+            health = self.check_tool_health(
+                spec,
+                kali_present,
+                kali_bins=kali_bins,
+                refresh=refresh,
+            )
+            if health.status == TOOL_STATE_READY:
                 installed_n += 1
+            elif health.status == TOOL_STATE_BROKEN:
+                broken_n += 1
             else:
                 missing_n += 1
             tools_status.append(
@@ -367,8 +766,12 @@ class HostDoctor:
                     "binary": spec.binary,
                     "install_source": spec.install_source,
                     "optional": spec.optional,
-                    "installed": ok,
-                    "location": loc,
+                    "status": health.status,
+                    "installed": health.installed,
+                    "location": health.location,
+                    "probe_command": health.probe_command,
+                    "probe_output": health.probe_output,
+                    "error": health.error,
                 }
             )
 
@@ -391,6 +794,7 @@ class HostDoctor:
             detected_llm_endpoints=detected_llms,
             tools=tools_status,
             installed_count=installed_n,
+            broken_count=broken_n,
             missing_count=missing_n,
             recommended_config=rec_cfg,
         )

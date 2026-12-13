@@ -345,7 +345,8 @@ erDiagram
 | `GET /` | Serves the single-page operator UI (`index.html`, `styles.css`, `app.js`). |
 | `GET /api/health` | Live host RAM, `ResourceGuard` state, active mission summary, and runtime health. |
 | `GET /api/models` · `POST /api/models/assign` | Discover live `/v1/models` from `llama-swap` and assign models per component role. |
-| `GET /api/architecture` | Returns live tool/sub-harness readiness map, currently active tool, and chronological action plan. |
+| `GET /api/doctor` · `POST /api/doctor/refresh` | Returns cached `HostDoctor` 3-state (`READY`/`BROKEN`/`MISSING`) host & tool diagnostics (`?refresh=true` or `POST /api/doctor/refresh` busts the probe cache). |
+| `GET /api/architecture` | Returns live tool/sub-harness readiness map (including `BROKEN` diagnostics; supports `?refresh=true`), currently active tool, and chronological action plan. |
 | `POST /api/chat` · `POST /api/chat/stop` | Conversational `OperatorChatAgent` prompt turn (auto-detects targets, runs tools, or launches missions) and stop signal. |
 | `GET /api/findings` · `GET /api/findings/export` · `POST /api/findings/clear` | Query, Markdown-export, or clear the incremental `TargetDossierStore`. |
 | `GET /api/missions` · `POST /api/missions` · `GET /api/missions/{id}` | List, launch, or inspect background `MissionOrchestrator` campaigns. |
@@ -417,4 +418,4 @@ flowchart LR
 ```
 
 - **Karpathy Planning Ratchet (`BountyPlanRefiner`):** Reuses `ResultsLedger` (`mission_dir/plan_results.tsv`) and evaluates every candidate plan mutation against a deterministic 100-point rubric (`policy_compliance` 25 pts, `reward_alignment` 25 pts, `tool_realism` 20 pts, `surface_leverage` 15 pts, `harness_staging` 10 pts, `breadth_clarity` 5 pts). Strictly higher-scoring mutations are kept (`KEEP`); regressions are discarded (`DISCARD`) and logged so later rounds do not repeat failed mutations.
-- **Submission-Ready Qualifying Reports (`BountyReportLibrary`):** Whenever `DeterministicVerifier` confirms a Tier A or Tier B finding, `assess_finding_qualification()` checks in-scope/out-of-scope rules, non-qualifying exclusions, qualifying vulnerability matches, and reward-tier tables. Qualifying findings are persisted to `reports/BP-XXXX-RPT-NN-<slug>.md` in `michalkonik/bounties-hunter-vault`, synced automatically, and surfaced in the UI with one-click **Copy .md** and **Download .md**.
+- **Submission-Ready Qualifying Reports (`BountyReportLibrary`):** Whenever `DeterministicVerifier` confirms a Tier A or Tier B finding, `assess_finding_qualification()` checks in-scope/out-of-scope rules, non-qualifying exclusions, qualifying vulnerability matches, and reward-tier tables. Qualifying findings are persisted to `reports/BP-XXXX-RPT-NN-<slug>.md` in the configured private GitHub vault repository, synced automatically, and surfaced in the UI with one-click **Copy .md** and **Download .md**.

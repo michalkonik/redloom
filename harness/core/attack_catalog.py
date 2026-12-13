@@ -10,6 +10,7 @@ Provides the single source of truth for:
 
 from __future__ import annotations
 
+import os
 import shutil
 from pathlib import Path
 from typing import Any
@@ -69,6 +70,7 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
     },
     {
         "tool": "stride_gpt",
+        "aliases": ["stride-gpt"],
         "kind": "ai_harness",
         "is_ai_harness": True,
         "specialization": "AI Architecture Threat Modeling (STRIDE Methodology & Attack Tree Generation)",
@@ -99,7 +101,7 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
     },
     {
         "tool": "hexstrike_ai",
-        "aliases": ["hexstrike_mcp"],
+        "aliases": ["hexstrike_mcp", "hexstrike-ai"],
         "kind": "ai_harness",
         "is_ai_harness": True,
         "specialization": "MCP Multi-Tool Security Orchestration & Adaptive Recon/Testing Sub-Harness",
@@ -881,29 +883,122 @@ ATTACK_TYPE_SPECS: tuple[dict[str, Any], ...] = (
 )
 
 
-def is_tool_ready(spec: dict[str, Any], tools_root: Path, installed_set: set[str], *, force_ready: bool = False) -> bool:
-    """Check whether a tool or complex AI sub-harness is genuinely installed on this host."""
+def resolve_tool_health(
+    spec: dict[str, Any],
+    tools_root: Path,
+    installed_set: set[str],
+    *,
+    tool_health: dict[str, dict[str, Any]] | None = None,
+    force_ready: bool = False,
+) -> tuple[str, str]:
+    """Return ``(status, error)`` where status is ``READY``, ``BROKEN``, or ``MISSING``."""
+    from harness.core.host_doctor import (
+        TOOL_STATE_BROKEN,
+        TOOL_STATE_MISSING,
+        TOOL_STATE_READY,
+        probe_executable,
+    )
+
     if force_ready or spec.get("always_builtin"):
-        return True
+        return TOOL_STATE_READY, ""
+
     name = str(spec["tool"])
     aliases = [str(a) for a in (spec.get("aliases") or [])]
-    if name in installed_set or any(a in installed_set for a in aliases):
-        return True
-    for rel_key in ("bin_path", "venv_bin", "venv_dir", "src_dir"):
+    lookup_keys = [name.lower(), *(a.lower() for a in aliases)]
+
+    # 1. Authoritative HostDoctor health map takes precedence when available.
+    if tool_health:
+        expanded_keys = []
+        for k in lookup_keys:
+            expanded_keys.append(k)
+            expanded_keys.append(k.replace("_", "-"))
+            expanded_keys.append(k.replace("-", "_"))
+        for key in expanded_keys:
+            entry = tool_health.get(key)
+            if entry is not None:
+                st = str(entry.get("status") or "").upper()
+                if st in (TOOL_STATE_READY, TOOL_STATE_BROKEN, TOOL_STATE_MISSING):
+                    return st, str(entry.get("error") or "")
+
+    # 2. Explicitly verified installed_set (from HostDoctor READY list).
+    installed_low = {s.lower() for s in installed_set}
+    if any(k in installed_low for k in lookup_keys):
+        return TOOL_STATE_READY, ""
+
+    # 3. Direct executable checks (never treat a bare directory as READY).
+    for rel_key in ("bin_path", "venv_bin"):
         rel = spec.get(rel_key)
-        if rel and (tools_root / str(rel)).exists():
-            return True
+        if not rel:
+            continue
+        candidate = tools_root / str(rel)
+        if candidate.is_symlink() and not candidate.exists():
+            return TOOL_STATE_BROKEN, f"Broken symlink at {candidate}"
+        if candidate.exists():
+            if not candidate.is_file() or not os.access(candidate, os.X_OK):
+                return TOOL_STATE_BROKEN, f"Executable at {candidate} is not runnable (missing +x)"
+            ok, _cmd, _out, err = probe_executable([str(candidate)])
+            if ok:
+                return TOOL_STATE_READY, ""
+            return TOOL_STATE_BROKEN, err or f"Health probe failed for {candidate}"
+
+    # An existing venv_dir without a runnable venv_bin is BROKEN (e.g. empty ~/.tools/venvs/strix).
+    venv_rel = spec.get("venv_dir")
+    if venv_rel:
+        vdir = tools_root / str(venv_rel)
+        if vdir.exists():
+            return (
+                TOOL_STATE_BROKEN,
+                f"Virtualenv exists at {vdir} but target executable for '{name}' is missing",
+            )
+
+    # An existing src_dir without a verified runnable entrypoint is BROKEN, not READY.
+    src_rel = spec.get("src_dir")
+    if src_rel:
+        sdir = tools_root / str(src_rel)
+        if sdir.exists():
+            return (
+                TOOL_STATE_BROKEN,
+                f"Source directory exists at {sdir} but '{name}' has not passed executable verification",
+            )
+
     if spec.get("kali_tool") and (tools_root / "bin" / "kali-run").exists():
-        return True
-    if shutil.which(name) or any(shutil.which(a) for a in aliases):
-        return True
-    return False
+        return TOOL_STATE_READY, ""
+
+    for bin_name in (name, *aliases):
+        found = shutil.which(bin_name)
+        if found:
+            ok, _cmd, _out, err = probe_executable([found])
+            if ok:
+                return TOOL_STATE_READY, ""
+            return TOOL_STATE_BROKEN, err or f"Health probe failed for {found}"
+
+    return TOOL_STATE_MISSING, ""
+
+
+def is_tool_ready(
+    spec: dict[str, Any],
+    tools_root: Path,
+    installed_set: set[str],
+    *,
+    tool_health: dict[str, dict[str, Any]] | None = None,
+    force_ready: bool = False,
+) -> bool:
+    """Check whether a tool or complex AI sub-harness is genuinely runnable on this host."""
+    status, _err = resolve_tool_health(
+        spec,
+        tools_root,
+        installed_set,
+        tool_health=tool_health,
+        force_ready=force_ready,
+    )
+    return status == "READY"
 
 
 def build_enriched_tool_catalog(
     *,
     tools_root: Path,
     installed_set: set[str],
+    tool_health: dict[str, dict[str, Any]] | None = None,
     active_tool: str = "",
     planned_tools: set[str] | None = None,
     completed_tools: set[str] | None = None,
@@ -921,7 +1016,14 @@ def build_enriched_tool_catalog(
         name = str(spec["tool"])
         aliases = [str(a).lower() for a in (spec.get("aliases") or [])]
         all_names = {name.lower(), *aliases}
-        ready = is_tool_ready(spec, tools_root, installed_set, force_ready=force_ready)
+        health_status, health_error = resolve_tool_health(
+            spec,
+            tools_root,
+            installed_set,
+            tool_health=tool_health,
+            force_ready=force_ready,
+        )
+        ready = health_status == "READY"
         rstate = rt.get(name) or {}
 
         if active_low and active_low in all_names:
@@ -931,7 +1033,7 @@ def build_enriched_tool_catalog(
         elif any(n in completed for n in all_names) or int(rstate.get("run_count", 0)) > 0:
             status = "COMPLETED"
         else:
-            status = "READY" if ready else "MISSING"
+            status = health_status
 
         items.append(
             {
@@ -945,6 +1047,8 @@ def build_enriched_tool_catalog(
                 "risk_level": str(spec["risk_level"]),
                 "attack_types": list(spec.get("attack_types") or []),
                 "ready": ready,
+                "health_status": health_status,
+                "health_error": health_error,
                 "status": status,
                 "active_detail": str(rstate.get("active_detail") or ""),
                 "last_target": str(rstate.get("last_target") or ""),

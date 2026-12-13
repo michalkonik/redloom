@@ -7,6 +7,7 @@ name = "bounties-hunter"
 version = "0.1.0"
 description = "Localhost-served, multi-hour, self-improving penetration testing and security assessment harness powered by local LLMs."
 readme = "README.md"
+license = {text = "MIT"}
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",
