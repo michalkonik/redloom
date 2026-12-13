@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
@@ -351,9 +352,94 @@ class MissionOrchestrator:
         }
 
     # --- Live Operator Controls ---
-    def steer(self, operator_message: str) -> None:
-        self._steering_hints.append(operator_message)
-        self.store.add_chat_message(self.mission_id, "operator", operator_message)
+    def steer(self, operator_message: str) -> dict[str, Any]:
+        """Inject a live corrective instruction and immediately adapt the running mission.
+
+        1. Records the instruction in `_steering_hints`, mission chat history, and Event Log.
+        2. Detects "stop/avoid/skip <tool>" directives -> adds TOOL_AVOID negative constraints
+           so the mission immediately stops running those tools.
+        3. Inserts a top-priority (125.0) operator-directed hypothesis so the very next loop
+           iteration acts on the operator's correction instead of burying it in the queue.
+        """
+        msg = (operator_message or "").strip()
+        if not msg:
+            return {"ok": False, "summary": "Empty steering message ignored."}
+
+        self._steering_hints.append(msg)
+        self.store.add_chat_message(self.mission_id, "operator", msg)
+
+        low = msg.lower()
+        avoided_tools: list[str] = []
+        # Detect explicit stop/avoid/skip tool directives
+        known_tools = (
+            "trivy", "nmap", "sqlmap", "nuclei", "http_probe", "httpx", "ffuf",
+            "arjun", "dalfox", "auth_fuzz", "surface_intel", "side_door_probe",
+            "api_exhaustion", "netexec", "smbmap", "testssl", "strix", "shannon",
+        )
+        if any(neg in low for neg in ("stop ", "don't ", "dont ", "do not ", "avoid ", "skip ", "no more ", "quit ")):
+            for t in known_tools:
+                if re.search(rf"\b{re.escape(t)}\b", low):
+                    avoided_tools.append(t)
+                    self.store.add_constraint(
+                        self.mission_id,
+                        scope_key="*",
+                        constraint_type="TOOL_AVOID",
+                        pattern=t,
+                        remediation=f"Operator explicitly instructed to avoid/stop using '{t}': {msg[:180]}",
+                    )
+
+        # Infer the best target layer for the operator's corrective hypothesis
+        focus_layer = "web_probe"
+        if any(k in low for k in ("auth_fuzz", "tier", "pro", "lite", "bola", "idor", "mass_assign", "privilege", "escalat", "account", "login", "jwt", "session", "logic")):
+            focus_layer = "auth_fuzz"
+        elif any(k in low for k in ("api", "endpoint", "graphql", "rest", "swagger", "openapi", "arjun", "parameter", "ffuf")):
+            focus_layer = "web_recon"
+        elif any(k in low for k in ("sqli", "sqlmap", "injection")):
+            focus_layer = "web_sqli"
+        elif any(k in low for k in ("nuclei", "cve")):
+            focus_layer = "web_cve"
+        elif any(k in low for k in ("side_door", "portal", "admin", "subdomain")):
+            focus_layer = "side_door"
+        elif any(k in low for k in ("strix", "shannon", "deep")):
+            focus_layer = "deep_exploit"
+
+        # Add a top-priority operator-directed hypothesis so the VERY NEXT iteration acts on it!
+        hyp_id = self.store.add_hypothesis(
+            self.mission_id,
+            title=f"Operator Correction: {msg[:120]}",
+            component=f"operator-steer-{focus_layer}",
+            layer=focus_layer,
+            priority=125.0,
+            rationale=f"Direct live operator correction: {msg[:500]}",
+            max_attempts=3,
+        )
+
+        adaptations = [f"queued top-priority hypothesis #{hyp_id} (layer `{focus_layer}`, priority `125`)"]
+        if avoided_tools:
+            adaptations.append(f"blocked tool(s): {', '.join(f'`{t}`' for t in avoided_tools)}")
+
+        summary = (
+            f"Operator correction applied to active mission `{self.mission_id}`: "
+            + "; ".join(adaptations)
+            + ". Taking effect on the very next iteration."
+        )
+        self.store.add_chat_message(self.mission_id, "system", summary)
+        if self.event_logger:
+            self.event_logger.info(
+                EventCategory.ORCHESTRATOR,
+                "OPERATOR_STEER",
+                summary,
+                mission_id=self.mission_id,
+                component="orchestrator",
+                details={"message": msg[:300], "hypothesis_id": hyp_id, "focus_layer": focus_layer, "avoided_tools": avoided_tools},
+            )
+        return {
+            "ok": True,
+            "hypothesis_id": hyp_id,
+            "focus_layer": focus_layer,
+            "avoided_tools": avoided_tools,
+            "summary": summary,
+        }
 
     def pause(self) -> None:
         self._pause_event.clear()
@@ -1368,6 +1454,12 @@ class MissionOrchestrator:
 
         self.status = MissionStatus.STOPPED if self._stop_requested else MissionStatus.COMPLETE
         self.store.update_mission(self.mission_id, status=self.status.value)
+        if self.profile_library is not None:
+            await asyncio.to_thread(
+                self.profile_library.commit_session_profile,
+                self.target,
+                reason=f"end of session {self.mission_id} ({self.status.value.lower()}, {len(tries_rows)} tries, {len(findings_rows)} findings)",
+            )
         summary_msg = (
             f"Assessment {self.status.value}: {len(findings_rows)} verified finding(s) "
             f"across {len(tries_rows)} tries ({self.iterations_counted} counted iterations vs floor "

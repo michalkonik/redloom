@@ -183,26 +183,33 @@ class LearningRatchet:
             if created:
                 new_assets += 1
 
-        # Persist discovered endpoints/params as attack-graph assets so the planner
-        # can cross-seed deeper hypotheses (auth/injection/API layers) in later rounds.
-        for ep in result.discovered_endpoints[:10]:
-            self.store.upsert_asset(
+        # Persist discovered endpoints/params as attack-graph assets and count ONLY genuinely NEW
+        # discoveries so re-running the same probe (e.g. http_probe returning the same 70 endpoints)
+        # cannot inflate info_gain or get repeatedly marked KEEP.
+        new_endpoints = 0
+        for ep in result.discovered_endpoints[:200]:
+            created_ep = self.store.upsert_asset(
                 mission_id,
                 asset_type="endpoint",
                 identifier=str(ep),
                 tech_stack=list(result.discovered_params[:10]),
             )
-        for pm in result.discovered_params[:10]:
-            self.store.upsert_asset(
+            if created_ep:
+                new_endpoints += 1
+        new_params = 0
+        for pm in result.discovered_params[:100]:
+            created_pm = self.store.upsert_asset(
                 mission_id,
                 asset_type="parameter",
                 identifier=str(pm),
             )
+            if created_pm:
+                new_params += 1
 
         new_signals_count = (
             new_assets
-            + len(result.discovered_endpoints)
-            + len(result.discovered_params)
+            + new_endpoints
+            + new_params
             + len(verified_findings)
         )
 

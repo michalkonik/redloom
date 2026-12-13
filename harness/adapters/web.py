@@ -32,9 +32,10 @@ class NucleiAdapter(ToolAdapter):
         tools_root: Path | None = None,
         env_overrides: dict[str, str] | None = None,
     ) -> tuple[list[str], dict[str, str]]:
-        """Nuclei requires -u <target> (ignores bare positional URLs)."""
-        cmd = self.resolve_binary(tools_root) + list(args)
-        has_target_flag = any(a in ("-u", "-target", "-l", "-list") for a in args)
+        """Nuclei requires -u <target> (ignores bare positional URLs) and -jsonl (v3 removed -json)."""
+        normalized_args = ["-jsonl" if a in ("-json", "--json") else a for a in args]
+        cmd = self.resolve_binary(tools_root) + normalized_args
+        has_target_flag = any(a in ("-u", "-target", "-l", "-list") for a in normalized_args)
         if target and not has_target_flag:
             cmd.extend(["-u", target])
         env = dict(os.environ)
@@ -123,7 +124,7 @@ class NucleiAdapter(ToolAdapter):
 
 class ReconWebAdapter(ToolAdapter):
     name = "httpx"
-    aliases = ("subfinder", "katana", "whatweb", "wafw00f", "ffuf", "arjun")
+    aliases = ()
     layer = "web_recon"
     default_risk = RiskLevel.LOW
     binary_name = "httpx"
@@ -277,7 +278,7 @@ class HttpProbeAdapter(ToolAdapter):
     """
 
     name = "http_probe"
-    aliases = ("dalfox", "commix", "schemathesis", "jwt_tool", "mitmproxy")
+    aliases = ()
     layer = "web_probe"
     default_risk = RiskLevel.LOW
     binary_name = "python3"

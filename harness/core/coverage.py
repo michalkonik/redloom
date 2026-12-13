@@ -88,7 +88,8 @@ class CoverageMatrix:
         evidence = evidence or {}
         open_ports = {int(p.get("port", 0)) for p in evidence.get("ports", []) if isinstance(p, dict)}
         has_http = bool({80, 443, 8000, 8080, 8443, 3000, 5000} & open_ports) or target_kind == "url"
-        has_lan = target_kind in ("host", "subnet") or bool(open_ports)
+        lan_or_db_ports = {22, 135, 139, 445, 2049, 3389, 5985, 3306, 5432, 6379, 27017, 1433, 1521}
+        has_lan = target_kind in ("host", "subnet") or bool(lan_or_db_ports & open_ports)
         created: list[str] = []
         for area in AREA_CATALOG:
             applicable = target_kind in area.applies_to
@@ -97,7 +98,10 @@ class CoverageMatrix:
                 if area.area_key in ("web-recon", "web-cve", "web-auth", "web-injection", "api-surface", "subdomain-exposure", "side-door-portals", "api-exhaustion") and has_http:
                     applicable = True  # HTTP evidence promotes web areas even for host targets
                     reason = "Applicable: HTTP service discovered."
-                elif area.area_key in ("lan-shares", "db-exposure", "host-os", "ports-services", "network-l3") and has_lan:
+                elif area.area_key == "host-os" and target_kind in ("host", "local_path"):
+                    applicable = True
+                    reason = "Applicable: local/host target supports OS/package audit."
+                elif area.area_key in ("lan-shares", "db-exposure", "ports-services", "network-l3") and has_lan:
                     applicable = True
                     reason = "Applicable: LAN host evidence."
             if applicable:

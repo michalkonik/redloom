@@ -906,6 +906,7 @@ class HypothesisPlanner:
                         {
                             "role": "user",
                             "content": (
+                                f"MANDATORY OPERATOR CORRECTIONS (HIGHEST PRIORITY — OBEY IMMEDIATELY):\n{hint_block or 'None'}\n\n"
                                 f"{compiled_context}\n\n"
                                 f"{catalog_md}\n\n"
                                 f"BOUNTY REWARD NORTH STAR:\n{bounty_goal_summary or 'Discover and verify high-impact vulnerabilities.'}\n\n"
@@ -913,9 +914,8 @@ class HypothesisPlanner:
                                 f"ACTIVE HYPOTHESIS: {json.dumps(hypothesis)}\n"
                                 f"PAST TRIES ON HYPOTHESIS: {json.dumps([{'tool': t['tool_name'], 'args': t['args_json'], 'outcome': t['outcome_class']} for t in past_tries])}\n"
                                 f"TYPED NEGATIVE CONSTRAINTS (strictly obey): {json.dumps([{'type': c['constraint_type'], 'pattern': c['pattern'], 'remediation': c['remediation']} for c in constraints])[:900]}\n"
-                                f"OPERATOR HINTS: {hint_block or 'None'}\n"
                                 f"TARGET: {target}\n"
-                                "Reason over your READY tools and prior discoveries, and return strict JSON for the single best next action."
+                                "Reason over your READY tools and prior discoveries, obey any MANDATORY OPERATOR CORRECTIONS above, and return strict JSON for the single best next action."
                             ),
                         },
                     ],

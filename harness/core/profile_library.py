@@ -427,7 +427,13 @@ class ProfileLibrary:
         _, raw = self._find_meta_file(identifier)
         return raw
 
-    def _save_profile(self, meta: dict[str, Any], *, sync_reason: str = "update profile") -> dict[str, Any]:
+    def _save_profile(
+        self,
+        meta: dict[str, Any],
+        *,
+        sync_reason: str = "update profile",
+        sync_remote: bool = True,
+    ) -> dict[str, Any]:
         slug = str(meta["slug"])
         bounty_id = str(meta.get("bounty_id") or "").strip().upper()
         if not meta.get("profile_id"):
@@ -454,7 +460,7 @@ class ProfileLibrary:
         md_text = self.render_markdown(meta)
         md_path.write_text(md_text, encoding="utf-8")
         meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
-        if self.auto_sync and self.repo_dir and (self.repo_dir / ".git").exists():
+        if sync_remote and self.auto_sync and self.repo_dir and (self.repo_dir / ".git").exists():
             # Non-blocking background sync so tool loops never stall on network latency
             threading.Thread(
                 target=self.sync_to_remote,
@@ -462,6 +468,19 @@ class ProfileLibrary:
                 daemon=True,
             ).start()
         return {**meta, "markdown": md_text}
+
+    def commit_session_profile(
+        self,
+        target: str,
+        *,
+        reason: str = "end of assessment session",
+    ) -> dict[str, Any]:
+        """Commit & push accumulated profile updates ONCE at the end of a session."""
+        if not (self.auto_sync and self.repo_dir and (self.repo_dir / ".git").exists()):
+            return {"ok": False, "last_sync_status": "local_only"}
+        meta = self._load_meta(target) or self._load_meta(target_to_slug(normalize_profile_target(target)))
+        ident = str((meta or {}).get("profile_id") or target_to_slug(normalize_profile_target(target)))
+        return self.sync_to_remote(ident, reason)
 
     def _ensure_meta(self, target: str, *, kind: str = "host", bounty_id: str = "") -> dict[str, Any]:
         canon = normalize_profile_target(target)
@@ -629,7 +648,7 @@ class ProfileLibrary:
             }
         )
         meta["increment_log"] = meta["increment_log"][-60:]
-        return self._save_profile(meta)
+        return self._save_profile(meta, sync_reason="initial target profile", sync_remote=True)
 
     def record_increment(
         self,
@@ -647,6 +666,7 @@ class ProfileLibrary:
         candidate_findings: list[dict[str, Any]] | None = None,
         kind: str = "host",
         bounty_id: str = "",
+        sync_remote: bool = False,
     ) -> dict[str, Any]:
         """Incrementally enrich the target's `.md` profile after a tool/harness run."""
         meta = self._ensure_meta(target, kind=kind, bounty_id=bounty_id)
@@ -780,7 +800,7 @@ class ProfileLibrary:
             )
             meta["increment_log"] = meta["increment_log"][-60:]
 
-        return self._save_profile(meta)
+        return self._save_profile(meta, sync_reason=f"increment ({tool_name})", sync_remote=sync_remote)
 
     def add_operator_context(
         self,
@@ -791,6 +811,7 @@ class ProfileLibrary:
         operator_notes: str = "",
         kind: str = "host",
         bounty_id: str = "",
+        sync_remote: bool = False,
     ) -> dict[str, Any]:
         """Attach operator instructions / uploaded files directly onto a target's profile."""
         meta = self._ensure_meta(target, kind=kind, bounty_id=bounty_id)
@@ -802,7 +823,7 @@ class ProfileLibrary:
             operator_notes=operator_notes,
             timestamp=now,
         )
-        return self._save_profile(meta)
+        return self._save_profile(meta, sync_reason="operator context", sync_remote=sync_remote)
 
     def apply_refined_plan(
         self,
@@ -852,7 +873,11 @@ class ProfileLibrary:
                 ),
             }
         )
-        return self._save_profile(meta, sync_reason=f"refined plan ({plan_dict.get('rounds_completed', 3)} rounds)")
+        return self._save_profile(
+            meta,
+            sync_reason=f"refined plan ({plan_dict.get('rounds_completed', 3)} rounds)",
+            sync_remote=False,
+        )
 
     @staticmethod
     def _touch_tool_used(meta: dict[str, Any], *, tool_name: str, summary: str, timestamp: str) -> None:

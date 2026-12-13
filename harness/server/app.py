@@ -505,6 +505,15 @@ def create_app(
         active_orch: MissionOrchestrator | None = None
         if req.mission_id and req.mission_id in rt.missions:
             active_orch = rt.missions[req.mission_id]
+        else:
+            # Auto-attach to the latest actively running mission if the UI did not pass mission_id
+            running = [
+                o for o in rt.missions.values()
+                if o.status.value not in ("COMPLETE", "STOPPED", "FAILED")
+            ]
+            if running:
+                active_orch = running[-1]
+        if active_orch is not None:
             active_info = {
                 "mission_id": active_orch.mission_id,
                 "target": active_orch.target,
@@ -574,8 +583,17 @@ def create_app(
                     )
                     if att_summary:
                         steer_text = f"{req.message}\n\n{att_summary}".strip()
-                active_orch.steer(steer_text)
+                steer_outcome = active_orch.steer(steer_text)
+                if isinstance(steer_outcome, dict) and steer_outcome.get("summary"):
+                    turn.reply = steer_outcome["summary"]
                 await rt.hub.broadcast("chat", {"mission_id": active_orch.mission_id, "role": "operator", "content": steer_text})
+                await rt.hub.broadcast(
+                    "activity_update",
+                    {
+                        **active_orch.get_activity_snapshot(),
+                        "detail": f"Applied operator steering: {req.message[:140]}",
+                    },
+                )
 
             if turn.detected_target:
                 await rt.hub.broadcast("target_detected", {"target": turn.detected_target, "mission_id": started_mission_id or req.mission_id})
@@ -593,7 +611,7 @@ def create_app(
             raise
         except Exception as exc:
             rt.event_logger.error(
-                EventCategory.SYSTEM,
+                EventCategory.ORCHESTRATOR,
                 "CHAT_ENDPOINT_ERROR",
                 f"Unhandled error in /api/chat: {exc}",
                 component="server",

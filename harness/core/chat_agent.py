@@ -1964,6 +1964,30 @@ class OperatorChatAgent:
                 self.history.append({"role": "assistant", "content": reply})
                 return ChatTurnResult(reply=reply, intent="question")
 
+        # 1a. Live Operator Steering during an actively running mission!
+        # Must run BEFORE start_bounty_mission so corrective messages mentioning the current
+        # target or BP-XXXX steer the active mission instead of spawning a duplicate one.
+        if has_active and active_mission is not None:
+            active_target = str(active_mission.get("target") or "").strip().rstrip("/")
+            same_or_no_target = (not target) or (target.strip().rstrip("/") == active_target)
+            low_m = message.strip().lower()
+            explicit_new_mission = low_m.startswith("/pen-test-") or "new mission" in low_m or "start a new" in low_m
+            is_inspect_only = any(h in low_m for h in BOUNTY_INSPECT_HINTS) and not any(
+                w in low_m for w in ("stop", "don't", "dont", "avoid", "skip", "focus", "instead", "wrong", "fix", "use ", "try ", "check ", "test ")
+            )
+            if same_or_no_target and not explicit_new_mission and not is_inspect_only and not self._is_pure_info_question(message, target):
+                reply = (
+                    f"Applied your corrective instruction to active mission `{active_mission.get('mission_id')}` "
+                    f"on `{active_target or target}`. The planner will prioritize it on the very next iteration."
+                )
+                self.history.append({"role": "assistant", "content": reply})
+                return ChatTurnResult(
+                    reply=reply,
+                    intent="steer_mission",
+                    detected_target=active_target or target or self.last_detected_target,
+                    should_steer_mission=True,
+                )
+
         # 1. Smart Intent & Vault Bounty Router (LLM + deterministic fast-paths)
         has_md_attachment = any(
             str(a.get("filename") or "").strip().lower().endswith(".md") and str(a.get("content") or "").strip()
@@ -2391,6 +2415,12 @@ class OperatorChatAgent:
                 findings=all_findings,
             )
         finally:
+            if self.profile_library is not None and tool_runs and (effective_target or self.last_detected_target):
+                await asyncio.to_thread(
+                    self.profile_library.commit_session_profile,
+                    effective_target or self.last_detected_target,
+                    reason=f"end of chat investigation ({len(tool_runs)} tool runs)",
+                )
             self.is_running = False
             self.active_tool = ""
             self.active_phase = "IDLE"
