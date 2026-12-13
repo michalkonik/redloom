@@ -265,3 +265,49 @@ def test_unique_bp_and_app_ids_account_skill_and_chat_id_resolution(tmp_path: Pa
         )
         assert r_api_acc.status_code == 200
         assert len(r_api_acc.json()["bounty"]["test_accounts"]) == 2
+
+
+def test_create_bounty_document_direct_app_url_captures_tier_switch_and_account(tmp_path: Path, monkeypatch):
+    """Operator-supplied direct app URL + tier-switch goal + email + 'no limitations' must all be preserved."""
+    cfg = HarnessConfig()
+    app = create_app(cfg, runtime_dir=tmp_path)
+
+    async def fake_fetch_app(url: str, *, timeout_s: float = 25.0):
+        return {
+            "ok": True,
+            "source": "html",
+            "blocked_by_antibot": False,
+            "title": "Dashboard | ITC",
+            "text": "Dashboard | ITC login",
+            "json_data": None,
+        }
+
+    monkeypatch.setattr("harness.core.bounty_docs.fetch_bounty_page", fake_fetch_app)
+
+    client = TestClient(app)
+    prompt = (
+        '/create-bounty-document for https://app.intothecryptoverse.com application. '
+        'The owners pay bounty price for changing tier of the michal.konik.praca@gmail.com user from "lite" to "pro". '
+        'The user currently exists, but can only display data (use endpoints) accessible in the lite tier. '
+        'There are no limitations from the bounty providers, so we can use any tools and Technics that we want.'
+    )
+    resp = client.post("/api/chat", json={"message": prompt})
+    assert resp.status_code == 200
+    body = resp.json()
+    assert "BP-0001" in body["reply"]
+    assert "https://app.intothecryptoverse.com" in body["reply"]
+    assert "Would you like me to start a pen-test" in body["reply"]
+
+    b = client.get("/api/bounties/BP-0001").json()["bounty"]
+    md = b["markdown"]
+    assert "## 0. Operator-Specified Bounty Objective & Custom Brief" in md
+    assert "lite" in md and "pro" in md
+    assert "michal.konik.praca@gmail.com" in md
+    assert any(t.get("asset") == "https://app.intothecryptoverse.com" for t in b["in_scope_targets"])
+    assert len(b["qualifying_findings"]) >= 1
+    assert any("lite" in str(q).lower() and "pro" in str(q).lower() for q in b["qualifying_findings"])
+    assert len(b["test_accounts"]) == 1
+    assert b["test_accounts"][0]["email"] == "michal.konik.praca@gmail.com"
+    assert b["test_accounts"][0]["role"] == "lite"
+    assert b["recommended_offensive_mode"] == "aggressive"
+
