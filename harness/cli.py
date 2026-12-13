@@ -151,6 +151,39 @@ def _cmd_verify_scope(args: argparse.Namespace) -> int:
     return 0 if dec.allowed else 1
 
 
+def _cmd_bench(args: argparse.Namespace) -> int:
+    from harness.core.benchmark import (
+        DEFAULT_SCOREBOARD_PATH,
+        BenchRunOptions,
+        format_row,
+        run_bench,
+    )
+
+    options = BenchRunOptions(
+        suite=args.suite,
+        dry_run=args.dry_run,
+        live=not args.no_live,
+        max_steps=args.max_steps,
+        max_hours=args.max_hours,
+        limit_targets=args.limit_targets,
+    )
+    scoreboard = Path(args.scoreboard) if args.scoreboard else DEFAULT_SCOREBOARD_PATH
+    try:
+        rows = run_bench(options, config=load_config(args.config), scoreboard_path=scoreboard)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 2
+    if not rows:
+        print("No targets selected for suite " + options.suite)
+        return 0
+    cols = list(rows[0].keys())
+    print("\t".join(cols))
+    for row in rows:
+        print("\t".join(row.get(c, "") for c in cols))
+    failed = [r for r in rows if str(r.get("status", "")).startswith(("ERROR", "SKIPPED"))]
+    return 1 if failed and not args.dry_run else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="harness", description="Bounties Hunter local security assessment harness")
     parser.add_argument("--config", default=None, help="Path to config.yaml")
@@ -183,6 +216,16 @@ def main(argv: list[str] | None = None) -> int:
     p_scope.add_argument("--target", required=True)
     p_scope.add_argument("tool_args", nargs="*")
     p_scope.set_defaults(func=_cmd_verify_scope)
+
+    p_bench = sub.add_parser("bench", help="Run ground-truth benchmark suites against loopback fixtures and score")
+    p_bench.add_argument("--suite", choices=["quick", "full"], default="quick")
+    p_bench.add_argument("--dry-run", action="store_true", help="List planned targets without running the agent")
+    p_bench.add_argument("--max-steps", type=int, default=None, help="Per-target orchestrator step cap")
+    p_bench.add_argument("--max-hours", type=float, default=None, help="Per-target wall-clock cap (hours)")
+    p_bench.add_argument("--no-live", action="store_true", help="Skip fixture reachability checks (planning only)")
+    p_bench.add_argument("--limit-targets", type=int, default=None, help="Run only the first N targets of the suite")
+    p_bench.add_argument("--scoreboard", default=None, help="Scoreboard TSV path (default benchmarks/scoreboard.tsv)")
+    p_bench.set_defaults(func=_cmd_bench)
 
     parsed = parser.parse_args(argv)
     return int(parsed.func(parsed))

@@ -1,7 +1,7 @@
 # Local Loopback Benchmark Lab (TASK-01)
 
 100% local, `127.0.0.1`-only ground-truth lab so every harness change is measured
-empirically (runner + scoring land in TASK-02 `harness bench`).
+empirically via `harness bench` (runner + scoring in `harness/core/benchmark.py`).
 
 ## Targets
 
@@ -40,6 +40,42 @@ The legacy gateway on `:18443` (self-signed TLS) is kept for stack fidelity but
 current images route all traffic through crapi-web (`:18888`); direct `:18443`
 calls need `Host: api.mypremiumdealership.com` and otherwise return a 200
 catch-all page, not the API.
+
+## Scoring: `harness bench`
+
+The bench runner replays the agent over catalog fixtures and scores it against
+ground-truth oracles. It does **not** start Docker — bring the stack up first
+with `./scripts/bench_up.sh quick`; targets whose `health_url` is unreachable
+are recorded as `SKIPPED` rows, never guessed.
+
+```bash
+.venv/bin/python -m harness.cli bench --suite quick --dry-run    # plan only, no agent, no writes
+.venv/bin/python -m harness.cli bench --suite quick              # full run, appends scoreboard rows
+.venv/bin/python -m harness.cli bench --limit-targets 1 --max-steps 40   # bounded smoke run
+```
+
+Flags: `--suite quick|full`, `--dry-run`, `--max-steps N`, `--max-hours H`,
+`--no-live` (planning only, skips reachability checks), `--limit-targets N`,
+`--scoreboard PATH`. Exit code 1 if any target errored or was skipped.
+
+**Scoring model** (per target, over TIER_A verified findings only):
+
+- An oracle is a true positive when a verified finding carries endpoint
+  evidence (every normalized path segment of the oracle `endpoint_pattern`
+  appears in the finding) and/or vulnerability-class evidence (class token in
+  the finding text, or the verifier type belongs to the class's evidence map).
+- One oracle counts at most once; one finding supports at most one oracle
+  (greedy best-pair assignment).
+- `fp_count` = verified TIER_A findings matching no oracle (target: 0).
+- `capture_rate_pct` = tp_verified / total_oracles × 100.
+- `ttfb_sec` = time from mission start to the first `finding_verified` event.
+
+**Scoreboard schema** (`benchmarks/scoreboard.tsv`, one row per target run,
+`schema_version` 1): `schema_version, timestamp (UTC ISO), git_commit,
+target_id, suite, agent_version, tp_verified, fp_count, capture_rate_pct,
+ttfb_sec, duration_sec, status` where status is `OK`, `SKIPPED`, or
+`ERROR[:ExcName]`. Rows are append-only; compare runs by `git_commit` +
+`timestamp`.
 
 ## Safety invariants (enforced, not just documented)
 
