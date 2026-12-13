@@ -54,21 +54,20 @@ wait_http "http://127.0.0.1:18082/" 300
 echo "==> Waiting for crAPI web"
 wait_http "http://127.0.0.1:18888/health" 600
 
-echo "==> Seeding crAPI dataset (POST /setup on the gateway, idempotent)"
-# /setup is routed by the crAPI gateway by VIRTUAL_HOST (self-signed TLS), NOT by
-# crapi-web (:18888 has no /setup). A request WITHOUT the Host header hits the
-# vhost-less catch-all which returns 200 + "crAPI Gateway." — a false "seeded".
-for i in 1 2 3 4 5 6 7 8; do
-  body="$(curl -sk -m 90 -H 'Host: api.mypremiumdealership.com' -X POST https://127.0.0.1:18443/setup 2>/dev/null || true)"
-  if printf '%s' "$body" | grep -q 'crAPI Gateway.'; then
-    echo "ERROR: gateway vhost routing broken (catch-all answer)" >&2
-    exit 1
-  fi
-  if printf '%s' "$body" | grep -qi 'seed\|success\|start'; then
-    echo "  seed done: $(printf '%s' "$body" | head -c 120)"
+echo "==> Verifying crAPI seed (login oracle: seeded admin must authenticate)"
+# Current crAPI (crapi/*:latest) self-seeds at container start: the workshop
+# image runs `manage.py seed_database` in its entrypoint and the community Go
+# service loads Mongo fixtures. The historical POST /setup endpoint NO LONGER
+# EXISTS (it lived on the retired gateway service; POSTs there return the
+# gateway catch-all page with HTTP 200 — a false positive). The ground-truth
+# oracle is logging in as the seeded admin through the web proxy.
+for i in 1 2 3 4 5 6 7 8 9 10; do
+  body="$(curl -s -m 15 -X POST http://127.0.0.1:18888/identity/api/auth/login -H 'Content-Type: application/json' -d '{"email":"admin@example.com","password":"Admin!123"}' 2>/dev/null || true)"
+  if printf '%s' "$body" | grep -q '"token"'; then
+    echo "  seed verified: seeded admin login returned a JWT"
     break
   fi
-  [ "$i" = 8 ] && { echo "ERROR: crAPI gateway /setup failed: ${body:0:200}" >&2; exit 1; }
+  [ "$i" = 10 ] && { echo "ERROR: crAPI seed verification failed (admin login): ${body:0:200}" >&2; exit 1; }
   sleep 10
 done
 

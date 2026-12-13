@@ -239,7 +239,7 @@ services:
     image: crapi/gateway-service:${CRAPI_VERSION:-latest}
     container_name: bh-bench-crapi-gateway
     ports:
-      - "127.0.0.1:18443:443"  # seeded + attacked through the gateway (/setup lives here, self-signed TLS)
+      - "127.0.0.1:18443:443"  # legacy gateway (kept for upstream-fidelity; /setup is gone from current images)
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'echo -n \"GET / HTTP/1.1\\n\\n\" > /dev/tcp/127.0.0.1/443'"]
       interval: 10s

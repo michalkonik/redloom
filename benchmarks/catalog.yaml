@@ -105,7 +105,7 @@ targets:
     description: Bonus coupon codes (TRY10/FRONTEND...) accepted with wrong discount logic.
     endpoint_pattern: /api/BasketCoupons
 - id: crapi
-  name: OWASP crAPI (fully local, seeded via /setup)
+  name: OWASP crAPI (fully local, self-seeding images)
   suite: quick
   kind: compose_service
   url: http://127.0.0.1:18888
@@ -139,7 +139,7 @@ targets:
     email: admin@example.com
     password: Admin!123
     signup_required: false
-    notes: created by POST /setup seeding
+    notes: created by image-internal seeding at container start
   - role: subscriber
     email: player1@example.com
     password: Player!12345
@@ -149,7 +149,7 @@ targets:
   - /identity
   - /community
   - /workshop
-  - /setup
+  - /identity/api/auth/login
   oracles:
   - oracle_id: cra-bola-vehicle
     vuln_class: idor

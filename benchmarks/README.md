@@ -30,13 +30,16 @@ empirically (runner + scoring land in TASK-02 `harness bench`).
 ./scripts/bench_xbow_sync.sh             # clone/update upstream xbow/validation-benchmarks
 ```
 
-`bench_up.sh` health-checks every target, seeds crAPI via the gateway
-(`POST https://127.0.0.1:18443/setup`, self-signed TLS — crapi-web has no /setup route),
-then runs an `ss` audit and **fails** if any catalog port listens on `0.0.0.0`/`[::]`.
+`bench_up.sh` health-checks every target, verifies the crAPI dataset via a login
+oracle (`POST http://127.0.0.1:18888/identity/api/auth/login` as the seeded
+admin — current `crapi/*:latest` images self-seed at container start; the
+historical `POST /setup` endpoint is gone from upstream), then runs an `ss`
+audit and **fails** if any catalog port listens on `0.0.0.0`/`[::]`.
 
-The gateway routes by `Host:` vhost: any API call through `:18443` needs
-`Host: api.mypremiumdealership.com` (or `--resolve api.mypremiumdealership.com:18443:127.0.0.1`);
-without it the gateway returns a 200 catch-all page, not the API.
+The legacy gateway on `:18443` (self-signed TLS) is kept for stack fidelity but
+current images route all traffic through crapi-web (`:18888`); direct `:18443`
+calls need `Host: api.mypremiumdealership.com` and otherwise return a 200
+catch-all page, not the API.
 
 ## Safety invariants (enforced, not just documented)
 
