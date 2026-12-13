@@ -19,6 +19,7 @@ On every planning step and every wave synthesis, inspect your **Previous Discove
 6. **White-Box Source / Sub-Harness Lead Interpretation -> Targeted Exploitation:**
    - When a local repository or unpacked sourcemap tree is available, launch `shannon` (`shannonctl start <url> --repo-path <dir>`) to trace sinks to live exploits.
    - When `shannonctl collect` or `strixctl collect` returns **partial, analysis-only, or `blocked_by_constraints` leads** (with exact `file_path:line`, sink, and endpoint), do **not** treat a non-exploited result as "safe": interpret the constraint (e.g., auth requirement, missing second tenant session, WAF, or indirect parameter flow) and decide whether to verify it directly with `auth_fuzz`, `sqlmap`, `dalfox`, or `http_probe`, or combine it with another finding in the attack graph.
+   - When `hexstrike_ai` (`hexstrikectl`) returns advisory recommendations, target profiles, GraphQL/JWT/OpenAPI findings, or workflow plans (`signals.hexstrike_recommendations`, `signals.hexstrike_attack_vectors`, `signals.hexstrike_workflow`), treat them as **structured leads to evaluate** — cross-check them against your live mission graph and verify concrete vulnerabilities deterministically before escalating severity.
 
 ## Wave Synthesis Checklist
 Before proposing a new wave of hypotheses, explicitly ask:

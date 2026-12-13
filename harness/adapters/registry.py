@@ -17,6 +17,7 @@ from harness.adapters.code_and_host import (
     SemgrepAdapter,
     TrivyAdapter,
 )
+from harness.adapters.hexstrike import HexStrikeAdapter
 from harness.adapters.jwt_adapter import JwtToolAdapter
 from harness.adapters.network import NetExecAdapter, NmapAdapter, TestSSLAdapter
 from harness.adapters.schemathesis_adapter import SchemathesisAdapter
@@ -82,7 +83,7 @@ class AdapterRegistry:
             GenericCliAdapter("emba", layer="firmware", default_risk=RiskLevel.PASSIVE, is_heavy=True),
             GenericCliAdapter("arp-scan", layer="network", default_risk=RiskLevel.LOW, requires_kali=True),
             GenericCliAdapter("avahi-browse", layer="network", default_risk=RiskLevel.PASSIVE, requires_kali=True),
-            GenericCliAdapter("hexstrike_mcp", layer="mcp", default_risk=RiskLevel.LOW),
+            HexStrikeAdapter(),
             GenericCliAdapter("promptfoo", layer="llm_target", default_risk=RiskLevel.LOW),
             GenericCliAdapter("garak", layer="llm_target", default_risk=RiskLevel.INTRUSIVE),
         ):

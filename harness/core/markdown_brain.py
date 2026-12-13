@@ -44,7 +44,9 @@ SECONDARY_HARNESSES: frozenset[str] = frozenset(
         "stride_gpt",
         "vulnhuntr",
         "whitebox_audit",
+        "hexstrike_ai",
         "hexstrike_mcp",
+        "hexstrikectl",
         "promptfoo",
         "garak",
     }
@@ -87,7 +89,9 @@ TOOL_CAPABILITY_DESCRIPTIONS: dict[str, str] = {
     "stride_gpt": "Secondary STRIDE threat-modeling assistant for architectural risk analysis.",
     "vulnhuntr": "Unified white-box source analyzer (whitebox_audit): combines Vulnhuntr (local llama-swap) + Semgrep over local source/sourcemaps into deduplicated file:line candidates for Shannon or http_repeater.",
     "whitebox_audit": "Unified Vulnhuntr + Semgrep static call-graph & SAST analyzer emitting deduplicated file:line vulnerability candidates and advisory leads.",
-    "hexstrike_mcp": "Secondary MCP-connected multi-tool assessment harness.",
+    "hexstrike_ai": "Managed loopback-only HexStrike AI bridge (hexstrikectl: health/list-tools/invoke/stop) with ScopeGuard, RAM gate, idle auto-shutdown, and curated web/API/intelligence/workflow endpoints.",
+    "hexstrike_mcp": "Alias for hexstrike_ai managed loopback bridge (hexstrikectl).",
+    "hexstrikectl": "Loopback lifecycle controller for HexStrike AI (health, list-tools, invoke <tool> <json>, stop).",
     "promptfoo": "Secondary LLM/AI application red-teaming and prompt-injection evaluation harness.",
     "garak": "Secondary LLM vulnerability scanner for AI endpoints.",
 }

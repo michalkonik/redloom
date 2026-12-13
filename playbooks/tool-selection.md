@@ -17,11 +17,12 @@ Use your own judgment to pick the **single highest-ROI tool, arguments, and targ
      - Network, TLS & service inspection: `nmap`, `testssl`, `device_identity`, `netexec`, `smbmap`
      - Code, dependency & secret auditing (when local paths/repos or unpacked sourcemaps are in scope): `whitebox_audit` (unified `vulnhuntr` + `semgrep` emitting deduplicated `file:line` sinks & `shannon_handoff_targets`), `semgrep`, `gitleaks`, `trivy`
 3. **Stage 3 — Secondary Autonomous Harnesses (High-Leverage Deep Dives):**
-   - Secondary harnesses (`strix`, `shannon`, `stride_gpt`, `vulnhuntr`, `hexstrike_mcp`, `promptfoo`, `garak`) consume more time and host RAM.
+   - Secondary harnesses (`strix`, `shannon`, `hexstrike_ai`, `stride_gpt`, `vulnhuntr`, `promptfoo`, `garak`) consume more time and host RAM.
    - Deploy them **strategically, not blindly**: wait until fast probes uncover a concrete lead (an interesting API surface, auth boundary, complex endpoint, cloned OSS repo, unpacked sourcemaps, or stalled high-value area), then direct the secondary harness at that exact lead.
-   - **Black-Box vs. White-Box Selection:**
+   - **Choosing the Right Secondary Harness:**
      - Choose **`strix` (`strixctl`)** when testing a **black-box** live web/API target with no local source tree (browser + proxy sandbox).
      - Choose **`shannon` (`shannonctl`)** when you have **both** a live authorized target URL **and** local source code (`--repo-path <dir>` — e.g., cloned OSS repository, self-hosted component, or unpacked frontend `.js.map` sourcemap tree). Shannon traces code sinks across Injection, XSS, Authentication, Authorization, and SSRF and verifies exploits live.
+     - Choose **`hexstrike_ai` (`hexstrikectl`)** for fast, on-demand **curated specialist workflows** over loopback (`127.0.0.1`, auto-shuts down after 10 min idle): target profiling (`analyze_target`, `detect_technologies`), GraphQL/JWT/OpenAPI audits (`graphql_scanner`, `jwt_analyzer`, `api_schema_analyzer`), or structured bug-bounty hypothesis generation (`business_logic_workflow`, `vuln_hunting_workflow`). Every call is `ScopeGuard`-validated before forwarding.
    - **Detached Lifecycle (`strixctl` / `shannonctl`):** `start` once on a focused lead, poll `status` on later waves, and `collect` results once complete (or `stop` cleanly if pivoting).
    - **Interpret — Never Rubber-Stamp — Sub-Harness Results:**
      - Deterministic Tier A findings (`strix_poc_validated`, `shannon_exploit_verified`) are automatically verified, but **non-exploited, partial, or constraint-blocked leads** (`signals.shannon_analysis_leads`, `signals.shannon_executive_summary`, `signals.strix_raw_sample`) are equally valuable.
