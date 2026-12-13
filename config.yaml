@@ -21,20 +21,28 @@ llm:
   api_key: "local-llama-swap"
   timeout_s: 120.0
   fallback_uncensored_model: "qwen3.8-flash-next-uncensored"
+  # 128 GB RAM rig: 2 parallel Qwen3.8 flagship instances (GPU 0+1 + GPU 2+3),
+  # 2 slots each = up to 4 concurrent agents/harnesses. Qwen3.8 is prioritized over Gemma.
+  parallel_models:
+    - "qwen3.8-flash-next-uncensored"
+    - "qwen3.8-flash-next-uncensored-2"
+  max_parallel_llm_instances: 2
+  max_parallel_agents: 4
+  slots_per_llm: 2
   # Operator-selectable per-component mapping (overridable live in the localhost UI)
   roles:
     orchestrator: "qwen3.8-flash-next-uncensored"
-    strix: "qwen3.8-flash-next-uncensored"
-    shannon: "qwen3.8-flash-next-uncensored"
-    stride_gpt: "qwen3.8-flash-next-uncensored"
-    vulnhuntr: "qwen3.8-flash-next-uncensored"
-    utility_compactor: "gemma-4-26b-a4b-pool"
+    strix: "qwen3.8-flash-next-uncensored-2"
+    shannon: "qwen3.8-flash-next-uncensored-2"
+    stride_gpt: "qwen3.8-flash-next-uncensored-2"
+    vulnhuntr: "qwen3.8-flash-next-uncensored-2"
+    utility_compactor: "qwen3.8-flash-next-uncensored"
   context_window_tokens: 65536
   max_context_ratio: 0.60
   yellow_context_ratio: 0.30
 
 mission:
-  default_autonomy_mode: "semi-autonomous"  # interactive | semi-autonomous | autonomous
+  default_autonomy_mode: "autonomous"       # interactive | semi-autonomous | autonomous
   default_max_hours: 6.0
   compaction_interval_tries: 8
   max_hypothesis_attempts: 5
@@ -53,10 +61,9 @@ mission:
   chat_max_iterations: 30       # OperatorChatAgent deep-investigation step budget
 
 offensive:
-  # posture = passive/local-only vs third-party platforms, no destructive flags (legacy default)
-  # aggressive = active scan/fuzz/brute/exploit any allowlisted target incl. third-party platforms
-  # full-spectrum = aggressive + operator-authorized destructive actions (needs written authorization ref)
-  default_mode: "posture"
+  # Operator prompt + bounty brief define exact scope & exclusions; generic non-destructive guardrails
+  # always remain enforced (no data deletion/corruption, no DoS).
+  default_mode: "aggressive"
   # Register every installed security tool found on the host (PATH + ~/.tools) as a callable adapter.
   auto_discover_installed_tools: true
 
@@ -72,14 +79,14 @@ runner:
 
 resource_guard:
   poll_interval_s: 5.0
-  green_min_available_gb: 4.5
-  yellow_min_available_gb: 2.5
+  green_min_available_gb: 4.0
+  yellow_min_available_gb: 2.0
   orange_min_available_gb: 0.45
-  yellow_used_pct: 92.0
-  orange_used_pct: 96.5
+  yellow_used_pct: 94.0
+  orange_used_pct: 97.0
   red_used_pct: 99.4
   sigterm_grace_s: 5.0
-  green_max_concurrency: 2
+  green_max_concurrency: 3
   yellow_max_concurrency: 1
   recovery_cooldown_s: 120.0
   recovery_hysteresis_gb: 2.0

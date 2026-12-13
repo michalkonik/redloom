@@ -10,9 +10,11 @@ configuration, and persists `bounties/<slug>.md` inside the private vault reposi
 
 from __future__ import annotations
 
+import asyncio
 import html
 import json
 import re
+import shutil
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -146,6 +148,53 @@ def _platform_public_api_url(url: str) -> str | None:
     return None
 
 
+async def _render_spa_dom(url: str, *, timeout_s: float = 20.0) -> tuple[str, str]:
+    """Render a client-side JavaScript SPA (e.g. hack.cert.pl React/Vite) via headless Chrome/Chromium.
+
+    Only called for public HTTP 200 pages whose static HTML shell contains no body text.
+    Never attempts to bypass CAPTCHAs or anti-bot gates.
+    Returns `(rendered_html, error_message)`.
+    """
+    browser = (
+        shutil.which("google-chrome")
+        or shutil.which("chromium")
+        or shutil.which("chromium-browser")
+    )
+    if not browser:
+        return "", "Page appears to be a JavaScript SPA and no local headless Chrome/Chromium binary was found."
+
+    cmd = [
+        browser,
+        "--headless=new",
+        "--disable-gpu",
+        "--no-sandbox",
+        "--disable-dev-shm-usage",
+        "--virtual-time-budget=7000",
+        "--dump-dom",
+        url,
+    ]
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        try:
+            stdout_b, _stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+        except asyncio.TimeoutError:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+            return "", f"Headless browser timed out after {int(timeout_s)}s while rendering SPA page."
+        dom = stdout_b.decode("utf-8", errors="replace")[:350000]
+        if not dom.strip():
+            return "", "Headless browser returned empty DOM for SPA page."
+        return dom, ""
+    except Exception as exc:
+        return "", f"Headless browser SPA render failed: {exc}"
+
+
 async def fetch_bounty_page(url: str, *, timeout_s: float = 25.0) -> dict[str, Any]:
     """Fetch bounty program details via public API (if available) or HTML page.
 
@@ -214,16 +263,53 @@ async def fetch_bounty_page(url: str, *, timeout_s: float = 25.0) -> dict[str, A
                 next_excerpt = json.dumps(next_data.get("props", {}).get("pageProps", next_data), ensure_ascii=False)[:25000]
                 clean_text = f"{clean_text[:18000]}\n\n[EMBEDDED_PAGE_JSON]\n{next_excerpt}"
 
+            source_kind = "html"
+            spa_error = ""
+            # Client-side JS SPAs (e.g. hack.cert.pl React/Vite) return HTTP 200 with an empty <div id="root"> shell.
+            # Render the DOM via local headless Chrome/Chromium when static text is too short.
+            if resp.status_code < 400 and len(clean_text) < 400:
+                rendered_dom, spa_error = await _render_spa_dom(str(resp.url), timeout_s=min(timeout_s, 22.0))
+                if rendered_dom:
+                    if _is_antibot_challenge(200, {}, rendered_dom):
+                        return {
+                            "ok": False,
+                            "source": "spa_headless",
+                            "fetched_url": str(resp.url),
+                            "status_code": resp.status_code,
+                            "blocked_by_antibot": True,
+                            "error": (
+                                "Rendered page returned an anti-bot/CAPTCHA challenge. "
+                                "Bounties Hunter never bypasses CAPTCHAs — open the URL in your browser and "
+                                "attach the saved program text via /create-bounty-document."
+                            ),
+                            "text": "",
+                            "title": title,
+                        }
+                    rendered_text = _strip_html_to_text(rendered_dom)
+                    if len(rendered_text) > len(clean_text):
+                        clean_text = rendered_text
+                        source_kind = "spa_headless"
+                        r_title_m = re.search(r"(?is)<title[^>]*>(.*?)</title>", rendered_dom)
+                        if r_title_m:
+                            title = html.unescape(r_title_m.group(1)).strip() or title
+
+            is_ok = resp.status_code < 400 and len(clean_text) > 80
+            err_msg = ""
+            if resp.status_code >= 400:
+                err_msg = f"HTTP {resp.status_code}"
+            elif not is_ok:
+                err_msg = spa_error or "Static HTML returned minimal readable text (likely a client-side JS app or login-gated page)."
+
             return {
-                "ok": resp.status_code < 400 and len(clean_text) > 80,
-                "source": "html",
+                "ok": is_ok,
+                "source": source_kind,
                 "fetched_url": str(resp.url),
                 "status_code": resp.status_code,
                 "blocked_by_antibot": False,
                 "json_data": next_data,
                 "text": clean_text[:45000],
                 "title": title,
-                "error": "" if resp.status_code < 400 else f"HTTP {resp.status_code}",
+                "error": err_msg,
             }
         except Exception as exc:
             return {
@@ -724,6 +810,157 @@ def _extract_deterministic_from_json(url: str, platform: str, data: dict[str, An
     }
 
 
+def audit_bounty_understanding(meta: dict[str, Any], source_text: str = "") -> dict[str, Any]:
+    """Audit a bounty program brief across 6 structured understanding heuristics.
+
+    Adapted from `hansonkim/agent-skills` (`pr-understanding-question` + `requirements-interview`):
+    explicitly separates verified source facts from `Unverified from provided context` gaps
+    so the agent never hallucinates missing scope, auth, rate-limit, or payout rules, and
+    surfaces impact-framed follow-up questions before testing begins.
+    """
+    low_src = (source_text or "").lower()
+    in_scope = meta.get("in_scope_targets") or []
+    oos_assets = meta.get("out_of_scope_assets") or []
+    qualifying = meta.get("qualifying_findings") or []
+    must_not = meta.get("must_not_do") or []
+    accounts = meta.get("test_accounts") or []
+    rate_hdrs = meta.get("rate_limits_and_headers") or []
+    op_obj = str(meta.get("operator_objective") or "").strip()
+
+    verified: list[str] = []
+    unverified: list[dict[str, str]] = []
+    followups: list[dict[str, Any]] = []
+
+    # 1. Scope & Asset Boundaries
+    if in_scope:
+        verified.append(f"Scope & Assets: {len(in_scope)} in-scope target(s) identified.")
+    else:
+        unverified.append(
+            {
+                "category": "Scope & Asset Boundaries",
+                "status": "Unverified from provided context",
+                "detail": "Exact in-scope URLs/domains/APIs were not clearly enumerated in the fetched text.",
+            }
+        )
+        followups.append(
+            {
+                "id": "BQ-SCOPE",
+                "category": "Scope & Asset Boundaries",
+                "question": "Which exact domains, URLs, or API endpoints are explicitly in-scope for this engagement?",
+                "why": "Testing an out-of-scope host risks disqualification or legal issues.",
+                "impact": ["scope", "rules & safety"],
+            }
+        )
+    if not oos_assets and "out of scope" not in low_src and "wyłącz" not in low_src and "poza zakresem" not in low_src:
+        unverified.append(
+            {
+                "category": "Scope & Asset Boundaries",
+                "status": "Unverified from provided context",
+                "detail": "No explicit out-of-scope assets/subdomains were listed in the fetched source.",
+            }
+        )
+
+    # 2. Authentication, Accounts & Tier Boundaries
+    has_creds = any(
+        isinstance(a, dict) and (str(a.get("password") or "").strip() or str(a.get("token") or "").strip())
+        for a in accounts
+    )
+    mentions_auth = any(
+        k in f"{low_src}\n{op_obj.lower()}"
+        for k in ("account", "konto", "login", "tier", "pro", "lite", "role", "idor", "bola", "authenticated")
+    )
+    if has_creds:
+        verified.append(f"Auth & Accounts: {len(accounts)} test account(s) with credentials/tokens recorded.")
+    elif accounts:
+        unverified.append(
+            {
+                "category": "Authentication & Account Rules",
+                "status": "Unverified from provided context",
+                "detail": f"Test account(s) listed ({len(accounts)}), but password/cookie/JWT token is missing.",
+            }
+        )
+        followups.append(
+            {
+                "id": "BQ-AUTH",
+                "category": "Authentication & Account Rules",
+                "question": "Can you share the password, session cookie, or JWT token for the listed test account so authenticated tier/IDOR checks can run?",
+                "why": "Without valid session credentials, auth-boundary and tier-escalation probes can only inspect public/unauthenticated endpoints.",
+                "impact": ["auth & credentials", "tooling & strategy"],
+            }
+        )
+    elif mentions_auth:
+        unverified.append(
+            {
+                "category": "Authentication & Account Rules",
+                "status": "Unverified from provided context",
+                "detail": "Self-registration / multi-account IDOR testing rules and test credentials were not verified from source.",
+            }
+        )
+
+    # 3. Reward Qualification & Proof-of-Concept Bar
+    if qualifying or op_obj:
+        verified.append(
+            f"Reward & PoC Bar: {len(qualifying)} qualifying reward tier/entry(ies)"
+            + (" plus explicit operator objective." if op_obj else ".")
+        )
+    else:
+        unverified.append(
+            {
+                "category": "Reward Qualification & PoC Bar",
+                "status": "Unverified from provided context",
+                "detail": "Exact financial payout tiers or qualifying vulnerability classes were not explicitly structured in the source.",
+            }
+        )
+        followups.append(
+            {
+                "id": "BQ-REWARD",
+                "category": "Reward Qualification & PoC Bar",
+                "question": "Which vulnerability classes or concrete impact proofs qualify for payout in this program?",
+                "why": "Knowing the exact payout bar lets the planner prioritize high-ROI exploit chains instead of low-value findings.",
+                "impact": ["verification", "tooling & strategy"],
+            }
+        )
+
+    # 4. Tooling, Automation & Rate-Limit Rules
+    has_explicit_rate = any(
+        k in low_src
+        for k in ("rate limit", "requests per second", "rps", "automated scanner", "skaner", "user-agent", "header")
+    )
+    if has_explicit_rate or any("user-agent" in str(r).lower() for r in rate_hdrs):
+        verified.append("Tooling & Rate Limits: explicit rate-limit, scanner, or custom header guidance detected.")
+    else:
+        unverified.append(
+            {
+                "category": "Tooling & Rate-Limit Rules",
+                "status": "Unverified from provided context",
+                "detail": "No explicit RPS ceiling, automated-scanner ban, or mandatory custom HTTP header was found in source (defaulting to safe moderate pacing).",
+            }
+        )
+
+    # 5. Prohibitions & Disqualification Traps
+    if must_not:
+        verified.append(f"Prohibitions & Guardrails: {len(must_not)} guardrail(s) captured.")
+
+    # 6. Submission & Operational Requirements
+    has_deadline = any(k in low_src for k in ("okres trwania", "edition", "edycja", "deadline", "ends", "valid until"))
+    if has_deadline:
+        verified.append("Operational Window: edition / active program duration detected in source.")
+    else:
+        unverified.append(
+            {
+                "category": "Submission & Operational Window",
+                "status": "Unverified from provided context",
+                "detail": "Active program dates/edition window or required submission language were not explicitly stated.",
+            }
+        )
+
+    return {
+        "verified_facts": verified,
+        "unverified_gaps": unverified,
+        "operator_questions": followups[:4],
+    }
+
+
 class BountyProgramLibrary:
     """Stores and syncs bug bounty program `.md` briefs in `<vault_repo>/bounties/`."""
 
@@ -1189,6 +1426,7 @@ class BountyProgramLibrary:
             "last_updated": now,
             "md_path": str(md_path),
         }
+        meta["understanding_audit"] = audit_bounty_understanding(meta, combined_text)
         md_text = self.render_markdown(meta)
         md_path.write_text(md_text, encoding="utf-8")
         meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
@@ -1417,8 +1655,7 @@ class BountyProgramLibrary:
         lines += [
             "## 5. Recommended `bounties-hunter` Assessment Configuration",
             "",
-            f"- **Recommended Autonomy Mode:** `semi-autonomous` (switch to `interactive` for sensitive flows)",
-            f"- **Recommended Offensive Mode:** `{rec_off_mode}` (within explicit ScopeGuard allowlist)",
+            "- **Recommended Autonomy Mode:** `autonomous` (after Socratic pre-mission clarification of any unverified gaps)",
             f"- **Recommended Tools:** {', '.join(f'`{t}`' for t in rec_tools) or '`http_probe`, `surface_intel`, `auth_fuzz`, `nuclei`'}",
             f"- **Recommended Secondary Harnesses:** {', '.join(f'`{h}`' for h in rec_harnesses) or '`strixctl`'}",
             "",
@@ -1453,5 +1690,36 @@ class BountyProgramLibrary:
             for req in sub_reqs:
                 lines.append(f"- [ ] {req}")
             lines.append("")
+
+        # Section 8: Program Understanding Audit (Verified vs Unverified from provided context)
+        audit = meta.get("understanding_audit")
+        if isinstance(audit, dict):
+            lines += ["## 8. Program Understanding Audit & Open Questions", ""]
+            v_facts = audit.get("verified_facts") or []
+            u_gaps = audit.get("unverified_gaps") or []
+            f_qs = audit.get("operator_questions") or []
+            if v_facts:
+                lines.append("### Verified from Source")
+                for vf in v_facts:
+                    lines.append(f"- {vf}")
+                lines.append("")
+            if u_gaps:
+                lines.append("### Unverified from Provided Context")
+                for ug in u_gaps:
+                    if isinstance(ug, dict):
+                        lines.append(
+                            f"- **[{ug.get('category', 'Policy')}]** `{ug.get('status', 'Unverified from provided context')}` — {ug.get('detail', '')}"
+                        )
+                lines.append("")
+            if f_qs:
+                lines.append("### High-Impact Questions Before Testing")
+                for fq in f_qs:
+                    if isinstance(fq, dict):
+                        imp = ", ".join(fq.get("impact") or [])
+                        lines.append(
+                            f"- **`{fq.get('id', 'BQ')}` ({fq.get('category', '')}):** {fq.get('question', '')} "
+                            f"_(Why: {fq.get('why', '')}" + (f" | Impact: {imp}" if imp else "") + ")_"
+                        )
+                lines.append("")
 
         return "\n".join(lines)

@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Bounties Hunter — Local Security Assessment Harness</title>
-  <link rel="stylesheet" href="/static/styles.css?v=10" />
+  <link rel="stylesheet" href="/static/styles.css?v=11" />
 </head>
 <body>
   <header class="topbar">
@@ -17,7 +17,7 @@
     <div class="health-strip">
       <span>Host RAM Free: <strong id="ram-free">-- GB</strong></span>
       <span>Context RAM: <strong id="ctx-ram">0%</strong> (compacts: <strong id="compacts">0</strong>)</span>
-      <span>Mode: <strong id="active-mode">semi-autonomous</strong></span>
+      <span>Mode: <strong id="active-mode">autonomous</strong></span>
       <button onclick="resetForNewMission()">New Mission</button>
       <button onclick="openOnboardingModal()">Setup Wizard</button>
       <button onclick="selectTab('events')">Event Log</button>
@@ -40,37 +40,24 @@
     <!-- Left: Main Chat & Autonomy Workspace -->
     <section class="chat-pane">
       <div class="mission-controls">
-        <div class="row">
-          <div class="row" style="flex:1; min-width:240px;">
-            <span style="font-size:12px; color:var(--muted);">Session Target:</span>
-            <span id="detected-target-pill" class="badge badge-muted">Auto-detected from chat</span>
+        <div class="row" style="justify-content:space-between; flex-wrap:wrap; gap:8px;">
+          <div class="row" style="gap:6px; align-items:center;">
+            <div class="mode-slider" id="mode-slider">
+              <button data-mode="interactive" onclick="setMode('interactive')">interactive</button>
+              <button data-mode="semi-autonomous" onclick="setMode('semi-autonomous')">semi-autonomous</button>
+              <button data-mode="autonomous" class="active" onclick="setMode('autonomous')">autonomous</button>
+            </div>
+            <button id="btn-mode-info" class="icon-info-btn" title="Explain autonomy modes" onclick="openModesInfoModal()" aria-label="Explain autonomy modes">i</button>
+            <span id="active-target-wrap" class="active-target-wrap" style="display:none;">
+              <span style="font-size:11px; color:var(--muted);">Active Target:</span>
+              <span id="detected-target-pill" class="badge badge-info"></span>
+            </span>
           </div>
-          <input id="allowlist-cidrs" placeholder="Optional extra allowlist CIDRs/hosts" style="width:240px;" />
-          <div class="mode-slider" id="mode-slider">
-            <button data-mode="interactive" onclick="setMode('interactive')">interactive</button>
-            <button data-mode="semi-autonomous" class="active" onclick="setMode('semi-autonomous')">semi-autonomous</button>
-            <button data-mode="autonomous" onclick="setMode('autonomous')">autonomous</button>
+          <div class="row" style="gap:6px;">
+            <button id="btn-pause" disabled onclick="controlMission('pause')">Pause</button>
+            <button id="btn-resume" disabled onclick="controlMission('resume')">Resume</button>
+            <button id="btn-stop" class="danger" disabled onclick="controlMission('stop')">Stop</button>
           </div>
-        </div>
-        <div class="row">
-          <button onclick="applyTemplate('What tools, host hardware, network interfaces, and permissions do you currently have?')">Ask Host &amp; Tools</button>
-          <button onclick="applyTemplate('List all devices on the current WiFi/LAN network so I can choose a target.')">Discover LAN Devices</button>
-          <button onclick="applyTemplate('/pen-test-app ')">App</button>
-          <button onclick="applyTemplate('/pen-test-network-and-router ')">Router</button>
-          <button onclick="applyTemplate('/pen-test-device ')">Device</button>
-          <button onclick="applyTemplate('/pen-test-social-media-account ')">Social</button>
-          <button onclick="applyTemplate('/create-bounty-document ')">Bounty Doc</button>
-          <button onclick="applyTemplate('/add-bounty-account ')">Add Account</button>
-          <label style="font-size:12px; color:var(--muted);" for="offensive-mode">Offensive mode:</label>
-          <select id="offensive-mode" onchange="setOffensiveMode(this.value)" title="posture: passive 3rd-party checks · aggressive: active scanning/exploits on allowlisted targets incl. 3rd-party platforms · full-spectrum: aggressive + destructive (needs written authorization)">
-            <option value="posture" selected>posture</option>
-            <option value="aggressive">aggressive</option>
-            <option value="full-spectrum">full-spectrum</option>
-          </select>
-          <span style="flex:1"></span>
-          <button id="btn-pause" disabled onclick="controlMission('pause')">Pause</button>
-          <button id="btn-resume" disabled onclick="controlMission('resume')">Resume</button>
-          <button id="btn-stop" class="danger" disabled onclick="controlMission('stop')">Stop</button>
         </div>
       </div>
 
@@ -96,11 +83,14 @@
       </div>
 
       <div id="chat-attachments-bar" class="chat-attachments-bar"></div>
-      <div class="chat-input-bar">
-        <input type="file" id="chat-file-input" multiple accept=".md,.txt,.json,.yaml,.yml,.csv,.log,.xml,.conf,.ini,.py,.sh" style="display:none;" onchange="handleChatFilesSelected(this)" />
-        <button id="btn-attach-file" title="Attach instruction or target context file (.md, .txt, .json, .yaml)" onclick="document.getElementById('chat-file-input').click()">Attach File</button>
-        <input id="prompt-input" style="flex:1;" placeholder="Ask a question, attach instruction files, or name a target to assess..." onkeydown="if(event.key==='Enter') sendPromptOrSteer()" />
-        <button id="btn-send" class="primary" onclick="sendPromptOrSteer()">Send</button>
+      <div class="chat-input-wrap">
+        <div id="slash-menu" class="slash-menu" role="listbox" aria-label="Available skills"></div>
+        <div class="chat-input-bar">
+          <input type="file" id="chat-file-input" multiple accept=".md,.txt,.json,.yaml,.yml,.csv,.log,.xml,.conf,.ini,.py,.sh" style="display:none;" onchange="handleChatFilesSelected(this)" />
+          <button id="btn-attach-file" title="Attach instruction or target context file (.md, .txt, .json, .yaml)" onclick="document.getElementById('chat-file-input').click()">Attach File</button>
+          <input id="prompt-input" style="flex:1;" autocomplete="off" placeholder="Type / for skills, attach a bounty .md file, or describe your target and goal..." oninput="handlePromptInput()" onkeydown="handlePromptKeydown(event)" />
+          <button id="btn-send" class="primary" onclick="sendPromptOrSteer()">Send</button>
+        </div>
       </div>
     </section>
 
@@ -241,15 +231,8 @@
                 <label style="font-size:11px; color:var(--muted);">Autonomy:
                   <select id="retest-autonomy-mode">
                     <option value="interactive">interactive</option>
-                    <option value="semi-autonomous" selected>semi-autonomous</option>
-                    <option value="autonomous">autonomous</option>
-                  </select>
-                </label>
-                <label style="font-size:11px; color:var(--muted);">Offensive:
-                  <select id="retest-offensive-mode">
-                    <option value="posture" selected>posture</option>
-                    <option value="aggressive">aggressive</option>
-                    <option value="full-spectrum">full-spectrum</option>
+                    <option value="semi-autonomous">semi-autonomous</option>
+                    <option value="autonomous" selected>autonomous</option>
                   </select>
                 </label>
                 <input type="file" id="retest-file-input" multiple accept=".md,.txt,.json,.yaml,.yml,.csv,.log" style="display:none;" onchange="handleRetestFilesSelected(this)" />
@@ -313,7 +296,7 @@
       <div class="row">
         <input id="setup-llm-url" value="http://127.0.0.1:8080/v1" style="flex:1;" placeholder="Local LLM Base URL" />
         <input id="setup-primary-model" value="qwen3.8-flash-next-uncensored" style="flex:1;" placeholder="Primary AI Model ID" />
-        <input id="setup-utility-model" value="gemma-4-26b-a4b-pool" style="flex:1;" placeholder="Utility Model ID" />
+        <input id="setup-utility-model" value="qwen3.8-flash-next-uncensored-2" style="flex:1;" placeholder="Parallel Secondary Model ID" />
         <button class="primary" onclick="generateSetupPlan()">1. Build AI Setup Plan</button>
       </div>
       <div id="setup-plan-container"></div>
@@ -323,6 +306,42 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=12"></script>
+  <!-- Autonomy Modes Info Modal -->
+  <div id="modes-info-modal" class="modal-backdrop" onclick="if(event.target===this) closeModesInfoModal()">
+    <div class="modal" style="max-width:620px;">
+      <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+        <h3 style="margin:0;">Autonomy Modes</h3>
+        <button onclick="closeModesInfoModal()">Close</button>
+      </div>
+      <div class="mode-info-list">
+        <div class="mode-info-card">
+          <div class="row" style="justify-content:space-between;">
+            <strong>autonomous</strong>
+            <span class="badge badge-info">DEFAULT</span>
+          </div>
+          <p>Runs end-to-end without pausing for per-tool approvals. At the start of a new engagement, the agent still asks clarifying questions if critical goals, credentials, or limitations are missing; once clear, it executes Phase 0 profiling, iterative plan refinement, multi-iteration testing, and bounty report drafting autonomously.</p>
+        </div>
+        <div class="mode-info-card">
+          <div class="row" style="justify-content:space-between;">
+            <strong>semi-autonomous</strong>
+            <span class="badge badge-muted">HYBRID</span>
+          </div>
+          <p>Automatically executes safe recon, profiling, and low-risk probes, but pauses for your explicit approval before running higher-risk active exploits, intrusive fuzzers, or heavy secondary harnesses.</p>
+        </div>
+        <div class="mode-info-card">
+          <div class="row" style="justify-content:space-between;">
+            <strong>interactive</strong>
+            <span class="badge badge-muted">STEP-BY-STEP</span>
+          </div>
+          <p>Requires operator approval before every tool action (you can approve, edit arguments, or reject each step). Best when you want tight manual supervision over every request.</p>
+        </div>
+      </div>
+      <div class="msg system" style="margin-top:10px; font-size:12px;">
+        You can switch modes live during any running session. Across all modes, generic non-destructive guardrails (no data deletion/corruption, no DoS) and any rules/exclusions in your prompt or bounty brief are strictly enforced.
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=13"></script>
 </body>
 </html>

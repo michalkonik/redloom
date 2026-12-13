@@ -140,6 +140,15 @@ class MarkdownBrain:
             return ""
         return self._read_cached(self.playbooks_dir / f"{stem}.md")
 
+    def get_playbook(self, name: str, *, max_chars: int | None = None) -> str:
+        """Load a playbook by name and optionally truncate to `max_chars`."""
+        text = self.load_playbook(name)
+        if not text:
+            return ""
+        if max_chars is not None and max_chars > 0 and len(text) > max_chars:
+            return text[: max_chars - 24].rstrip() + "\n...[playbook truncated]"
+        return text
+
     def list_skills(self) -> list[dict[str, str]]:
         if not self.skills_dir.exists():
             return []

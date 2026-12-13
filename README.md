@@ -4,8 +4,8 @@ A **localhost-served (`127.0.0.1` only), multi-hour, self-improving penetration 
 
 ```mermaid
 flowchart LR
-    Op["Operator Browser\n127.0.0.1:8787\nChat + Attach .md + 3-Mode Autonomy\n+ Offensive Mode + 7 Live Tabs"] <--> CP["FastAPI Control Plane\nOperatorChatAgent (ReAct + Skills)\n+ MissionOrchestrator (Phase 0a/0b/0c + OODA)\n+ Karpathy Plan Ratchet + CoverageMatrix"]
-    CP <--> LLM["Local llama-swap (:8080)\nqwen3.8-flash-next-uncensored\n+ gemma-4-26b-a4b-pool"]
+    Op["Operator Browser\n127.0.0.1:8787\nChat + / Slash Skills + Attach .md\n+ 3-Mode Autonomy (i) + 7 Live Tabs"] <--> CP["FastAPI Control Plane\nOperatorChatAgent (Socratic Intake + ReAct)\n+ MissionOrchestrator (Phase 0a/0b/0c + OODA)\n+ Karpathy Plan Ratchet + CoverageMatrix"]
+    CP <--> LLM["Local llama-swap (:8080, 128 GB RAM)\n2x qwen3.8-flash-next-uncensored (#1 + #2)\nUp to 4 Parallel Agents (Quality-First)"]
     CP --> Policy["Hard Policy Boundary\nScopeGuard + Bounty Exclusions\n+ RateLimit + audit.jsonl"]
     Policy --> Exec["Execution Plane\nBuilt-in Python Probes\n+ Host Tools (~/.tools + PATH)\n+ cybersec-kali + Sub-Harnesses"]
     Exec --> Ver["Deterministic Verifiers\n9 Tier A (PoC) + 5 Tier B (Exposure)\n+ Bounty Qualification Engine"]
@@ -26,7 +26,7 @@ flowchart LR
 | **[Strix Sub-Harness Orchestration](docs/strix-orchestration.md)** | Detached `strixctl` control plane (`start` / `status` / `collect` / `stop`), wall-clock capping, local `llama-swap` routing, and strict Tier A `strix_poc_validated` ingestion. |
 | **[Operations, Onboarding & Event Log Reference](docs/operations-and-onboarding.md)** | New-machine setup, previous-run diagnostics & automatic `config.yaml` tuning table, 14-verifier Dual-Proof matrix, configuration reference, and Docker dress-rehearsal lab. |
 | **[Agent Strategy Rules (`program.md`)](program.md)** | Living Karpathy-style Markdown brain: financial bounty reward North Star, Dual-Proof standard, Offensive Capability Modes, and bounded campaign discipline. |
-| **[Dynamic Playbooks (`playbooks/`)](playbooks/)** | Human-editable, hot-reloaded Markdown playbooks (`bounty-strategy.md`, `tool-selection.md`, `finding-chaining.md`, `bounty-reporting.md`) dynamically loaded into every LLM planning, tool-selection, chaining, and reporting turn via `MarkdownBrain`. |
+| **[Dynamic Playbooks (`playbooks/`)](playbooks/)** | Human-editable, hot-reloaded Markdown playbooks (`bounty-strategy.md`, `tool-selection.md`, `finding-chaining.md`, `bounty-reporting.md`, `chat-routing.md`, `operator-interview.md`, `bounty-understanding.md`) dynamically loaded via `MarkdownBrain`. |
 | **[Future Development Plans](docs/plans/)** | Threat assessment architecture roadmap and security bounty portal directory. |
 
 ## Core Capabilities
@@ -49,9 +49,10 @@ flowchart LR
    - **Always-available Python probes** (`http_probe`, `surface_intel`, `side_door_probe`, `api_exhaustion`, `auth_fuzz`) ensure campaigns never stall when optional binaries are absent.
    - **Detached Strix orchestration (`strixctl`)** runs multi-agent Docker-sandboxed deep exploitation outside the 120 s one-shot tool timeout, alongside sub-harness adapters for `shannon`, `stride_gpt`, `vulnhuntr`, `hexstrike_mcp`, `promptfoo`, and `garak`.
    - **Host-wide auto-discovery (`tool_discovery.py`)** automatically registers 70+ installed security binaries from `~/.tools/bin`, `~/.tools/venvs/*/bin`, and `PATH`, while `ToolAdapter.binary_available()` prevents wasted iterations on missing tools.
-3. **Localhost Chat UI (`127.0.0.1:8787`), Live Architecture & Incremental Findings Dossier:**
-   - Strictly loopback-bound (non-loopback binds are refused in code), with a resizable split workspace and 6 live panels: **Live Architecture** (active tool highlighting + dynamic chronological action plan), **Models** (live per-role `llama-swap` assignment), **Hypotheses**, **Try Ledger**, **Findings** (incremental per-target `TargetDossierStore` with Markdown export), and **Event Log**.
-   - Live mid-session switching across **3 Autonomy Modes** (`interactive`, `semi-autonomous`, `autonomous`) and **3 Offensive Capability Modes** (`posture`, `aggressive`, `full-spectrum`).
+3. **Localhost Chat UI (`127.0.0.1:8787`), `/` Auto-Discovered Skills, Socratic Pre-Mission Interview & Live Panels:**
+   - Strictly loopback-bound (non-loopback binds are refused in code), with a resizable split workspace, `/` slash-command skill autocomplete (`GET /api/skills`), `(i)` Autonomy Mode info popup, and 7 live panels: **Live Architecture**, **Models** (dual-`qwen3.8` parallel capacity + per-role assignment), **Hypotheses**, **Try Ledger**, **Findings**, **Profiled Applications**, and **Event Log**.
+   - Defaults to **`autonomous`** mode with live mid-session switching across `interactive`, `semi-autonomous`, and `autonomous`. Even in `autonomous` mode, new engagements run a progressive **Socratic Impact-Framed Interview** (`REQ-*` / `CON-*` / `ASM-*` / `OQ-*` ledger + Qualitative Convergence Gate + Mission Handoff Contract) whenever critical goals, credentials, or exclusions are missing.
+   - `/create-bounty-document` supports headless SPA DOM rendering (e.g. `hack.cert.pl`) and appends a structured **Program Understanding Audit** flagging any missing policy boundaries explicitly as `Unverified from provided context`.
 4. **Hard Code-Enforced Security Boundary (`ScopeGuard` + `AuditLogger`):**
    - Validates every invocation against allowlisted IPv4/IPv6/CIDRs, domains, URLs, SSIDs, and local paths before execution; enforces offensive-mode policy, irreversible-host-damage blocks, and token-bucket rate limiting (default + stealth profiles).
    - Appends every allow/deny decision to a SHA256 hash-chained `audit.jsonl`.

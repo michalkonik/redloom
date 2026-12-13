@@ -14,6 +14,7 @@ mission skips Phase 0 when the profile already exists.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 from pathlib import Path
@@ -105,8 +106,15 @@ class TargetProfiler:
         target_kind: str,
         mission_dir: Path,
         next_step: Callable[[], int],
+        max_parallel: int = 1,
     ) -> tuple[dict[str, Any], int]:
-        """Run the recon sequence; returns (profile_dict, steps_consumed)."""
+        """Run the recon sequence; returns (profile_dict, steps_consumed).
+
+        Quality-over-quantity selective parallelism: all Phase-0 profiling actions are
+        independent, read-only probes. When host RAM is GREEN (`max_parallel > 1`), up to
+        `min(3, max_parallel)` probes run concurrently to accelerate initial profiling without
+        affecting target state or reasoning quality.
+        """
         available = set(self.adapters.list_tools())
         ports: list[dict[str, Any]] = []
         seen_ports: set[int] = set()
@@ -115,24 +123,52 @@ class TargetProfiler:
         services: list[str] = []
         notes: list[str] = []
         tools_used: list[dict[str, Any]] = []
-        steps_used = 0
 
+        planned_specs: list[tuple[str, list[str], PlannedAction]] = []
         for tool, component, args, risk in _recon_actions(target, target_kind):
             if tool not in available:
                 notes.append(f"Skipped {tool}: not installed on this host.")
                 continue
-            action = PlannedAction(
-                hypothesis_id=0,
-                component=component,
-                tool=tool,
-                target=target,
-                args=args,
-                expected_signal="Target architecture / tech-stack fingerprint evidence.",
-                risk_level=risk,
-                rationale="Phase-0 profiling: mandatory pre-test target documentation.",
+            planned_specs.append(
+                (
+                    tool,
+                    args,
+                    PlannedAction(
+                        hypothesis_id=0,
+                        component=component,
+                        tool=tool,
+                        target=target,
+                        args=args,
+                        expected_signal="Target architecture / tech-stack fingerprint evidence.",
+                        risk_level=risk,
+                        rationale="Phase-0 profiling: mandatory pre-test target documentation.",
+                    ),
+                )
             )
-            steps_used += 1
-            result, _hash, special = await self.runner.execute(mission_id, next_step(), action)
+
+        steps_used = len(planned_specs)
+        worker_limit = max(1, min(3, int(max_parallel or 1)))
+        if worker_limit > 1 and len(planned_specs) > 1:
+            sem = asyncio.Semaphore(worker_limit)
+
+            async def _run_one(
+                tool_name: str, tool_args: list[str], act: PlannedAction, step_idx: int
+            ) -> tuple[str, list[str], Any, str, str]:
+                async with sem:
+                    res, h, sp = await self.runner.execute(mission_id, step_idx, act)
+                    return tool_name, tool_args, res, h, sp
+
+            step_assignments = [(t, a, act, next_step()) for t, a, act in planned_specs]
+            exec_results = await asyncio.gather(
+                *[_run_one(t, a, act, s) for t, a, act, s in step_assignments]
+            )
+        else:
+            exec_results = []
+            for tool, args, action in planned_specs:
+                result, _hash, special = await self.runner.execute(mission_id, next_step(), action)
+                exec_results.append((tool, args, result, _hash, special))
+
+        for tool, args, result, _hash, special in exec_results:
             if special in ("SCOPE_BLOCKED", "DEFERRED_RAM", "DUPLICATE_TRY"):
                 notes.append(f"{tool} {' '.join(args)}: {special} — {result.summary_text}")
                 continue

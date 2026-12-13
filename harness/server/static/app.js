@@ -1,10 +1,8 @@
 let currentMissionId = null;
-let currentMode = "semi-autonomous";
-let currentOffensiveMode = "posture";
-
-function setOffensiveMode(mode) {
-  currentOffensiveMode = mode || "posture";
-}
+let currentMode = "autonomous";
+let availableSkills = [];
+let slashMenuFiltered = [];
+let slashMenuActiveIdx = 0;
 let availableModels = [];
 let renderedTryIds = new Set();
 let renderedApprovalIds = new Set();
@@ -492,14 +490,122 @@ function renderArchitecture() {
 }
 
 function setDetectedTarget(target) {
+  const wrap = document.getElementById("active-target-wrap");
   const pill = document.getElementById("detected-target-pill");
   if (!pill) return;
   if (target) {
+    if (wrap) wrap.style.display = "inline-flex";
     pill.className = "badge badge-info";
     pill.textContent = target;
   } else {
-    pill.className = "badge badge-muted";
-    pill.textContent = "Auto-detected from chat";
+    if (wrap) wrap.style.display = "none";
+    pill.textContent = "";
+  }
+}
+
+function openModesInfoModal() {
+  const m = document.getElementById("modes-info-modal");
+  if (m) m.classList.add("open");
+}
+
+function closeModesInfoModal() {
+  const m = document.getElementById("modes-info-modal");
+  if (m) m.classList.remove("open");
+}
+
+async function loadSkills() {
+  try {
+    const resp = await fetch("/api/skills");
+    if (!resp.ok) return;
+    const data = await resp.json();
+    availableSkills = Array.isArray(data.skills) ? data.skills : [];
+  } catch (_err) {
+    // ignore transient errors
+  }
+}
+
+function closeSlashMenu() {
+  const menu = document.getElementById("slash-menu");
+  if (menu) menu.classList.remove("open");
+  slashMenuFiltered = [];
+  slashMenuActiveIdx = 0;
+}
+
+function renderSlashMenu() {
+  const menu = document.getElementById("slash-menu");
+  if (!menu) return;
+  if (!slashMenuFiltered.length) {
+    menu.classList.remove("open");
+    return;
+  }
+  menu.innerHTML = slashMenuFiltered
+    .map(
+      (sk, idx) => `
+      <div class="slash-item ${idx === slashMenuActiveIdx ? "active" : ""}" role="option"
+           onmousedown="event.preventDefault(); selectSlashSkill(${idx});">
+        <div class="slash-item-cmd">${escapeHtml(sk.command)}</div>
+        <div class="slash-item-desc">${escapeHtml(sk.description || sk.name)}</div>
+      </div>`
+    )
+    .join("");
+  menu.classList.add("open");
+}
+
+function selectSlashSkill(idx) {
+  const sk = slashMenuFiltered[idx];
+  const input = document.getElementById("prompt-input");
+  if (!sk || !input) return;
+  input.value = `${sk.command} `;
+  input.focus();
+  closeSlashMenu();
+}
+
+function handlePromptInput() {
+  const input = document.getElementById("prompt-input");
+  if (!input) return;
+  const val = input.value;
+  // Show slash-command autocomplete only when typing the leading /command token (before first space)
+  if (val.startsWith("/") && !val.includes(" ")) {
+    const q = val.toLowerCase();
+    slashMenuFiltered = availableSkills.filter(
+      (sk) => sk.command.toLowerCase().startsWith(q) || (sk.description || "").toLowerCase().includes(q.slice(1))
+    );
+    slashMenuActiveIdx = 0;
+    renderSlashMenu();
+  } else {
+    closeSlashMenu();
+  }
+}
+
+function handlePromptKeydown(event) {
+  const menu = document.getElementById("slash-menu");
+  const isOpen = menu && menu.classList.contains("open") && slashMenuFiltered.length > 0;
+  if (isOpen) {
+    if (event.key === "ArrowDown") {
+      event.preventDefault();
+      slashMenuActiveIdx = (slashMenuActiveIdx + 1) % slashMenuFiltered.length;
+      renderSlashMenu();
+      return;
+    }
+    if (event.key === "ArrowUp") {
+      event.preventDefault();
+      slashMenuActiveIdx = (slashMenuActiveIdx - 1 + slashMenuFiltered.length) % slashMenuFiltered.length;
+      renderSlashMenu();
+      return;
+    }
+    if (event.key === "Tab" || event.key === "Enter") {
+      event.preventDefault();
+      selectSlashSkill(slashMenuActiveIdx);
+      return;
+    }
+    if (event.key === "Escape") {
+      event.preventDefault();
+      closeSlashMenu();
+      return;
+    }
+  }
+  if (event.key === "Enter") {
+    sendPromptOrSteer();
   }
 }
 
@@ -669,8 +775,7 @@ async function sendPromptOrSteer() {
     ? `${text || "(Attached instruction file(s))"} [Files: ${attachmentsToSend.map((a) => a.filename).join(", ")}]`
     : text;
   appendChat("operator", displayMsg);
-  const rawAllow = document.getElementById("allowlist-cidrs").value.trim();
-  const extraAllow = rawAllow ? rawAllow.split(",").map((x) => x.trim()).filter(Boolean) : [];
+  closeSlashMenu();
 
   const prevPhase = liveActivity.phase;
   if (!currentMissionId || ["IDLE", "COMPLETE", "STOPPED", "FAILED"].includes(String(liveActivity.status || "IDLE").toUpperCase())) {
@@ -685,8 +790,6 @@ async function sendPromptOrSteer() {
         message: text || `Execute pen-test using attached instruction file(s): ${attachmentsToSend.map((a) => a.filename).join(", ")}`,
         autonomy_mode: currentMode,
         mission_id: currentMissionId,
-        extra_allowlist: extraAllow,
-        offensive_mode: currentOffensiveMode,
         attachments: attachmentsToSend,
       }),
     });
@@ -847,6 +950,17 @@ async function loadModels(refresh = false) {
   const descById = Object.fromEntries(availableModels.map((m) => [m.id, (m.description || "").toLowerCase()]));
   const container = document.getElementById("model-roles-list");
   container.innerHTML = "";
+  const cap = data.parallel_capacity || null;
+  if (cap) {
+    const banner = document.createElement("div");
+    banner.className = "parallel-cap-banner";
+    const secLabel = cap.secondary_available ? escapeHtml(cap.secondary_model) : "standby (primary shared)";
+    banner.innerHTML =
+      `<strong>Parallel LLM Capacity:</strong> ${escapeHtml(cap.active_llm_instances)} LLM instance(s) &times; ${escapeHtml(cap.slots_per_llm)} slots = ` +
+      `<strong>up to ${escapeHtml(cap.max_parallel_agents)} parallel agents</strong><br/>` +
+      `<span class="mono" style="font-size:11px; color:var(--muted);">Primary: ${escapeHtml(cap.primary_model)} · Secondary: ${secLabel}</span>`;
+    container.appendChild(banner);
+  }
   for (const role of data.valid_roles || []) {
     const cur = (data.roles || {})[role] || "";
     const options = availableModels.length
@@ -1790,9 +1904,7 @@ function toggleRetestPanel(forceState) {
   panel.style.display = show ? "flex" : "none";
   if (show) {
     const autoSel = document.getElementById("retest-autonomy-mode");
-    const offSel = document.getElementById("retest-offensive-mode");
     if (autoSel) autoSel.value = currentMode;
-    if (offSel) offSel.value = currentOffensiveMode;
   }
 }
 
@@ -1807,7 +1919,6 @@ async function launchProfileRetest() {
   if (!activeProfileSlug) return;
   const additionalInfo = String((document.getElementById("retest-additional-info") || {}).value || "").trim();
   const autonomyMode = String((document.getElementById("retest-autonomy-mode") || {}).value || currentMode);
-  const offensiveMode = String((document.getElementById("retest-offensive-mode") || {}).value || currentOffensiveMode);
 
   try {
     const resp = await fetch(`/api/profiles/${encodeURIComponent(activeProfileSlug)}/retest`, {
@@ -1816,7 +1927,6 @@ async function launchProfileRetest() {
       body: JSON.stringify({
         additional_info: additionalInfo,
         autonomy_mode: autonomyMode,
-        offensive_mode: offensiveMode,
         attachments: retestAttachments,
       }),
     });
@@ -1846,6 +1956,7 @@ async function launchProfileRetest() {
 initWorkspaceResizer();
 initChatScrollWatcher();
 loadHealth();
+loadSkills();
 loadArchitecture();
 loadFindingsDossier();
 loadProfiles();

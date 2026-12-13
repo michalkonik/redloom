@@ -43,14 +43,15 @@ async def test_discover_models_and_per_role_routing() -> None:
         models = await router.discover_models()
         assert [m.id for m in models] == ["qwen3.8-flash-next-uncensored", "gemma-4-26b-a4b-pool"]
         assert router.get_model_for_role("orchestrator") == "qwen3.8-flash-next-uncensored"
-        assert router.get_model_for_role("utility_compactor") == "gemma-4-26b-a4b-pool"
+        assert router.get_model_for_role("utility_compactor") == "qwen3.8-flash-next-uncensored"
 
         # Operator independently selects model for stride_gpt
         router.set_role_model("stride_gpt", "gemma-4-26b-a4b-pool")
         assert router.get_model_for_role("stride_gpt") == "gemma-4-26b-a4b-pool"
 
-        # Single-model mode (ResourceGuard >= ORANGE) forces utility_compactor onto primary uncensored
+        # Single-model mode (ResourceGuard >= ORANGE) forces secondary roles onto primary uncensored
         router.set_single_model_mode(True)
+        assert router.get_model_for_role("stride_gpt") == "qwen3.8-flash-next-uncensored"
         assert router.get_model_for_role("utility_compactor") == "qwen3.8-flash-next-uncensored"
 
 
