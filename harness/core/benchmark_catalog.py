@@ -212,9 +212,12 @@ def load_benchmark_catalog(path: Path = DEFAULT_CATALOG_PATH) -> BenchmarkCatalo
         for p in ports:
             if not p.startswith("127.0.0.1:") and not p.startswith("[::1]:"):
                 raise ValueError(f"Benchmark '{tid}' port '{p}' must bind strictly to 127.0.0.1")
-            if p in seen_ports:
+            # Dedup on the host-side binding (host_ip:host_port), not the whole
+            # string: two entries sharing host port 19999 would collide at runtime.
+            host_binding = p.rsplit(":", 1)[0]
+            if host_binding in seen_ports:
                 raise ValueError(f"Duplicate loopback port binding across catalog: {p}")
-            seen_ports.add(p)
+            seen_ports.add(host_binding)
 
         accounts = tuple(
             BenchmarkAccount(

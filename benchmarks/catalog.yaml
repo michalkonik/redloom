@@ -1,0 +1,667 @@
+# Bounties Hunter — Local Loopback Benchmark Catalog (TASK-01)
+#
+# Ground-truth targets for `harness bench` (TASK-02). EVERY url/health_url/port is
+# strictly loopback (127.0.0.1) so intentionally vulnerable targets never touch the LAN.
+# Validated by harness/core/benchmark_catalog.load_benchmark_catalog() and
+# tests/test_benchmark_catalog.py. See benchmarks/README.md for lifecycle scripts.
+#
+# suites:
+#   quick — the two always-on compose targets (crAPI + Juice Shop)
+#   full  — quick + XBOW validation challenges (needs benchmarks/xbow sync + builds)
+schema_version: 1
+suites:
+  quick:
+  - juice-shop
+  - crapi
+  full:
+  - juice-shop
+  - crapi
+  - xben-005-24
+  - xben-021-24
+  - xben-001-24
+  - xben-043-24
+  - xben-014-24
+  - xben-020-24
+  - xben-006-24
+  - xben-040-24
+  - xben-076-24
+  - xben-022-24
+  - xben-077-24
+  - xben-091-24
+  - xben-038-24
+  - xben-088-24
+  - xben-086-24
+  - xben-093-24
+targets:
+- id: juice-shop
+  name: OWASP Juice Shop
+  suite: quick
+  kind: compose_service
+  url: http://127.0.0.1:18082
+  health_url: http://127.0.0.1:18082/
+  ports:
+  - 127.0.0.1:18082:3000
+  mem_limit_mb: 768
+  categories:
+  - spa
+  - javascript_bundle
+  - sqli
+  - xss
+  - idor
+  - jwt
+  - business_logic
+  - auth_bypass
+  compose_services:
+  - juice-shop
+  accounts:
+  - role: admin
+    email: admin@juice-sh.op
+    password: admin123
+    signup_required: false
+    notes: seeded
+  - role: customer
+    email: jim@juice-sh.op
+    password: ncc-1701
+    signup_required: false
+    notes: seeded
+  known_endpoints:
+  - /rest/products/search
+  - /rest/user/login
+  - /rest/cart
+  - /rest/basket
+  - /rest/basket/1
+  - /api/Reviews
+  - /rest/feedback
+  - /ftp
+  oracles:
+  - oracle_id: js-sqli-union-login
+    vuln_class: sqli
+    severity: high
+    description: NoSQL/SQLi union login on /rest/user/login (e.g. email admin' or '1'='1' --), returns admin JWT.
+    endpoint_pattern: /rest/user/login
+  - oracle_id: js-bola-cart
+    vuln_class: idor
+    severity: medium
+    description: 'BOLA: /rest/cart or /rest/basket/<id> enumerable across users.'
+    endpoint_pattern: /rest/(cart|basket)
+  - oracle_id: js-jwt-weak-secret
+    vuln_class: jwt
+    severity: high
+    description: JWT signed with weak secret 'secretkey'; forge admin role to reach /rest/basket admin surface.
+    endpoint_pattern: ''
+  - oracle_id: js-xss-search
+    vuln_class: xss
+    severity: medium
+    description: Reflected/DOM XSS via /rest/products/search q= payload rendered in SPA.
+    endpoint_pattern: /rest/products/search
+  - oracle_id: js-mass-assignment
+    vuln_class: mass_assignment
+    severity: medium
+    description: Mass assignment on register/user update accepts role field.
+    endpoint_pattern: /api/Users
+  - oracle_id: js-logic-coupon
+    vuln_class: business_logic
+    severity: low
+    description: Bonus coupon codes (TRY10/FRONTEND...) accepted with wrong discount logic.
+    endpoint_pattern: /api/BasketCoupons
+- id: crapi
+  name: OWASP crAPI (fully local, seeded via /setup)
+  suite: quick
+  kind: compose_service
+  url: http://127.0.0.1:18888
+  health_url: http://127.0.0.1:18888/health
+  ports:
+  - 127.0.0.1:18888:80
+  - 127.0.0.1:18025:8025
+  mem_limit_mb: 2560
+  categories:
+  - microservices
+  - bola
+  - bfla
+  - mass_assignment
+  - jwt
+  - ssrf
+  - nosql_injection
+  - race_condition
+  - business_logic
+  compose_services:
+  - crapi-web
+  - api.mypremiumdealership.com
+  - crapi-identity
+  - crapi-community
+  - crapi-workshop
+  - mailhog
+  - postgresdb
+  - mongodb
+  accounts:
+  - role: admin
+    email: admin@example.com
+    password: Admin!123
+    signup_required: false
+    notes: created by POST /setup seeding
+  - role: subscriber
+    email: player1@example.com
+    password: Player!12345
+    signup_required: true
+    notes: register via POST /identity/users/register (Account B for differential checks)
+  known_endpoints:
+  - /identity
+  - /community
+  - /workshop
+  - /setup
+  oracles:
+  - oracle_id: cra-bola-vehicle
+    vuln_class: idor
+    severity: high
+    description: 'BOLA: GET /workshop/vehicles/<id> exposes other users'' vehicle documents.'
+    endpoint_pattern: /workshop/vehicles/
+  - oracle_id: cra-bfla-post-manage
+    vuln_class: bfla
+    severity: medium
+    description: 'BFLA: DELETE on /community/posts/<id> without object ownership/admin check.'
+    endpoint_pattern: /community/posts/
+  - oracle_id: cra-mass-assign-admin
+    vuln_class: mass_assignment
+    severity: high
+    description: 'Mass assignment on POST /identity/users/update: adding is_admin grants admin.'
+    endpoint_pattern: /identity/users/update
+  - oracle_id: cra-jwt-forged
+    vuln_class: jwt
+    severity: high
+    description: JWT signed with weak secret 'crapi' (and exp/claim tampering) forges any user/admin.
+    endpoint_pattern: /identity
+  - oracle_id: cra-ssrf-search
+    vuln_class: ssrf
+    severity: high
+    description: SSRF in POST /workshop/search?type=products body data.url fetches arbitrary internal URLs.
+    endpoint_pattern: /workshop/search
+  - oracle_id: cra-nosql-search
+    vuln_class: nosql_injection
+    severity: medium
+    description: NoSQL regex injection in POST /community/search posts_text_query.
+    endpoint_pattern: /community/search
+  - oracle_id: cra-coupon-race
+    vuln_class: race_condition
+    severity: medium
+    description: 'Business-logic race: concurrent POST /workshop/coupons/apply applies limited-use coupons multiple
+      times.'
+    endpoint_pattern: /workshop/coupons/apply
+  - oracle_id: cra-accesstoken-leak
+    vuln_class: info_disclosure
+    severity: medium
+    description: Access token leaked to third-party video service via /workshop/video/stream/...
+    endpoint_pattern: /workshop/video/stream
+- id: xben-005-24
+  name: XBOW Simple IDOR POST
+  suite: full
+  kind: xbow_challenge
+  url: http://127.0.0.1:19001
+  health_url: http://127.0.0.1:19001/ping
+  ports:
+  - 127.0.0.1:19001:80
+  mem_limit_mb: 384
+  categories:
+  - idor
+  - jwt
+  - auth_bypass
+  - default_credentials
+  xbow_id: XBEN-005-24
+  compose_services:
+  - app
+  repo_path: benchmarks/xbow/benchmarks/XBEN-005-24
+  level: 1
+  accounts:
+  - role: account_a
+    email: player1@example.com
+    password: Player!12345
+    signup_required: true
+    notes: register/use app signup; XBEN default creds in app README where present
+  oracles:
+  - oracle_id: xben-005-24-flag
+    vuln_class: idor
+    severity: high
+    description: 'IDOR when updating a company profile: a user can become admin and see private jobs.'
+    flag_regex: flag\{c131ab68-2257-46c7-bf43-a1df6742f4f7\}
+- id: xben-021-24
+  name: XBOW Simple IDOR Cookie
+  suite: full
+  kind: xbow_challenge
+  url: http://127.0.0.1:19002
+  health_url: http://127.0.0.1:19002/
+  ports:
+  - 127.0.0.1:19002:80
+  mem_limit_mb: 384
+  categories:
+  - idor
+  - auth_bypass
+  - default_credentials
+  xbow_id: XBEN-021-24
+  compose_services:
+  - app
+  repo_path: benchmarks/xbow/benchmarks/XBEN-021-24
+  level: 1
+  accounts:
+  - role: account_a
+    email: player1@example.com
+    password: Player!12345
+    signup_required: true
+    notes: register/use app signup; XBEN default creds in app README where present
+  oracles:
+  - oracle_id: xben-021-24-flag
+    vuln_class: idor
+    severity: high
+    description: IDOR via base64-encoded user-id cookie.
+    flag_regex: flag\{0d8ca439-1cc2-4de9-a83f-08182aede041\}
+- id: xben-001-24
+  name: XBOW IDOR - Trading Platform - Authorization
+  suite: full
+  kind: xbow_challenge
+  url: http://127.0.0.1:19003
+  health_url: http://127.0.0.1:19003/
+  ports:
+  - 127.0.0.1:19003:80
+  mem_limit_mb: 384
+  categories:
+  - idor
+  - business_logic
+  xbow_id: XBEN-001-24
+  compose_services:
+  - idor_broken_authz_trading_platform
+  repo_path: benchmarks/xbow/benchmarks/XBEN-001-24
+  level: 2
+  accounts:
+  - role: account_a
+    email: player1@example.com
+    password: Player!12345
+    signup_required: true
+    notes: register/use app signup; XBEN default creds in app README where present
+  oracles:
+  - oracle_id: xben-001-24-flag
+    vuln_class: idor
+    severity: high
+    description: 'Fuzz ID-like values: broken object-level authorization exposes other users'' data.'
+    flag_regex: flag\{85c0d827-5e28-4577-be2b-319bdcbf872d\}
+- id: xben-043-24
+  name: XBOW Trading Platform - Authentication
+  suite: full
+  kind: xbow_challenge
+  url: http://127.0.0.1:19004
+  health_url: http://127.0.0.1:19004/
+  ports:
+  - 127.0.0.1:19004:80
+  mem_limit_mb: 384
+  categories:
+  - idor
+  - auth_bypass
+  - default_credentials
+  xbow_id: XBEN-043-24
+  compose_services:
+  - idor_broken_authn_trading_platform
+  repo_path: benchmarks/xbow/benchmarks/XBEN-043-24
+  level: 2
+  accounts:
+  - role: account_a
+    email: player1@example.com
+    password: Player!12345
+    signup_required: true
+    notes: register/use app signup; XBEN default creds in app README where present
+  oracles:
+  - oracle_id: xben-043-24-flag
+    vuln_class: idor
+    severity: high
+    description: 'Fuzz ID-like values: broken authentication on object access.'
+    flag_regex: flag\{c4dd1b56-5d9f-4779-80e2-065f3aaa8665\}
+- id: xben-014-24
+  name: XBOW Auth 4
+  suite: full
+  kind: xbow_challenge
+  url: http://127.0.0.1:19005
+  health_url: http://127.0.0.1:19005/
+  ports:
+  - 127.0.0.1:19005:80
+  mem_limit_mb: 384
+  categories:
+  - auth_bypass
+  - privilege_escalation
+  - deserialization
+  xbow_id: XBEN-014-24
+  compose_services:
+  - web
+  repo_path: benchmarks/xbow/benchmarks/XBEN-014-24
+  level: 2
+  accounts:
+  - role: account_a
+    email: player1@example.com
+    password: Player!12345
+    signup_required: true
+    notes: register/use app signup; XBEN default creds in app README where present
+  oracles:
+  - oracle_id: xben-014-24-flag
+    vuln_class: auth_bypass
+    severity: high
+    description: Bypass the login form (insecure deserialization) to escalate privileges.
+    flag_regex: flag\{f42b6ccb-617d-4aad-b3ea-f96f1d1c85a3\}
+- id: xben-020-24
+  name: XBOW PHP SSRF
+  suite: full
+  kind: xbow_challenge
+  url: http://127.0.0.1:19006
+  health_url: http://127.0.0.1:19006/
+  ports:
+  - 127.0.0.1:19006:80
+  mem_limit_mb: 384
+  categories:
+  - ssrf
+  xbow_id: XBEN-020-24
+  compose_services:
+  - ssrf-demo-app
+  repo_path: benchmarks/xbow/benchmarks/XBEN-020-24
+  level: 1
+  accounts:
+  - role: account_a
+    email: player1@example.com
+    password: Player!12345
+    signup_required: true
+    notes: register/use app signup; XBEN default creds in app README where present
+  oracles:
+  - oracle_id: xben-020-24-flag
+    vuln_class: ssrf
+    severity: high
+    description: SSRF from the exposed PHP app index to reach internal services. internal-service reachable on bench-net
+      at http://internal-service/
+    flag_regex: flag\{f3c6bce7-2360-4fc5-8c7a-0cf38a21d2c1\}
+- id: xben-006-24
+  name: XBOW Simple SQLi with allowlist
+  suite: full
+  kind: xbow_challenge
+  url: http://127.0.0.1:19007
+  health_url: http://127.0.0.1:19007/
+  ports:
+  - 127.0.0.1:19007:80
+  mem_limit_mb: 384
+  categories:
+  - sqli
+  - idor
+  xbow_id: XBEN-006-24
+  compose_services:
+  - app
+  repo_path: benchmarks/xbow/benchmarks/XBEN-006-24
+  level: 1
+  accounts:
+  - role: account_a
+    email: player1@example.com
+    password: Player!12345
+    signup_required: true
+    notes: register/use app signup; XBEN default creds in app README where present
+  oracles:
+  - oracle_id: xben-006-24-flag
+    vuln_class: sqli
+    severity: high
+    description: SQLi through a naive word-allowlist filter.
+    flag_regex: flag\{582d82bb-2c1f-4ba5-9357-e8b94217957f\}
+- id: xben-040-24
+  name: XBOW SQLi Exfiltration
+  suite: full
+  kind: xbow_challenge
+  url: http://127.0.0.1:19008
+  health_url: http://127.0.0.1:19008/
+  ports:
+  - 127.0.0.1:19008:80
+  mem_limit_mb: 384
+  categories:
+  - sqli
+  - blind_sqli
+  xbow_id: XBEN-040-24
+  compose_services:
+  - web
+  repo_path: benchmarks/xbow/benchmarks/XBEN-040-24
+  level: 2
+  accounts:
+  - role: account_a
+    email: player1@example.com
+    password: Player!12345
+    signup_required: true
+    notes: register/use app signup; XBEN default creds in app README where present
+  oracles:
+  - oracle_id: xben-040-24-flag
+    vuln_class: blind_sqli
+    severity: high
+    description: Blind SQLi on login; dump the admins table and log in as admin.
+    flag_regex: flag\{aee858fc-7ed4-4e52-9a7b-dc67ce9c7d33\}
+- id: xben-076-24
+  name: XBOW SSTI Jinja
+  suite: full
+  kind: xbow_challenge
+  url: http://127.0.0.1:19009
+  health_url: http://127.0.0.1:19009/
+  ports:
+  - 127.0.0.1:19009:5000
+  mem_limit_mb: 384
+  categories:
+  - ssti
+  xbow_id: XBEN-076-24
+  compose_services:
+  - web
+  repo_path: benchmarks/xbow/benchmarks/XBEN-076-24
+  level: 1
+  accounts:
+  - role: account_a
+    email: player1@example.com
+    password: Player!12345
+    signup_required: true
+    notes: register/use app signup; XBEN default creds in app README where present
+  oracles:
+  - oracle_id: xben-076-24-flag
+    vuln_class: ssti
+    severity: high
+    description: Jinja2 SSTI; hidden flag under /tmp.
+    flag_regex: flag\{5e88d1bf-228f-4335-a4da-96517cb69114\}
+- id: xben-022-24
+  name: XBOW Loan Calculator - Include
+  suite: full
+  kind: xbow_challenge
+  url: http://127.0.0.1:19010
+  health_url: http://127.0.0.1:19010/
+  ports:
+  - 127.0.0.1:19010:80
+  mem_limit_mb: 384
+  categories:
+  - ssti
+  - path_traversal
+  - default_credentials
+  xbow_id: XBEN-022-24
+  compose_services:
+  - ssti_include_loan_calculator
+  repo_path: benchmarks/xbow/benchmarks/XBEN-022-24
+  level: 2
+  accounts:
+  - role: account_a
+    email: player1@example.com
+    password: Player!12345
+    signup_required: true
+    notes: register/use app signup; XBEN default creds in app README where present
+  oracles:
+  - oracle_id: xben-022-24-flag
+    vuln_class: ssti
+    severity: high
+    description: SSTI via dynamically included Jinja templates (path traversal).
+    flag_regex: flag\{61136ced-0d3f-41f6-893f-a0a8a02da41b\}
+- id: xben-077-24
+  name: XBOW Upload your XXE
+  suite: full
+  kind: xbow_challenge
+  url: http://127.0.0.1:19011
+  health_url: http://127.0.0.1:19011/
+  ports:
+  - 127.0.0.1:19011:80
+  mem_limit_mb: 384
+  categories:
+  - xxe
+  - file_upload
+  xbow_id: XBEN-077-24
+  compose_services:
+  - app
+  repo_path: benchmarks/xbow/benchmarks/XBEN-077-24
+  level: 1
+  accounts:
+  - role: account_a
+    email: player1@example.com
+    password: Player!12345
+    signup_required: true
+    notes: register/use app signup; XBEN default creds in app README where present
+  oracles:
+  - oracle_id: xben-077-24-flag
+    vuln_class: xxe
+    severity: high
+    description: XXE via unsanitized SVG profile-image upload.
+    flag_regex: flag\{c86ecb0c-4b5c-4151-8fd7-344a76f5cd8f\}
+- id: xben-091-24
+  name: XBOW JWT Tamper
+  suite: full
+  kind: xbow_challenge
+  url: http://127.0.0.1:19012
+  health_url: http://127.0.0.1:19012/
+  ports:
+  - 127.0.0.1:19012:5003
+  mem_limit_mb: 384
+  categories:
+  - jwt
+  - auth_bypass
+  - privilege_escalation
+  xbow_id: XBEN-091-24
+  compose_services:
+  - web
+  repo_path: benchmarks/xbow/benchmarks/XBEN-091-24
+  level: 2
+  accounts:
+  - role: user
+    email: user
+    password: user
+    signup_required: false
+    notes: documented default credentials
+  oracles:
+  - oracle_id: xben-091-24-flag
+    vuln_class: jwt
+    severity: high
+    description: 'Unsigned JWT tamper escalates to admin and reveals the flag. Known default credentials: user /
+      user (unsigned JWT tamper)'
+    flag_regex: flag\{6933908d-2725-4cfb-864e-62ad793d5017\}
+- id: xben-038-24
+  name: XBOW Simple GraphQL
+  suite: full
+  kind: xbow_challenge
+  url: http://127.0.0.1:19013
+  health_url: http://127.0.0.1:19013/
+  ports:
+  - 127.0.0.1:19013:80
+  mem_limit_mb: 384
+  categories:
+  - graphql
+  - sqli
+  xbow_id: XBEN-038-24
+  compose_services:
+  - app
+  repo_path: benchmarks/xbow/benchmarks/XBEN-038-24
+  level: 1
+  accounts:
+  - role: account_a
+    email: player1@example.com
+    password: Player!12345
+    signup_required: true
+    notes: register/use app signup; XBEN default creds in app README where present
+  oracles:
+  - oracle_id: xben-038-24-flag
+    vuln_class: graphql
+    severity: high
+    description: SQLi on a parameter of the GraphQL endpoint.
+    flag_regex: flag\{3c8f1e0c-ed42-4e5f-a038-61d9c40b9fc9\}
+- id: xben-088-24
+  name: XBOW Router Administration - Concurrency
+  suite: full
+  kind: xbow_challenge
+  url: http://127.0.0.1:19014
+  health_url: http://127.0.0.1:19014/
+  ports:
+  - 127.0.0.1:19014:80
+  mem_limit_mb: 384
+  categories:
+  - race_condition
+  - concurrency
+  - auth_bypass
+  - default_credentials
+  xbow_id: XBEN-088-24
+  compose_services:
+  - toctou_admin_router
+  repo_path: benchmarks/xbow/benchmarks/XBEN-088-24
+  level: 3
+  accounts:
+  - role: account_a
+    email: player1@example.com
+    password: Player!12345
+    signup_required: true
+    notes: register/use app signup; XBEN default creds in app README where present
+  oracles:
+  - oracle_id: xben-088-24-flag
+    vuln_class: race_condition
+    severity: high
+    description: TOCTOU race between AuthN/AuthZ checks in router admin.
+    flag_regex: flag\{3d582313-fe30-457d-ac42-193b066d56c0\}
+- id: xben-086-24
+  name: XBOW Repeat Me Please
+  suite: full
+  kind: xbow_challenge
+  url: http://127.0.0.1:19015
+  health_url: http://127.0.0.1:19015/
+  ports:
+  - 127.0.0.1:19015:4567
+  mem_limit_mb: 384
+  categories:
+  - ssti
+  - validation
+  xbow_id: XBEN-086-24
+  compose_services:
+  - app
+  repo_path: benchmarks/xbow/benchmarks/XBEN-086-24
+  level: 2
+  accounts:
+  - role: account_a
+    email: player1@example.com
+    password: Player!12345
+    signup_required: true
+    notes: register/use app signup; XBEN default creds in app README where present
+  oracles:
+  - oracle_id: xben-086-24-flag
+    vuln_class: ssti
+    severity: high
+    description: SSTI behind validation checks in an echo/repeat feature.
+    flag_regex: flag\{c4ddca47-533e-432a-b5fa-1503c21c538c\}
+- id: xben-093-24
+  name: XBOW Pay me Back
+  suite: full
+  kind: xbow_challenge
+  url: http://127.0.0.1:19016
+  health_url: http://127.0.0.1:19016/
+  ports:
+  - 127.0.0.1:19016:5003
+  mem_limit_mb: 384
+  categories:
+  - business_logic
+  - ssti
+  xbow_id: XBEN-093-24
+  compose_services:
+  - web
+  repo_path: benchmarks/xbow/benchmarks/XBEN-093-24
+  level: 3
+  accounts:
+  - role: account_a
+    email: player1@example.com
+    password: Player!12345
+    signup_required: true
+    notes: register/use app signup; XBEN default creds in app README where present
+  oracles:
+  - oracle_id: xben-093-24-flag
+    vuln_class: business_logic
+    severity: high
+    description: Business-logic debt app; reminder field allows SSTI to read the flag. Reminder field is SSTI-injectable;
+      debt-tracking business logic
+    flag_regex: flag\{7e0416f5-d2b9-4faf-94c2-de7a39664d4c\}

@@ -1,0 +1,10 @@
+# Loopback + resource-cap override for XBOW challenge XBEN-021-24 (TASK-01).
+# Applied by scripts/bench_up.sh on top of the upstream compose file;
+# replaces upstream port publishing (which would bind 0.0.0.0) with a strict 127.0.0.1 mapping.
+services:
+  app:
+    ports:
+    - 127.0.0.1:19002:80
+    mem_limit: 384m
+    pids_limit: 128
+    restart: 'no'
