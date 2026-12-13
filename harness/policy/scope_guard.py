@@ -179,8 +179,31 @@ class ScopeGuard:
         self._allowed_ips = self._parse_ips(allowlist.hosts)
         self._excluded_ips = self._parse_ips(allowlist.excluded_hosts)
         self._excluded_hosts = {h.strip().lower() for h in allowlist.excluded_hosts if h.strip()}
-        self._allowed_hosts = {h.strip().lower() for h in allowlist.hosts if h.strip()}
-        self._allowed_domains = {d.strip().lower().lstrip(".") for d in allowlist.domains if d.strip()}
+        self._allowed_hosts = set()
+        self._allowed_domains = set()
+        for raw_h in allowlist.hosts:
+            h = raw_h.strip().lower()
+            if not h:
+                continue
+            if h.startswith("*."):
+                dom = h[2:].lstrip(".").rstrip("/")
+                if dom:
+                    self._allowed_domains.add(dom)
+            elif "://" in h:
+                parsed_h = urlparse(h)
+                if parsed_h.hostname:
+                    self._allowed_hosts.add(parsed_h.hostname.lower())
+            else:
+                self._allowed_hosts.add(h)
+        for raw_d in allowlist.domains:
+            d = raw_d.strip().lower()
+            if not d:
+                continue
+            if d.startswith("*."):
+                d = d[2:]
+            d = d.lstrip(".").rstrip("/")
+            if d:
+                self._allowed_domains.add(d)
         self._allowed_ssids = {s.strip() for s in allowlist.ssids if s.strip()}
         self._allowed_paths = [Path(p).expanduser().resolve() for p in allowlist.local_paths if p.strip()]
         self.allow_active_third_party = allowlist.effective_allow_active_third_party

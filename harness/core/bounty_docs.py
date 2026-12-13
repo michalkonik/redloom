@@ -723,17 +723,77 @@ def _extract_deterministic_from_json(url: str, platform: str, data: dict[str, An
                     }
                 )
 
-    # Generic fallback extraction from raw_text (domains, money amounts, rules)
+    # Generic fallback extraction from raw_text (domains, wildcards, money amounts, rules)
+    skip_hosts = {
+        "hack.cert.pl",
+        "cert.pl",
+        "yeswehack.com",
+        "intigriti.com",
+        "hackenproof.com",
+        "hackerone.com",
+        "bugcrowd.com",
+        "w3.org",
+        "schema.org",
+        "github.com",
+    }
     if not in_scope:
         found_urls = sorted(set(re.findall(r"https?://[a-zA-Z0-9._-]+(?:/[^\s\"'<>)]*)?", raw_text)))
-        skip_hosts = {"hack.cert.pl", "yeswehack.com", "intigriti.com", "hackenproof.com", "w3.org", "schema.org", "github.com"}
         for u in found_urls:
             h = (urlparse(u).hostname or "").lower()
-            if h and not any(sh in h for sh in skip_hosts):
+            if h and not any(h == sh or h.endswith("." + sh) for sh in skip_hosts):
                 in_scope.append({"asset": u.rstrip(".,;)"), "asset_type": "url", "tier": "standard", "notes": "Extracted from policy text"})
             if len(in_scope) >= 15:
                 break
+    # Also detect wildcard / bare domains in scope sections (e.g. hack.cert.pl "Zakres systemów\n*.komunikator.narodowy.gov.pl")
+    if not in_scope:
+        found_wildcards = sorted(set(re.findall(r"\*\.[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+", raw_text)))
+        for wc in found_wildcards:
+            dom = wc[2:].lower().rstrip(".")
+            if dom and not any(dom == sh or dom.endswith("." + sh) for sh in skip_hosts):
+                in_scope.append({"asset": wc.lower(), "asset_type": "wildcard_domain", "tier": "standard", "notes": "Extracted wildcard scope from policy text"})
+            if len(in_scope) >= 15:
+                break
+    if not in_scope:
+        # Look directly under a "Zakres systemów" / "In-scope" heading for bare domain names
+        scope_sec_m = re.search(
+            r"(?is)(?:zakres\s+system[oó]w|in[- ]scope\s+(?:assets|targets|domains)|target\s+domains?)\s*[:\n]+([^\n]{1,300}(?:\n[^\n]{1,200}){0,6})",
+            raw_text,
+        )
+        if scope_sec_m:
+            block = scope_sec_m.group(1)
+            for dom in sorted(set(re.findall(r"(?:\*\.)?[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)+", block))):
+                clean_dom = dom.lower().lstrip("*.").rstrip(".")
+                if clean_dom and not any(clean_dom == sh or clean_dom.endswith("." + sh) for sh in skip_hosts):
+                    in_scope.append(
+                        {
+                            "asset": dom.lower(),
+                            "asset_type": "wildcard_domain" if dom.startswith("*.") else "domain",
+                            "tier": "standard",
+                            "notes": "Extracted from scope section",
+                        }
+                    )
 
+    if not qualifying:
+        # Polish hack.cert.pl payout table: "| Poziom i nagroda | Niska | Średnia | Wysoka" + "| Nagroda | 300-4000 | 4500-9000 | 10000-20000"
+        pl_row_m = re.search(
+            r"(?im)\|\s*Nagroda\s*\|\s*([0-9][0-9\s\-–]+)\s*\|\s*([0-9][0-9\s\-–]+)\s*\|\s*([0-9][0-9\s\-–]+)",
+            raw_text,
+        )
+        if pl_row_m:
+            curr = "PLN" if "hack.cert.pl" in url.lower() or "pln" in raw_text.lower() or "zł" in raw_text.lower() else ""
+            for sev_lbl, amt in (
+                ("Low (Niska)", pl_row_m.group(1).strip()),
+                ("Medium (Średnia)", pl_row_m.group(2).strip()),
+                ("High (Wysoka)", pl_row_m.group(3).strip()),
+            ):
+                qualifying.append(
+                    {
+                        "severity_or_category": sev_lbl,
+                        "reward_amount": f"{amt} {curr}".strip(),
+                        "qualifying_vulns": "Qualifying vulnerabilities listed in program scope",
+                        "notes": "Extracted from program payout table",
+                    }
+                )
     if not qualifying:
         money_lines = [
             ln.strip()
@@ -767,9 +827,14 @@ def _extract_deterministic_from_json(url: str, platform: str, data: dict[str, An
         min_b = data["minBounty"].get("value")
     if max_b is None and isinstance(data.get("maxBounty"), dict):
         max_b = data["maxBounty"].get("value")
-    reward_summary = f"{min_b} - {max_b} EUR" if (min_b is not None and max_b is not None) else (
-        qualifying[0]["reward_amount"] if qualifying else "See Qualifying Findings table"
-    )
+    if min_b is not None and max_b is not None:
+        reward_summary = f"{min_b} - {max_b} EUR"
+    elif len(qualifying) >= 2 and all(q.get("reward_amount") for q in qualifying):
+        reward_summary = f"{qualifying[0]['reward_amount']} to {qualifying[-1]['reward_amount']}"
+    elif qualifying:
+        reward_summary = qualifying[0]["reward_amount"]
+    else:
+        reward_summary = "See Qualifying Findings table"
     rate_hdrs = [
         "Respect program rate limits (default harness max_rps <= 5.0; drop to 0.5 stealth if 429/WAF observed).",
         "Use dedicated test accounts you own; never access other users' real data.",

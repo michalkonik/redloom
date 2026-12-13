@@ -152,15 +152,33 @@ class ToolRunner:
                 heartbeat_task.cancel()
             self.resource_guard.unregister_child(child_id)
 
-    async def _repair_syntax_args(self, adapter: ToolAdapter, bad_args: list[str], stderr: str) -> list[str] | None:
+    @staticmethod
+    def _deterministic_flag_repair(tool_name: str, bad_args: list[str], err_text: str) -> list[str] | None:
+        """Fast, exact deterministic repairs for known tool flag errors (httpx, katana, etc.)."""
+        repaired = list(bad_args)
+        tlow = tool_name.lower()
+        if tlow == "httpx" and "-tls" in repaired:
+            repaired = ["-tls-grab" if a == "-tls" else a for a in repaired]
+        if tlow == "katana" and "-kf" in repaired:
+            idx = repaired.index("-kf")
+            if idx + 1 < len(repaired) and repaired[idx + 1] not in ("all", "robotstxt", "sitemapxml"):
+                repaired[idx + 1] = "all"
+        if repaired != bad_args:
+            return repaired
+        return None
+
+    async def _repair_syntax_args(self, adapter: ToolAdapter, bad_args: list[str], error_text: str) -> list[str] | None:
         """One-shot CLI flag repair when a tool exits with SYNTAX_ERR."""
+        det = self._deterministic_flag_repair(adapter.name, bad_args, error_text)
+        if det is not None:
+            return det
         if self.router is not None:
             try:
                 resp = await self.router.chat(
                     role="utility_compactor",
                     messages=[
                         {"role": "system", "content": "Repair the CLI flag error. Return JSON {\"args\": [\"...\"]}."},
-                        {"role": "user", "content": f"Tool: {adapter.name}\nFailed args: {bad_args}\nError: {stderr[:500]}"},
+                        {"role": "user", "content": f"Tool: {adapter.name}\nFailed args: {bad_args}\nError: {error_text[:600]}"},
                     ],
                     json_schema={"type": "object", "required": ["args"], "properties": {"args": {"type": "array", "items": {"type": "string"}}}},
                     temperature=0.0,
@@ -284,7 +302,8 @@ class ToolRunner:
 
             # 5. Failure recovery logic
             if parsed.error_kind == "SYNTAX_ERR" and not repaired_once and attempt < self.config.max_retries:
-                repaired = await self._repair_syntax_args(adapter, current_args, stderr)
+                err_ctx = stderr.strip() or stdout.strip()
+                repaired = await self._repair_syntax_args(adapter, current_args, err_ctx)
                 if repaired is not None:
                     repaired_once = True
                     if self.event_logger:

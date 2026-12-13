@@ -15,6 +15,7 @@ Both are pure state modules: no tools, no LLM, no asyncio.
 from __future__ import annotations
 
 import json
+import re
 import time
 from pathlib import Path
 from typing import Any, Awaitable, Iterable
@@ -106,6 +107,33 @@ CONSTRAINT_TYPES: tuple[str, ...] = (
 )
 
 
+_REJECTED_FLAG_RES: tuple[re.Pattern[str], ...] = (
+    re.compile(r"flag provided but not defined:\s*(-+[A-Za-z0-9][A-Za-z0-9_-]*)", re.IGNORECASE),
+    re.compile(r"invalid value .*? for flag\s+(-+[A-Za-z0-9][A-Za-z0-9_-]*)", re.IGNORECASE),
+    re.compile(r"(?:unknown|unrecognized|invalid)\s+(?:flag|option|argument)s?:\s*(-+[A-Za-z0-9][A-Za-z0-9_-]*)", re.IGNORECASE),
+)
+
+
+def _extract_rejected_flag(error_blob: str, arg_list: list[str]) -> str:
+    """Parse the exact offending CLI flag from tool stderr/stdout; return '' if none found."""
+    blob = error_blob or ""
+    for rx in _REJECTED_FLAG_RES:
+        m = rx.search(blob)
+        if m:
+            cand = m.group(1).strip()
+            if cand.startswith("-"):
+                return cand
+    # If the error explicitly says unrecognized positional arguments (e.g. duplicate URL), do NOT blame an innocent flag
+    if re.search(r"unrecognized arguments:\s*https?://", blob, re.IGNORECASE):
+        return ""
+    # Only fall back to a flag from arg_list if it is NOT a core target/mode flag
+    protected = {"-u", "--url", "--target", "--mode", "-l", "-d"}
+    for a in arg_list:
+        if a.startswith("-") and a.lower() not in protected:
+            return a
+    return ""
+
+
 def derive_negative_constraint(
     *,
     outcome_class: str,
@@ -113,6 +141,8 @@ def derive_negative_constraint(
     args: Iterable[str] | None = None,
     summary: str = "",
     tool: str = "",
+    stderr: str = "",
+    stdout: str = "",
 ) -> tuple[str, str, str] | None:
     """Map a failed try to (constraint_type, pattern, remediation) or None.
 
@@ -132,7 +162,10 @@ def derive_negative_constraint(
             "Use --stealth / lower rate / different header profile; do not repeat this exact query at full speed.",
         )
     if outcome_class == "SYNTAX_OR_ENV_ERR" or error_kind == "SYNTAX_ERR":
-        flag = next((a for a in arg_list if a.startswith("-")), "")
+        error_blob = f"{stderr}\n{stdout}\n{summary}"
+        flag = _extract_rejected_flag(error_blob, arg_list)
+        if not flag:
+            return None
         return ("BAD_FLAG", f"tool={tool} flag={flag}".strip(), f"Drop or replace flag {flag!r}; tool rejects it in this build.")
     if outcome_class == "TIMEOUT" or error_kind == "TIMEOUT":
         return (
@@ -141,9 +174,9 @@ def derive_negative_constraint(
             "Narrow the scope (top-ports, shallower depth, subset of targets) or split into smaller tries.",
         )
     if outcome_class == "AUTH_REQUIRED" or error_kind == "AUTH_REQUIRED":
-        return ("AUTH_WALL", "", "Component requires operator-supplied credentials/session before further probing.")
+        return ("AUTH_WALL", f"tool={tool}" if tool else "auth_wall", "Component requires operator-supplied credentials/session before further probing.")
     if any(m in low_summary for m in ("401", "403", "unauthorized", "forbidden", "login required")):
-        return ("AUTH_WALL", "", "Responses indicate an auth wall; request credentials from the operator instead of brute-forcing.")
+        return ("AUTH_WALL", f"tool={tool}" if tool else "auth_wall", "Responses indicate an auth wall; request credentials from the operator instead of brute-forcing.")
     return None
 
 

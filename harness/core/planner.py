@@ -819,7 +819,21 @@ class HypothesisPlanner:
             tool, args, risk, hint = table[idx]
             if not self._tool_available(tool):
                 continue
-            args = [a for a in args if (tool, a) not in bad_flags]
+            # Strip rejected BAD_FLAG entries safely (never strip core -u/--mode, and drop paired values cleanly)
+            protected_flags = {"-u", "--url", "--target", "--mode"}
+            cleaned_args: list[str] = []
+            ai = 0
+            while ai < len(args):
+                tok = args[ai]
+                if (tool, tok) in bad_flags and tok not in protected_flags:
+                    if ai + 1 < len(args) and not str(args[ai + 1]).startswith("-"):
+                        ai += 2
+                    else:
+                        ai += 1
+                    continue
+                cleaned_args.append(tok)
+                ai += 1
+            args = cleaned_args
             if waf_limited and layer in ("web_recon", "web_cve", "web_probe", "web_sqli", "api_surface") and "--stealth" not in args:
                 args = args + ["--stealth"]
                 risk = RiskLevel.LOW

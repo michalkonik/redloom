@@ -850,12 +850,15 @@ class MissionOrchestrator:
             args=action_args,
             summary=str(getattr(result, "summary_text", "") or ""),
             tool=action_tool,
+            stderr=str(getattr(result, "raw_stderr", "") or ""),
+            stdout=str(getattr(result, "raw_stdout", "") or ""),
         )
         if derived is not None:
             ctype, pattern, remediation = derived
+            c_scope = "*" if ctype == "AUTH_WALL" else str(hypothesis.get("component") or "*")
             is_new = self.store.add_constraint(
                 self.mission_id,
-                scope_key=str(hypothesis.get("component") or "*"),
+                scope_key=c_scope,
                 constraint_type=ctype,
                 pattern=pattern,
                 remediation=remediation,
@@ -1168,6 +1171,14 @@ class MissionOrchestrator:
             if special == "DUPLICATE_TRY":
                 attempts = int(hyp["attempts"]) + 1
                 self.store.update_hypothesis(hid, attempts=attempts, status="EXHAUSTED" if attempts >= int(hyp["max_attempts"]) else "PENDING")
+                self.store.add_lesson(
+                    self.mission_id,
+                    scope_key=action.component,
+                    lesson_text=(
+                        f"Avoid repeating '{action.tool}' with args {action.args[:6]} on '{action.target}' "
+                        f"({result.summary_text}); pivot to a different tool, endpoint, or technique."
+                    ),
+                )
                 dup_layer = str(hyp.get("layer") or "")
                 if dup_layer:
                     dup_streak = self._layer_dup_streak.get(dup_layer, 0) + 1
@@ -1400,7 +1411,8 @@ class MissionOrchestrator:
             if (
                 self.step_num % self.config.mission.compaction_interval_tries == 0
                 or ctx_ratio >= self.config.llm.max_context_ratio
-                or snap.state != ResourceState.GREEN
+                or (snap.state == ResourceState.YELLOW and self.step_num % 3 == 0)
+                or snap.state in (ResourceState.ORANGE, ResourceState.RED)
             ):
                 self.context_compiler.compact(self.store, self.mission_id, self.step_num)
                 if self.event_logger:
