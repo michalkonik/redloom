@@ -172,6 +172,7 @@ def test_graceful_degradation(tmp_path: Path) -> None:
     fakebin = tmp_path / "bin"
     fakebin.mkdir()
     (fakebin / "strix").write_text("#!/bin/bash\nexit 0\n")
+    (fakebin / "strix").chmod(0o755)
     (tmp_path / "docker").write_text("#!/bin/bash\nexit 1\n")
     (tmp_path / "docker").chmod(0o755)
     out = _ctl("start", ORIGIN, "--state-dir", str(tmp_path / "s2"),
