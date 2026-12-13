@@ -27,6 +27,7 @@ from harness.models import RiskLevel
 from harness.tools.strixctl import (
     DEFAULT_LLM_API_BASE,
     DEFAULT_LLM_API_KEY,
+    DEFAULT_LLM_PREFLIGHT_TIMEOUT,
     DEFAULT_SANDBOX_MEM_LIMIT,
     DEFAULT_STRIX_API_TYPE,
     DEFAULT_STRIX_LLM,
@@ -176,6 +177,7 @@ class StrixCtlAdapter(BuiltinProbeAdapter):
         env["LLM_API_KEY"] = api_key
         env["STRIX_LLM"] = strix_llm
         env.setdefault("STRIX_API_TYPE", DEFAULT_STRIX_API_TYPE)
+        env.setdefault("LLM_PREFLIGHT_TIMEOUT", DEFAULT_LLM_PREFLIGHT_TIMEOUT)
         env.setdefault(
             "STRIX_SANDBOX_MEM_LIMIT",
             overrides.get("KALI_MEM_LIMIT") or DEFAULT_SANDBOX_MEM_LIMIT,

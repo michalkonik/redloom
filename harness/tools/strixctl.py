@@ -61,6 +61,7 @@ DEFAULT_STRIX_LLM = "openai/qwen3.8-flash-next-uncensored-2"
 DEFAULT_LLM_API_BASE = "http://127.0.0.1:8080/v1"
 DEFAULT_LLM_API_KEY = "dummy"
 DEFAULT_STRIX_API_TYPE = "chat_completions"
+DEFAULT_LLM_PREFLIGHT_TIMEOUT = "120"
 DEFAULT_SANDBOX_MEM_LIMIT = "4g"
 DEFAULT_STRIX_IMAGE = "ghcr.io/usestrix/strix-sandbox:1.4.2"
 
@@ -682,6 +683,7 @@ def cmd_start(target: str, a: argparse.Namespace) -> int:
         "STRIX_LLM": DEFAULT_STRIX_LLM,
         "LLM_API_KEY": DEFAULT_LLM_API_KEY,
         "STRIX_API_TYPE": DEFAULT_STRIX_API_TYPE,
+        "LLM_PREFLIGHT_TIMEOUT": DEFAULT_LLM_PREFLIGHT_TIMEOUT,
         "STRIX_SANDBOX_MEM_LIMIT": a.mem_limit or DEFAULT_SANDBOX_MEM_LIMIT,
     }
     for k, v in defaults.items():
@@ -764,7 +766,10 @@ def _report_status(target: str, a: argparse.Namespace, *, ingest: bool) -> int:
     }
     if state.get("failure_note"):
         signals["failure_note"] = state["failure_note"]
-    if ingest and (status in ("completed", "timeout", "stopped") or (status == "failed" and _has_artifacts(run_dir))):
+    if ingest and (
+        status in ("completed", "timeout", "stopped")
+        or (status in ("failed", "running") and _has_artifacts(run_dir))
+    ):
         candidates, raw, scanned = _collect_findings(run_dir, origin, str(state.get("run_id")))
         signals.update(
             {

@@ -75,6 +75,7 @@ _VERIFIER_CLASS_MAP: dict[str, frozenset[str]] = {
     "mass_assignment_readback": frozenset({"mass_assignment", "jwt"}),
     "logic_abuse_readback": frozenset({"business_logic", "race_condition", "ssrf", "xss", "ssti"}),
     "strix_poc_validated": frozenset(),  # any class: proof text decides
+    "shannon_exploit_verified": frozenset(),  # any class: proof text decides
 }
 
 

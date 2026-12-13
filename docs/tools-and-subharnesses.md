@@ -115,3 +115,31 @@ When `offensive.auto_discover_installed_tools: true` (default), `AdapterRegistry
 | `deep-exploitation` | `deep_exploit` | 76 | `url` | `strixctl` (`start`, `status`, `collect`, `stop`) |
 | `tls-posture` | `tls` | 75 | `host`, `url` | `testssl` |
 | `api-exhaustion` | `api_exhaustion` | 74 | `url` | `api_exhaustion` (`exhaustion`) |
+
+---
+
+## 7. Verified Phase 1 Control Planes & Integration Gate (`TASK-08`)
+
+Every Phase 1 secondary harness and first-class tool adapter has been verified end-to-end via `harness doctor --refresh` (0 `BROKEN` states) and live benchmark execution (`harness bench --suite quick` against local `juice-shop` and `crapi` fixtures):
+
+| Tool / Sub-Harness | Verified Control Plane | Local LLM / Runtime Wiring | Safety & Lifecycle Guarantees |
+|---|---|---|---|
+| **Strix** (`strix` / `strixctl`) | `harness/tools/strixctl.py` + `StrixCtlAdapter` | Local `llama-swap` (`127.0.0.1:8080/v1`, `STRIX_LLM=openai/qwen3.8-flash-next-uncensored-2`, `LLM_PREFLIGHT_TIMEOUT=120` for cold starts) | `ResourceGuard` RAM gate, `0600` instruction file, wall-clock cap, bounded pre-report `_drain_detached_strix()` poll/collect/stop, labeled Docker container cleanup (`strix-run-id`). |
+| **Shannon** (`shannon` / `shannonctl`) | `harness/tools/shannonctl.py` + `ShannonAdapter` | Generated `models.json` → `host.docker.internal:8080/v1` (Docker + Temporal on `127.0.0.1:7233`) | `ResourceGuard` RAM gate, `ScopeGuard` validation, `0600` config/auth secrets, Tier A `shannon_exploit_verified` + advisory `signals.shannon_analysis_leads`. |
+| **HexStrike AI** (`hexstrike_ai` / `hexstrikectl`) | `harness/tools/hexstrikectl.py` + `HexStrikeAdapter` | On-demand loopback-only (`127.0.0.1`) HTTP bridge to `~/.tools/src/hexstrike-ai/.venv` | `ScopeGuard` pre-forward validation, `ResourceGuard` RAM gate, 10-minute idle auto-shutdown, 22 curated tool mappings. |
+| **Vulnhuntr + Semgrep** (`whitebox_audit` / `vulnhuntr`) | `harness/adapters/whitebox_audit.py` + `WhiteboxAuditAdapter` | Local `llama-swap` (`OPENAI_BASE_URL` / `OPENAI_MODEL` bridged from `llm.roles.vulnhuntr`) + `semgrep scan --json` | `LOCAL_ONLY_TOOLS` scope enforcement, cross-engine `(file, line_bucket, vuln_class)` deduplication, graceful non-Python skip, `shannon_handoff_targets`. |
+| **jwt_tool** (`jwt_tool`) | `harness/adapters/jwt_adapter.py` + `JwtToolAdapter` | Isolated Python 3.12 venv at `~/.tools/src/jwt_tool/.venv` | Session Vault token extraction, `-np` default, rate caps (`-rt 5` / stealth `-rt 1`), cracked-secret redaction, `signals.modified_tokens`. |
+| **Schemathesis** (`schemathesis`) | `harness/adapters/schemathesis_adapter.py` + `SchemathesisAdapter` | `~/.tools/venvs/schemathesis/bin/schemathesis` (v4.x) | Session Vault auth header/cookie injection, strict RPS caps (`--rate-limit 5/s` / stealth `1/s`), `--max-time 90`, security checks (`ignored_auth`, `object_level_authorization`). |
+
+### Re-running the Phase 1 Verification Gate
+
+```bash
+# 1. Verify zero BROKEN states across all Phase 1 tools
+harness doctor --refresh
+
+# 2. Run the quick benchmark suite against local crAPI & Juice Shop fixtures
+scripts/bench_up.sh --suite quick
+harness bench --suite quick
+```
+
+Scoreboard history is appended to [`benchmarks/scoreboard.tsv`](../benchmarks/scoreboard.tsv) (schema v1, 12-column TSV).

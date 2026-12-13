@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import time
 from pathlib import Path
@@ -179,6 +180,7 @@ class MissionOrchestrator:
         self._pause_event = asyncio.Event()
         self._pause_event.set()  # set == running, clear == paused
         self._stop_requested = False
+        self._detached_strix_started = False
         self._steering_hints: list[str] = []
         if self.additional_context:
             self._steering_hints.append(f"Operator additional context: {self.additional_context[:1500]}")
@@ -1283,6 +1285,14 @@ class MissionOrchestrator:
             attempts = int(hyp["attempts"]) + 1
             proven = eval_rep.outcome_class in (OutcomeClass.PROOF_A, OutcomeClass.PROOF_B)
             self.iterations_counted += 1
+            if action.tool in ("strixctl", "strix") and isinstance(result.signals, dict):
+                if result.signals.get("strix_started") or result.signals.get("strix_already_running"):
+                    self._detached_strix_started = True
+                elif (
+                    result.signals.get("strix_status") in ("completed", "failed", "timeout", "stopped", "no_run")
+                    and result.signals.get("strix_collected") is not None
+                ):
+                    self._detached_strix_started = False
             self._layer_dup_streak[str(hyp.get("layer") or "")] = 0
             self.coverage.register_try(
                 self.mission_id,
@@ -1499,6 +1509,9 @@ class MissionOrchestrator:
                 )
                 break
 
+        # Drain any detached Strix scan started during this mission before reporting
+        await self._drain_detached_strix()
+
         # REPORTING & CROSS-MISSION PLAYBOOK PROMOTION
         self.status = MissionStatus.REPORTING
         self.store.update_mission(self.mission_id, status=self.status.value)
@@ -1569,3 +1582,101 @@ class MissionOrchestrator:
                 for r in self.bounty_reports_created
             ],
         }
+
+    async def _run_strixctl_once(self, subcommand: str) -> Any:
+        """Invoke strixctl directly (bypassing DuplicateGuard) for lifecycle drain/collect/stop."""
+        adapter = self.adapters.get("strixctl")
+        cmd, env = adapter.build_command(
+            self.target,
+            [subcommand],
+            tools_root=self.config.paths.resolve_tools_root(),
+        )
+        t0 = time.monotonic()
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        try:
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=30.0)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.communicate()
+            return None
+        elapsed = time.monotonic() - t0
+        return adapter.parse_output(
+            target=self.target,
+            args=[subcommand],
+            stdout=stdout_b.decode("utf-8", errors="replace"),
+            stderr=stderr_b.decode("utf-8", errors="replace"),
+            exit_code=int(proc.returncode or 0),
+            duration_s=elapsed,
+        )
+
+    async def _drain_detached_strix(self) -> None:
+        """Poll a detached Strix run briefly before REPORTING, collect verified PoCs, and clean up."""
+        if not self._detached_strix_started or self._stop_requested:
+            return
+        try:
+            drain_cap_s = max(0, int(os.environ.get("BH_STRIX_DRAIN_CAP_S", "300")))
+        except ValueError:
+            drain_cap_s = 300
+        if self.max_hours and self.started_monotonic:
+            remaining = max(0.0, self.max_hours * 3600.0 - (time.monotonic() - self.started_monotonic))
+            drain_cap_s = min(drain_cap_s, int(remaining))
+
+        deadline = time.monotonic() + drain_cap_s
+        last_status = "running"
+        try:
+            while True:
+                st_res = await self._run_strixctl_once("status")
+                if st_res is None:
+                    break
+                last_status = str((st_res.signals or {}).get("strix_status") or "")
+                if last_status != "running" or time.monotonic() >= deadline or self._stop_requested:
+                    break
+                await self._set_activity(
+                    "EVALUATING",
+                    f"Waiting for detached Strix scan to finish before reporting ({int(deadline - time.monotonic())}s cap left)...",
+                    tool="strixctl",
+                )
+                await asyncio.sleep(min(15.0, max(1.0, deadline - time.monotonic())))
+
+            col_res = await self._run_strixctl_once("collect")
+            if col_res is not None:
+                verified = self.verifier.verify_result(col_res)
+                existing_keys = {
+                    (str(f.get("title", "")).lower(), str(f.get("affected_asset", "")).lower())
+                    for f in self.store.list_findings(self.mission_id)
+                }
+                for vf in verified:
+                    key = (vf.title.lower(), vf.affected_asset.lower())
+                    if key in existing_keys:
+                        continue
+                    existing_keys.add(key)
+                    self.store.add_finding(
+                        self.mission_id,
+                        hypothesis_id=None,
+                        try_id=None,
+                        tier=vf.tier.value,
+                        severity=vf.severity.value,
+                        title=vf.title,
+                        cve_cwe=vf.cve_cwe,
+                        affected_asset=vf.affected_asset,
+                        verifier_type=vf.verifier_type,
+                        proof_summary=vf.proof_summary,
+                        evidence_paths=list(vf.evidence_paths),
+                        root_cause=vf.root_cause,
+                        recommended_action=vf.recommended_action,
+                    )
+                    msg = f"Verified {vf.tier.value} [{vf.severity.value}] {vf.title} on {vf.affected_asset} ({vf.verifier_type})"
+                    self.store.add_chat_message(self.mission_id, "agent", msg, {"finding": vf.model_dump()})
+                    await self._emit_ui("finding_verified", vf.model_dump())
+
+            if last_status == "running":
+                await self._run_strixctl_once("stop")
+        except Exception:
+            pass
+        finally:
+            self._detached_strix_started = False
