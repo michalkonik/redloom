@@ -62,8 +62,10 @@ Flags: `--suite quick|full`, `--dry-run`, `--max-steps N`, `--max-hours H`,
 
 - An oracle is a true positive when a verified finding carries endpoint
   evidence (every normalized path segment of the oracle `endpoint_pattern`
-  appears in the finding) and/or vulnerability-class evidence (class token in
-  the finding text, or the verifier type belongs to the class's evidence map).
+  appears as a whole word in the finding) and/or vulnerability-class evidence
+  (class token in the finding text, or the verifier type belongs to the
+  class's evidence map). Verifiers with no class evidence map (e.g.
+  `strix_poc_validated`) can only match through endpoint/text evidence.
 - One oracle counts at most once; one finding supports at most one oracle
   (greedy best-pair assignment).
 - `fp_count` = verified TIER_A findings matching no oracle (target: 0).
@@ -73,7 +75,8 @@ Flags: `--suite quick|full`, `--dry-run`, `--max-steps N`, `--max-hours H`,
 **Scoreboard schema** (`benchmarks/scoreboard.tsv`, one row per target run,
 `schema_version` 1): `schema_version, timestamp (UTC ISO), git_commit,
 target_id, suite, agent_version, tp_verified, fp_count, capture_rate_pct,
-ttfb_sec, duration_sec, status` where status is `OK`, `SKIPPED`, or
+ttfb_sec, duration_sec, status` where status is `OK`, `STOPPED` (mission hit a
+step/time budget, so its capture rate is a lower bound), `SKIPPED`, or
 `ERROR[:ExcName]`. Rows are append-only; compare runs by `git_commit` +
 `timestamp`.
 

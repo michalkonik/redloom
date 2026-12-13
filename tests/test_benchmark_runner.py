@@ -113,6 +113,29 @@ class TestScoreFindings:
         assert score_findings([], []).tp_verified == 0
         assert score_findings([], [_oracle("O1", "xss")]).capture_rate_pct == 0.0
 
+    def test_stored_tier_enum_value_counts_as_verified(self) -> None:
+        # MissionStore rows store FindingTier.TIER_A.value == "TIER_A", not "A".
+        oracles = [_oracle("O1", "idor", "/workshop/api/mechanic/service_requests")]
+        score = score_findings([_finding("IDOR on mechanic service requests", tier="TIER_A")], oracles)
+        assert score.tp_verified == 1
+        assert score.fp_count == 0
+
+    def test_endpoint_token_requires_word_boundary(self) -> None:
+        oracles = [_oracle("O1", "idor", "/orders")]
+        score = score_findings(
+            [
+                _finding(
+                    "Auth issue",
+                    verifier="http_auth_bypass_diff",
+                    asset="http://127.0.0.1:18888/recorders",
+                    proof="token mismatch",
+                )
+            ],
+            oracles,
+        )
+        assert score.tp_verified == 0
+        assert score.fp_count == 1
+
 
 class TestScoreboard:
     def test_roundtrip_and_header(self, tmp_path: Path) -> None:
@@ -128,6 +151,19 @@ class TestScoreboard:
         assert rows[0]["ttfb_sec"] == "42.5"
         with path.open(encoding="utf-8") as fh:
             assert next(csv.reader(fh, delimiter="\t")) == list(SCOREBOARD_COLUMNS)
+
+    def test_format_row_sanitizes_tsv_separators(self) -> None:
+        row = format_row(target_id="T\t1\r\n", suite="quick", status="OK")
+        assert row["target_id"] == "T 1 "
+        assert all("\t" not in v and "\n" not in v and "\r" not in v for v in row.values())
+
+    def test_rows_use_lf_line_terminator(self, tmp_path: Path) -> None:
+        path = tmp_path / "sb2.tsv"
+        append_rows(path, [format_row(target_id="T1", suite="quick", status="OK")])
+        append_rows(path, [format_row(target_id="T2", suite="quick", status="OK")])
+        data = path.read_bytes()
+        assert b"\r" not in data
+        assert data.count(b"\n") == 3  # header + two rows
 
     def test_ensure_idempotent(self, tmp_path: Path) -> None:
         path = tmp_path / "sb.tsv"
@@ -195,6 +231,19 @@ class TestRunner:
         runner = _runner(tmp_path, _target(), stub)
         rows = asyncio.run(runner.run_suite(BenchRunOptions(suite="quick")))
         assert rows[0]["status"].startswith("ERROR")
+
+    def test_stopped_or_paused_mission_records_stopped(self, tmp_path: Path) -> None:
+        for mission_status in ("stopped", "STOPPED_MAX_STEPS", "paused_budget", "PAUSED_HOURS"):
+            stub = _StubOrchestrator([], status=mission_status)
+            runner = _runner(tmp_path, _target(), stub)
+            rows = asyncio.run(runner.run_suite(BenchRunOptions(suite="quick")))
+            assert rows[0]["status"] == "STOPPED", mission_status
+
+    def test_completed_mission_records_ok(self, tmp_path: Path) -> None:
+        stub = _StubOrchestrator([], status="COMPLETE")
+        runner = _runner(tmp_path, _target(), stub)
+        rows = asyncio.run(runner.run_suite(BenchRunOptions(suite="quick")))
+        assert rows[0]["status"] == "OK"
 
     def test_stub_receives_autonomous_mode_and_allowlist(self, tmp_path: Path) -> None:
         captured: dict = {}

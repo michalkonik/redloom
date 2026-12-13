@@ -40,6 +40,7 @@ from harness.core.benchmark_catalog import (
     load_benchmark_catalog,
 )
 from harness.core.verifiers import DeterministicVerifier
+from harness.models import FindingTier
 
 DEFAULT_SCOREBOARD_PATH = REPO_ROOT / "benchmarks" / "scoreboard.tsv"
 SCOREBOARD_SCHEMA_VERSION = 1
@@ -59,7 +60,9 @@ SCOREBOARD_COLUMNS: tuple[str, ...] = (
 )
 
 HEALTH_CHECK_TIMEOUT_SEC = 5.0
-VERIFIED_TIER = "A"
+# MissionStore rows carry FindingTier.TIER_A.value ("TIER_A"); accept the
+# historical short form "A" too so hand-built fixtures keep working.
+VERIFIED_TIER_VALUES = frozenset({FindingTier.TIER_A.value, "A"})
 
 # Maps harness verifier types to the vulnerability classes they can evidence.
 # Used as a secondary signal when an oracle's endpoint_pattern is generic.
@@ -98,12 +101,12 @@ def _norm(text: str) -> str:
 
 
 def _endpoint_hit(endpoint_pattern: str, haystack: str) -> bool:
-    """True iff every normalized path segment of the oracle pattern appears in the finding text."""
+    """True iff every normalized path segment of the oracle pattern appears as a whole word."""
     pattern = _norm(endpoint_pattern.replace("/", " ").replace("{", " ").replace("}", " "))
     tokens = [t for t in pattern.split() if len(t) >= 3]
     if not tokens:
         return False
-    return all(token in haystack for token in tokens)
+    return all(re.search(rf"\b{re.escape(t)}\b", haystack) for t in tokens)
 
 
 def _finding_haystack(finding: Mapping[str, Any]) -> str:
@@ -121,7 +124,22 @@ def _finding_haystack(finding: Mapping[str, Any]) -> str:
 def _is_verified_tier_a(finding: Mapping[str, Any]) -> bool:
     tier = str(finding.get("tier", "")).strip().upper()
     verifier = str(finding.get("verifier_type", ""))
-    return tier.startswith(VERIFIED_TIER) and verifier in DeterministicVerifier.TIER_A_VERIFIERS
+    return tier in VERIFIED_TIER_VALUES and verifier in DeterministicVerifier.TIER_A_VERIFIERS
+
+
+def _mission_status_label(raw_status: Any) -> str:
+    """Map orchestrator mission status to a scoreboard status.
+
+    COMPLETE -> OK; FAILED/ERROR -> ERROR; STOPPED/PAUSED_* -> STOPPED (run was
+    cut short by limits, so its capture rate is a lower bound, not comparable
+    with a completed run); unknown/missing -> OK.
+    """
+    value = str(raw_status or "").strip().upper()
+    if value in {"FAILED", "ERROR"}:
+        return "ERROR"
+    if value.startswith("STOPPED") or value.startswith("PAUSED"):
+        return "STOPPED"
+    return "OK"
 
 
 def _score_pair(finding: Mapping[str, Any], haystack: str, oracle: BenchmarkOracle) -> tuple[int, list[str]]:
@@ -262,7 +280,7 @@ def format_row(
     git: str | None = None,
     agent_version: str = HARNESS_VERSION,
 ) -> dict[str, str]:
-    return {
+    row = {
         "schema_version": str(SCOREBOARD_SCHEMA_VERSION),
         "timestamp": timestamp or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "git_commit": git or git_commit(),
@@ -276,6 +294,8 @@ def format_row(
         "duration_sec": f"{duration_sec:.1f}" if duration_sec is not None else "",
         "status": status,
     }
+    # Keep the 12-column TSV contract intact for naive consumers (cut/awk).
+    return {k: re.sub(r"[\t\r\n]+", " ", v) for k, v in row.items()}
 
 
 def ensure_scoreboard(path: Path) -> None:
@@ -283,13 +303,15 @@ def ensure_scoreboard(path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if not path.exists() or path.stat().st_size == 0:
         with path.open("w", newline="", encoding="utf-8") as fh:
-            csv.writer(fh, delimiter="\t").writerow(SCOREBOARD_COLUMNS)
+            csv.writer(fh, delimiter="\t", lineterminator="\n").writerow(SCOREBOARD_COLUMNS)
 
 
 def append_rows(path: Path, rows: Sequence[Mapping[str, str]]) -> None:
     ensure_scoreboard(path)
     with Path(path).open("a", newline="", encoding="utf-8") as fh:
-        writer = csv.DictWriter(fh, fieldnames=SCOREBOARD_COLUMNS, delimiter="\t", extrasaction="ignore")
+        writer = csv.DictWriter(
+            fh, fieldnames=SCOREBOARD_COLUMNS, delimiter="\t", extrasaction="ignore", lineterminator="\n"
+        )
         for row in rows:
             writer.writerow(dict(row))
 
@@ -406,7 +428,7 @@ class BenchmarkRunner:
         ttfb = first_finding_at
         if ttfb is None and score.tp_verified and findings:
             ttfb = duration  # conservative fallback: unknown first-hit time
-        status = "OK" if str(result.get("status", "")).lower() not in {"failed", "error"} else "ERROR"
+        status = _mission_status_label(result.get("status", ""))
         return format_row(
             target_id=target.id,
             suite=options.suite,
