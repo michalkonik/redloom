@@ -690,10 +690,16 @@ async function sendPromptOrSteer() {
         attachments: attachmentsToSend,
       }),
     });
-    const data = await resp.json();
+    const rawBody = await resp.text();
+    let data = {};
+    try {
+      data = rawBody ? JSON.parse(rawBody) : {};
+    } catch (_parseErr) {
+      data = { detail: rawBody ? rawBody.slice(0, 300) : `HTTP ${resp.status}` };
+    }
     if (!resp.ok) {
       appendChat("error", "Request failed: " + (data.detail || resp.status));
-      updateActivityBar({ phase: "FAILED", status: "FAILED", detail: data.detail || "Chat request failed" });
+      updateActivityBar({ phase: "FAILED", status: "FAILED", detail: data.detail || `HTTP ${resp.status}` });
       return;
     }
 
