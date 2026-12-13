@@ -23,7 +23,7 @@ from harness.models import ResourceState, utc_now_iso
 
 
 HEAVY_SUBHARNESS_TOOLS: frozenset[str] = frozenset(
-    {"strix", "strixctl", "shannon", "hashcat", "emba", "john", "nuclei_full"}
+    {"strix", "strixctl", "shannon", "shannonctl", "hashcat", "emba", "john", "nuclei_full"}
 )
 
 

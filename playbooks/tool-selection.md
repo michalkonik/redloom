@@ -17,8 +17,14 @@ Use your own judgment to pick the **single highest-ROI tool, arguments, and targ
      - Code, dependency & secret auditing (when local paths/repos are in scope): `semgrep`, `gitleaks`, `trivy`
 3. **Stage 3 — Secondary Autonomous Harnesses (High-Leverage Deep Dives):**
    - Secondary harnesses (`strix`, `shannon`, `stride_gpt`, `vulnhuntr`, `hexstrike_mcp`, `promptfoo`, `garak`) consume more time and host RAM.
-   - Deploy them **strategically, not blindly**: wait until fast probes uncover a concrete lead (an interesting API surface, auth boundary, complex endpoint, or stalled high-value area), then direct the secondary harness at that exact lead.
-   - For detached `strix` runs: `start` once on a focused lead, poll `status` on later waves, and `collect` verified results once complete.
+   - Deploy them **strategically, not blindly**: wait until fast probes uncover a concrete lead (an interesting API surface, auth boundary, complex endpoint, cloned OSS repo, unpacked sourcemaps, or stalled high-value area), then direct the secondary harness at that exact lead.
+   - **Black-Box vs. White-Box Selection:**
+     - Choose **`strix` (`strixctl`)** when testing a **black-box** live web/API target with no local source tree (browser + proxy sandbox).
+     - Choose **`shannon` (`shannonctl`)** when you have **both** a live authorized target URL **and** local source code (`--repo-path <dir>` — e.g., cloned OSS repository, self-hosted component, or unpacked frontend `.js.map` sourcemap tree). Shannon traces code sinks across Injection, XSS, Authentication, Authorization, and SSRF and verifies exploits live.
+   - **Detached Lifecycle (`strixctl` / `shannonctl`):** `start` once on a focused lead, poll `status` on later waves, and `collect` results once complete (or `stop` cleanly if pivoting).
+   - **Interpret — Never Rubber-Stamp — Sub-Harness Results:**
+     - Deterministic Tier A findings (`strix_poc_validated`, `shannon_exploit_verified`) are automatically verified, but **non-exploited, partial, or constraint-blocked leads** (`signals.shannon_analysis_leads`, `signals.shannon_executive_summary`, `signals.strix_raw_sample`) are equally valuable.
+     - Use your own judgment to interpret *why* a sub-harness stopped short (e.g., missing second account for BOLA, auth wall, WAF/rate limit, or sink reachable only via a different route) and decide whether to chain a targeted tool (`auth_fuzz`, `sqlmap`, `http_probe`, `nuclei`), adjust scope/auth config, or pivot to a higher-ROI surface.
 
 ## Efficiency, Parallel LLM Capacity & Quality-Over-Quantity Rules
 - **128 GB RAM / Dual Qwen3.8 Parallel Pool:** This host runs two flagship `qwen3.8-flash-next-uncensored` instances in parallel (`qwen3.8-flash-next-uncensored` on GPU 0+1 for the primary orchestrator & utility tasks, and `qwen3.8-flash-next-uncensored-2` on GPU 2+3 for secondary harnesses like `strix`, `shannon`, `stride_gpt`, `vulnhuntr`), with 2 concurrent slots each (3–4 parallel agents total). `qwen3.8` is always prioritized over `gemma`.

@@ -55,18 +55,28 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
     },
     {
         "tool": "shannon",
+        "aliases": ["shannonctl"],
         "kind": "ai_harness",
         "is_ai_harness": True,
-        "specialization": "Autonomous Dynamic Application Security Testing (DAST) & Source-Informed Verification",
+        "specialization": "White-Box Source-to-Live-Exploit Verification ('No Exploit, No Report' Temporal/Docker Sub-Harness)",
         "category": "Complex AI Sub-Harnesses",
         "description": (
-            "AI-driven DAST sub-harness specializing in dynamic runtime testing of web applications "
-            "and APIs, combining endpoint analysis with automated validation loops."
+            "External white-box AI pentesting harness (KeygraphHQ Shannon) orchestrated via `shannonctl` "
+            "(start/status/collect/stop) and routed to local llama-swap. Analyzes cloned OSS repos or "
+            "unpacked frontend sourcemap trees, maps sinks across Injection, XSS, Auth, AuthZ, and SSRF, "
+            "executes live exploits to prove impact, and returns both verified PoCs and partial/blocked "
+            "source leads for orchestrator interpretation."
         ),
         "risk_level": "INTRUSIVE",
         "always_builtin": False,
         "src_dir": "src/shannon",
-        "attack_types": ["multi_agent_deep_assessment", "web_crawling_recon", "auth_bola_idor"],
+        "attack_types": [
+            "multi_agent_deep_assessment",
+            "auth_bola_idor",
+            "xss_assessment",
+            "sqli_assessment",
+            "sast_secrets_supply_chain",
+        ],
     },
     {
         "tool": "stride_gpt",

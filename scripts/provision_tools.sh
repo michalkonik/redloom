@@ -121,6 +121,18 @@ step_git_and_binary_tools() {
   clone_repo_tool routersploit "https://github.com/threat9/routersploit.git"
   clone_repo_tool stride-gpt   "https://github.com/mrwadams/stride-gpt.git"
   clone_repo_tool shannon      "https://github.com/KeygraphHQ/shannon.git"
+  if [ -d "$TOOLS/src/shannon" ] && [ ! -f "$TOOLS/src/shannon/apps/cli/dist/index.mjs" ]; then
+    if command -v node >/dev/null 2>&1; then
+      note "building shannon CLI in $TOOLS/src/shannon"
+      (
+        cd "$TOOLS/src/shannon" && \
+        if command -v pnpm >/dev/null 2>&1; then PNPM="pnpm"; else PNPM="npx --yes pnpm@10.33.0"; fi && \
+        $PNPM install --frozen-lockfile && $PNPM build
+      ) >>"$LOG" 2>&1 && note "built shannon CLI" || note "WARN: shannon CLI build failed"
+    else
+      note "WARN: node not found; skipping shannon CLI build"
+    fi
+  fi
   clone_repo_tool hexstrike-ai "https://github.com/0x4m4/hexstrike-ai.git"
   clone_repo_tool pskracker    "https://github.com/soxrok2212/PSKracker.git"
 
