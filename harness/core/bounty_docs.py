@@ -817,6 +817,113 @@ class BountyProgramLibrary:
             return None
         return self.get_bounty(str(raw.get("bounty_id") or raw.get("slug") or ""))
 
+    def find_bounty_in_text(self, text: str) -> dict[str, Any] | None:
+        """Intelligently resolve a vault bounty brief mentioned anywhere in natural-language text.
+
+        Matches (in priority order):
+          1. Explicit Bounty ID (`BP-XXXX` or `BP-XXXX-slug` / `BP-XXXX-slug.md`)
+          2. Exact `file_stem` or `slug` (e.g. `dashboard-itc`, `bug-bounty-cert-polska`)
+          3. Program name, organization, or in-scope asset/hostname mentioned in text
+        """
+        raw_text = (text or "").strip()
+        if not raw_text:
+            return None
+
+        # 1. Explicit BP-XXXX ID anywhere in the text
+        bp_m = BOUNTY_ID_RE.search(raw_text)
+        if bp_m:
+            doc = self.get_bounty(bp_m.group(1))
+            if doc is not None:
+                return doc
+
+        low = raw_text.lower()
+        # Strip punctuation to match tokens cleanly
+        norm_words = re.sub(r"[^a-z0-9._-]+", " ", low)
+
+        best_score = 0
+        best_id = ""
+        for meta_path in sorted(self.dir.glob("*.meta.json")):
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if not isinstance(meta, dict):
+                    continue
+            except Exception:
+                continue
+            bid = str(meta.get("bounty_id") or meta.get("slug") or "").strip()
+            if not bid:
+                continue
+            score = 0
+            file_stem = str(meta.get("file_stem") or meta_path.stem.replace(".meta", "")).lower()
+            slug = str(meta.get("slug") or "").lower()
+            prog = str(meta.get("program_name") or "").lower()
+            org = str(meta.get("organization") or "").lower()
+            source_url = str(meta.get("source_url") or "").lower()
+
+            if file_stem and len(file_stem) >= 4 and file_stem in low:
+                score = max(score, 100)
+            if slug and len(slug) >= 4 and slug in low:
+                score = max(score, 95)
+            # Match slug without dashes or individual distinctive slug tokens (len >= 5)
+            if prog and len(prog) >= 4 and prog in low:
+                score = max(score, 90)
+            if org and len(org) >= 4 and org in low:
+                score = max(score, 80)
+
+            # Check source_url & in_scope_targets hosts/domains
+            assets_to_check: list[str] = [source_url] if source_url else []
+            for item in meta.get("in_scope_targets") or []:
+                if isinstance(item, dict) and item.get("asset"):
+                    assets_to_check.append(str(item["asset"]).lower())
+            for asset in assets_to_check:
+                host = (urlparse(asset).hostname or asset).lower().lstrip("*.")
+                if host and len(host) >= 5 and host in low:
+                    score = max(score, 92)
+                # Match main domain label (e.g. "intothecryptoverse" from "app.intothecryptoverse.com")
+                parts = [p for p in host.split(".") if p and p not in ("www", "app", "api", "com", "net", "org", "io", "pl", "eu", "dev")]
+                for part in parts:
+                    if len(part) >= 5 and part in norm_words:
+                        score = max(score, 75)
+
+            if score > best_score:
+                best_score = score
+                best_id = bid
+
+        if best_id and best_score >= 75:
+            return self.get_bounty(best_id)
+        return None
+
+    def get_vault_bounty_index(self) -> list[dict[str, Any]]:
+        """Compact index of all stored bounty briefs for LLM chat routing and operator Q&A."""
+        items: list[dict[str, Any]] = []
+        for meta_path in sorted(self.dir.glob("*.meta.json")):
+            try:
+                meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                if not isinstance(meta, dict):
+                    continue
+            except Exception:
+                continue
+            in_scope_assets = [
+                str(x.get("asset", "")).strip()
+                for x in (meta.get("in_scope_targets") or [])
+                if isinstance(x, dict) and str(x.get("asset", "")).strip()
+            ]
+            items.append(
+                {
+                    "bounty_id": str(meta.get("bounty_id") or "").upper(),
+                    "file_stem": str(meta.get("file_stem") or meta_path.stem.replace(".meta", "")),
+                    "slug": str(meta.get("slug") or ""),
+                    "program_name": str(meta.get("program_name") or ""),
+                    "organization": str(meta.get("organization") or ""),
+                    "primary_target": in_scope_assets[0] if in_scope_assets else str(meta.get("source_url") or ""),
+                    "in_scope_targets": in_scope_assets[:5],
+                    "operator_objective": str(meta.get("operator_objective") or "")[:240],
+                    "reward_summary": str(meta.get("reward_summary") or "")[:120],
+                    "recommended_offensive_mode": str(meta.get("recommended_offensive_mode") or ""),
+                    "test_accounts_count": len(meta.get("test_accounts") or []),
+                }
+            )
+        return items
+
     def list_bounties(self) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
         for meta_path in sorted(self.dir.glob("*.meta.json")):

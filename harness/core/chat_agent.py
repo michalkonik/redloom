@@ -147,9 +147,78 @@ DEEP_INVESTIGATION_HINTS = (
     "leave no stone",
 )
 
+BOUNTY_PURSUIT_HINTS = (
+    "earn",
+    "win ",
+    "pursue",
+    "hunt",
+    "bounty reward",
+    "get the reward",
+    "get reward",
+    "claim",
+    "hack",
+    "exploit",
+    "attack",
+    "pen-test",
+    "pentest",
+    "assess",
+    "audit",
+    "start ",
+    "run ",
+    "launch",
+    "go after",
+    "find a way",
+    "change the tier",
+    "escalate",
+    "test ",
+)
+
+BOUNTY_INSPECT_HINTS = (
+    "what bounties",
+    "list bounties",
+    "show bounties",
+    "which bounties",
+    "what programs",
+    "list programs",
+    "summarize",
+    "summary of",
+    "show me",
+    "read ",
+    "what is in",
+    "what's in",
+    "rules for",
+    "scope of",
+    "guardrails for",
+    "accounts for",
+    "tell me about",
+    "describe ",
+)
+
 HTTP_PORTS = {80, 443, 8000, 8008, 8080, 8081, 8443, 8888, 3000, 5000, 9000, 9443}
 TLS_PORTS = {443, 8443, 9443}
 SMB_PORTS = {139, 445}
+
+INTENT_ROUTING_SCHEMA: dict[str, Any] = {
+    "title": "OperatorChatIntent",
+    "type": "object",
+    "required": ["intent", "reason"],
+    "properties": {
+        "intent": {
+            "type": "string",
+            "enum": [
+                "start_bounty_mission",
+                "inspect_bounty",
+                "investigate",
+                "discovery",
+                "steer_mission",
+                "question",
+            ],
+        },
+        "bounty_id": {"type": "string"},
+        "target": {"type": "string"},
+        "reason": {"type": "string"},
+    },
+}
 
 AGENT_ACTION_SCHEMA: dict[str, Any] = {
     "title": "AgentStep",
@@ -426,6 +495,24 @@ class OperatorChatAgent:
             "active_mission": active_mission,
             "last_detected_target": self.last_detected_target,
             "last_discovered_devices": self.last_discovered_devices[:20],
+            "vault_bounties": (
+                self.bounty_library.get_vault_bounty_index()
+                if self.bounty_library is not None
+                else []
+            ),
+            "vault_profiles": (
+                [
+                    {
+                        "profile_id": p.get("profile_id", ""),
+                        "bounty_id": p.get("bounty_id", ""),
+                        "target": p.get("target", ""),
+                        "last_updated": p.get("last_updated", ""),
+                    }
+                    for p in self.profile_library.list_profiles()[:15]
+                ]
+                if self.profile_library is not None
+                else []
+            ),
         }
 
     def _build_tool_catalog(self, installed_set: set[str]) -> list[dict[str, Any]]:
@@ -638,6 +725,243 @@ class OperatorChatAgent:
             or any(h in low for h in DEEP_INVESTIGATION_HINTS)
         )
 
+    @staticmethod
+    def _extract_targets_from_bounty_doc(
+        bdoc: dict[str, Any],
+    ) -> tuple[str, list[str], list[str]]:
+        """Extract (primary_target, urls, hosts) from a vault bounty document."""
+        b_urls: list[str] = []
+        b_hosts: list[str] = []
+        for item in bdoc.get("in_scope_targets") or []:
+            asset = ""
+            if isinstance(item, dict):
+                asset = str(item.get("asset") or "").strip()
+            elif isinstance(item, str):
+                asset = item.strip()
+            if not asset:
+                continue
+            if asset.startswith(("http://", "https://")):
+                if asset not in b_urls:
+                    b_urls.append(asset)
+            elif asset not in b_hosts:
+                b_hosts.append(asset)
+        if not b_urls and not b_hosts:
+            src = str(bdoc.get("source_url") or "").strip()
+            if src.startswith(("http://", "https://")):
+                b_urls.append(src)
+            elif src:
+                b_hosts.append(src)
+        primary = b_urls[0] if b_urls else (b_hosts[0] if b_hosts else "")
+        return primary, b_urls, b_hosts
+
+    async def _classify_operator_intent(
+        self,
+        *,
+        message: str,
+        resolved_bounty_doc: dict[str, Any] | None,
+        target: str,
+        has_active: bool,
+        has_md_attachment: bool,
+    ) -> dict[str, Any]:
+        """Smart operator intent classifier combining fast deterministic rules with local LLM reasoning.
+
+        Consults `playbooks/chat-routing.md` and the live vault bounty/profile index so natural-language
+        requests like "Earn the bounty reward described here: BP-0004-dashboard-itc" or
+        "Let's pursue the intothecryptoverse bounty" smoothly resolve the vault brief and launch
+        the full structured bounty mission.
+        """
+        low = message.strip().lower()
+
+        # 1. Unmistakable deterministic fast-paths (zero extra LLM latency)
+        if target and (self._wants_full_mission(message) or (has_md_attachment and not has_active)):
+            return {
+                "intent": "start_bounty_mission",
+                "bounty_id": str((resolved_bounty_doc or {}).get("bounty_id") or ""),
+                "target": target,
+                "reason": "Explicit mission command or attached Markdown brief with target.",
+            }
+
+        if resolved_bounty_doc is not None:
+            is_inspect = any(h in low for h in BOUNTY_INSPECT_HINTS)
+            is_pursuit = any(h in low for h in BOUNTY_PURSUIT_HINTS)
+            if is_pursuit and not (is_inspect and not any(w in low for w in ("earn", "win ", "pursue", "hunt", "pentest", "pen-test", "hack", "exploit", "start ", "run ", "launch", "go after"))):
+                return {
+                    "intent": "start_bounty_mission",
+                    "bounty_id": str(resolved_bounty_doc.get("bounty_id") or ""),
+                    "target": target,
+                    "reason": "Operator requested pursuing/testing a resolved vault bounty program.",
+                }
+            if is_inspect and not is_pursuit:
+                return {
+                    "intent": "inspect_bounty",
+                    "bounty_id": str(resolved_bounty_doc.get("bounty_id") or ""),
+                    "target": target,
+                    "reason": "Operator asked to inspect/summarize a resolved vault bounty program.",
+                }
+
+        # Check explicit "list bounties" requests even without a specific bounty ID
+        if any(h in low for h in ("what bounties", "list bounties", "show bounties", "which bounties", "what programs", "list programs")):
+            return {
+                "intent": "inspect_bounty",
+                "bounty_id": "",
+                "target": "",
+                "reason": "Operator asked to list stored bounty programs in the vault.",
+            }
+
+        # 2. LLM-powered intent & vault bounty resolution for ambiguous / natural-language requests
+        vault_bounties = (
+            self.bounty_library.get_vault_bounty_index()
+            if self.bounty_library is not None
+            else []
+        )
+        should_ask_llm = bool(
+            vault_bounties
+            and (
+                resolved_bounty_doc is not None
+                or not target
+                or any(k in low for k in ("bounty", "bounties", "reward", "vault", "program", "bp-", "tier", "upgrade", "doc", "brief", "profile"))
+            )
+            and not any(h in low for h in DISCOVERY_HINTS)
+        )
+        if should_ask_llm:
+            routing_playbook = self.brain.get_playbook("chat-routing", max_chars=2400)
+            sys_prompt = (
+                "You are the intent router for Bounties Hunter. Classify the operator's message into one of: "
+                "start_bounty_mission, inspect_bounty, investigate, discovery, steer_mission, question.\n"
+                "If the operator wants to pursue, earn, hunt, test, or exploit a bounty program from the Vault Bounty Index, "
+                "return intent='start_bounty_mission' and set bounty_id to the matching BP-XXXX ID.\n"
+                "If the operator wants to read, summarize, or list bounty documents without running active scans, "
+                "return intent='inspect_bounty' and set bounty_id if a specific program was referenced.\n"
+                "Return strict JSON matching the schema."
+            )
+            if routing_playbook:
+                sys_prompt += f"\n\nPLAYBOOK:\n{routing_playbook}"
+            user_ctx = {
+                "operator_message": message[:1500],
+                "has_active_mission": has_active,
+                "pre_detected_target": target,
+                "pre_matched_bounty_id": str((resolved_bounty_doc or {}).get("bounty_id") or ""),
+                "vault_bounties": vault_bounties[:20],
+            }
+            try:
+                resp = await self.router.chat(
+                    role="orchestrator",
+                    messages=[
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": json.dumps(user_ctx, ensure_ascii=False)},
+                    ],
+                    temperature=0.0,
+                    max_tokens=220,
+                    json_schema=INTENT_ROUTING_SCHEMA,
+                )
+                raw = (resp.content or "").strip()
+                parsed: dict[str, Any] | None = None
+                try:
+                    parsed = json.loads(raw)
+                except Exception:
+                    m = re.search(r"\{.*\}", raw, re.DOTALL)
+                    if m:
+                        try:
+                            parsed = json.loads(m.group(0))
+                        except Exception:
+                            parsed = None
+                if isinstance(parsed, dict) and parsed.get("intent"):
+                    return {
+                        "intent": str(parsed.get("intent")),
+                        "bounty_id": str(parsed.get("bounty_id") or "").strip().upper(),
+                        "target": str(parsed.get("target") or "").strip(),
+                        "reason": str(parsed.get("reason") or ""),
+                    }
+            except Exception:
+                pass
+
+        # 3. Safe deterministic fallback
+        if resolved_bounty_doc is not None and not low.endswith("?"):
+            return {
+                "intent": "start_bounty_mission",
+                "bounty_id": str(resolved_bounty_doc.get("bounty_id") or ""),
+                "target": target,
+                "reason": "Matched vault bounty document with non-question operator instruction.",
+            }
+        return {"intent": "default", "bounty_id": "", "target": target, "reason": ""}
+
+    async def _handle_bounty_inspection(
+        self,
+        *,
+        message: str,
+        bdoc: dict[str, Any] | None,
+    ) -> ChatTurnResult:
+        """Answer operator questions about stored vault bounty documents without launching active scans."""
+        if bdoc is not None:
+            bid = str(bdoc.get("bounty_id") or "").upper()
+            primary, _, _ = self._extract_targets_from_bounty_doc(bdoc)
+            in_scope = [
+                str(x.get("asset", "")).strip()
+                for x in (bdoc.get("in_scope_targets") or [])
+                if isinstance(x, dict) and str(x.get("asset", "")).strip()
+            ]
+            if primary:
+                self.pending_bounty_confirmation = {
+                    "bounty_id": bid,
+                    "slug": bdoc.get("slug", ""),
+                    "file_stem": bdoc.get("file_stem", bdoc.get("slug", "")),
+                    "program_name": bdoc.get("program_name", ""),
+                    "primary_target": primary,
+                    "in_scope_assets": in_scope[:10],
+                    "markdown": str(bdoc.get("markdown") or ""),
+                    "md_filename": f"{bdoc.get('file_stem', bdoc.get('slug', 'bounty'))}.md",
+                }
+            obj = str(bdoc.get("operator_objective") or "").strip()
+            accts = bdoc.get("test_accounts") or []
+            acct_str = ", ".join(
+                f"`{a.get('email') or a.get('username')}` ({a.get('role', 'standard')})"
+                for a in accts
+                if isinstance(a, dict)
+            ) or "None yet"
+            reply = (
+                f"### Vault Bounty Brief: **`{bid}`** — {bdoc.get('program_name')}\n"
+                f"- **File:** `bounties/{bdoc.get('file_stem', bdoc.get('slug'))}.md`\n"
+                f"- **In-Scope Target(s):** {', '.join(f'`{a}`' for a in in_scope[:5]) or f'`{primary}`'}\n"
+                + (f"- **Primary Reward Objective:** {obj}\n" if obj else "")
+                + f"- **Reward Summary:** `{bdoc.get('reward_summary', 'See document')}`\n"
+                f"- **Recommended Offensive Mode:** `{bdoc.get('recommended_offensive_mode', 'posture')}`\n"
+                f"- **Test Accounts ({len(accts)}):** {acct_str}\n"
+                f"- **Qualifying Entries:** {len(bdoc.get('qualifying_findings') or [])} | **Guardrails:** {len(bdoc.get('must_not_do') or [])}\n\n"
+                + (
+                    f"Reply **`yes`** (or say *\"Earn the bounty reward for {bid}\"*) to launch the full structured pen-test on **`{primary}`**."
+                    if primary
+                    else ""
+                )
+            )
+            self.history.append({"role": "assistant", "content": reply})
+            return ChatTurnResult(
+                reply=reply,
+                intent="inspect_bounty",
+                detected_target=primary,
+                metadata={"bounty_id": bid, "slug": bdoc.get("slug", "")},
+            )
+
+        # List all vault bounties
+        index = self.bounty_library.get_vault_bounty_index() if self.bounty_library is not None else []
+        if not index:
+            reply = (
+                "No bounty program documents are stored in the vault yet. "
+                "Use `/create-bounty-document <url>` to document a program."
+            )
+        else:
+            lines = [f"### Stored Bug Bounty Programs in Vault ({len(index)})", ""]
+            for item in index:
+                obj_bit = f" — *{item['operator_objective'][:110]}*" if item.get("operator_objective") else ""
+                lines.append(
+                    f"- **`{item['bounty_id']}`** (`{item['file_stem']}`) — **{item['program_name']}** "
+                    f"| Target: `{item['primary_target'] or 'n/a'}` | Accounts: {item['test_accounts_count']}{obj_bit}"
+                )
+            lines.append("")
+            lines.append("Tell me e.g. *\"Earn the bounty reward described here: BP-0004-dashboard-itc\"* to launch a full mission on any program.")
+            reply = "\n".join(lines)
+        self.history.append({"role": "assistant", "content": reply})
+        return ChatTurnResult(reply=reply, intent="inspect_bounty")
+
     def _build_ephemeral_scope_guard(
         self,
         *,
@@ -656,16 +980,30 @@ class OperatorChatAgent:
             if not item:
                 continue
             if item.startswith(("http://", "https://")):
-                all_urls.append(item)
+                if item not in all_urls:
+                    all_urls.append(item)
             elif "/" in item:
-                all_cidrs.append(item)
-            else:
+                try:
+                    ipaddress.ip_network(item, strict=False)
+                    if item not in all_cidrs:
+                        all_cidrs.append(item)
+                except ValueError:
+                    if item not in all_hosts:
+                        all_hosts.append(item)
+            elif item not in all_hosts:
                 all_hosts.append(item)
         if primary_target:
-            if primary_target.startswith(("http://", "https://")) and primary_target not in all_urls:
-                all_urls.append(primary_target)
-            elif "/" in primary_target and primary_target not in all_cidrs:
-                all_cidrs.append(primary_target)
+            if primary_target.startswith(("http://", "https://")):
+                if primary_target not in all_urls:
+                    all_urls.append(primary_target)
+            elif "/" in primary_target:
+                try:
+                    ipaddress.ip_network(primary_target, strict=False)
+                    if primary_target not in all_cidrs:
+                        all_cidrs.append(primary_target)
+                except ValueError:
+                    if primary_target not in all_hosts:
+                        all_hosts.append(primary_target)
             elif primary_target not in all_hosts:
                 all_hosts.append(primary_target)
 
@@ -1379,14 +1717,6 @@ class OperatorChatAgent:
             if bdoc is not None:
                 resolved_bounty_doc = bdoc
                 resolved_bounty_id = str(bdoc.get("bounty_id") or bid_m.group(1)).upper()
-                if not target:
-                    in_scope = bdoc.get("in_scope_targets") or []
-                    if in_scope and isinstance(in_scope[0], dict) and in_scope[0].get("asset"):
-                        target = str(in_scope[0]["asset"]).strip()
-                        if target.startswith(("http://", "https://")):
-                            urls = [target] + [u for u in urls if u != target]
-                        else:
-                            hosts = [target] + [h for h in hosts if h != target]
         elif resolved_bounty_id and self.bounty_library is not None:
             resolved_bounty_doc = self.bounty_library.get_bounty(resolved_bounty_id)
         elif target and self.bounty_library is not None:
@@ -1394,6 +1724,22 @@ class OperatorChatAgent:
             if auto_b is not None:
                 resolved_bounty_doc = auto_b
                 resolved_bounty_id = str(auto_b.get("bounty_id") or "").upper()
+        if resolved_bounty_doc is None and self.bounty_library is not None and "/create-bounty-document" not in message.lower():
+            fuzzy_b = self.bounty_library.find_bounty_in_text(combined_message)
+            if fuzzy_b is not None:
+                resolved_bounty_doc = fuzzy_b
+                resolved_bounty_id = str(fuzzy_b.get("bounty_id") or "").upper()
+
+        if resolved_bounty_doc is not None:
+            b_primary, b_urls, b_hosts = self._extract_targets_from_bounty_doc(resolved_bounty_doc)
+            if not target and b_primary:
+                target = b_primary
+            for u in b_urls:
+                if u not in urls:
+                    urls.append(u)
+            for h in b_hosts:
+                if h not in hosts:
+                    hosts.append(h)
 
         if target:
             self.last_detected_target = target
@@ -1618,30 +1964,79 @@ class OperatorChatAgent:
                 self.history.append({"role": "assistant", "content": reply})
                 return ChatTurnResult(reply=reply, intent="question")
 
-        # 1. Explicit request OR attached .md bounty/instruction file -> launch full structured MissionOrchestrator
+        # 1. Smart Intent & Vault Bounty Router (LLM + deterministic fast-paths)
         has_md_attachment = any(
             str(a.get("filename") or "").strip().lower().endswith(".md") and str(a.get("content") or "").strip()
             for a in att_list
         )
-        if target and (self._wants_full_mission(combined_message) or (has_md_attachment and not has_active)):
+        route = await self._classify_operator_intent(
+            message=combined_message,
+            resolved_bounty_doc=resolved_bounty_doc,
+            target=target,
+            has_active=has_active,
+            has_md_attachment=has_md_attachment,
+        )
+        routed_intent = str(route.get("intent") or "default")
+        routed_bid = str(route.get("bounty_id") or "").strip().upper()
+        if routed_bid and resolved_bounty_doc is None and self.bounty_library is not None:
+            llm_bdoc = self.bounty_library.get_bounty(routed_bid)
+            if llm_bdoc is not None:
+                resolved_bounty_doc = llm_bdoc
+                resolved_bounty_id = str(llm_bdoc.get("bounty_id") or routed_bid).upper()
+                b_primary, b_urls, b_hosts = self._extract_targets_from_bounty_doc(llm_bdoc)
+                if not target and b_primary:
+                    target = b_primary
+                    self.last_detected_target = target
+                for u in b_urls:
+                    if u not in urls:
+                        urls.append(u)
+                for h in b_hosts:
+                    if h not in hosts:
+                        hosts.append(h)
+
+        if routed_intent == "inspect_bounty":
+            return await self._handle_bounty_inspection(
+                message=message,
+                bdoc=resolved_bounty_doc,
+            )
+
+        if target and (
+            routed_intent == "start_bounty_mission"
+            or self._wants_full_mission(combined_message)
+            or (has_md_attachment and not has_active)
+        ):
             cmd_type = detect_command_type(combined_message)
+            if cmd_type == "custom" and target.startswith(("http://", "https://")):
+                cmd_type = "pen-test-app"
             meta_out: dict[str, Any] = {
                 "command_type": cmd_type,
                 "attachments_count": len(att_list),
                 "bounty_id": resolved_bounty_id,
                 "profile_id": resolved_profile_id,
             }
+            bounty_details = ""
             if resolved_bounty_doc is not None:
+                file_stem = str(resolved_bounty_doc.get("file_stem") or resolved_bounty_doc.get("slug") or "bounty")
                 meta_out["bounty_attachment"] = {
-                    "filename": f"{resolved_bounty_doc.get('file_stem', resolved_bounty_doc.get('slug', 'bounty'))}.md",
+                    "filename": f"{file_stem}.md",
                     "content": str(resolved_bounty_doc.get("markdown", "")),
                     "content_type": "text/markdown",
                 }
+                rec_off = str(resolved_bounty_doc.get("recommended_offensive_mode") or "").strip()
+                if rec_off:
+                    meta_out["recommended_offensive_mode"] = rec_off
+                obj = str(resolved_bounty_doc.get("operator_objective") or "").strip()
+                accts_cnt = len(resolved_bounty_doc.get("test_accounts") or [])
+                bounty_details = (
+                    f"\n- **Vault Brief Loaded:** `bounties/{file_stem}.md` (**`{resolved_bounty_id}`** — {resolved_bounty_doc.get('program_name')})"
+                    + (f"\n- **Primary Objective:** {obj}" if obj else "")
+                    + f"\n- **Test Accounts Loaded:** {accts_cnt} | **In-Scope Assets:** {len(resolved_bounty_doc.get('in_scope_targets') or [])}"
+                )
             id_note = f" (linked to `{resolved_bounty_id}`)" if resolved_bounty_id else ""
             reply = (
-                f"Target detected: `{target}`{id_note} (workflow: `{cmd_type}`). "
-                f"Launching structured mission: Phase 0a Intake → Phase 0b Initial Profiling → "
-                f"Phase 0c Karpathy Iterative Plan Refinement → Execution → Qualifying Bounty Reports (`{autonomy_mode.value}` mode)."
+                f"Target detected: `{target}`{id_note} (workflow: `{cmd_type}`).{bounty_details}\n\n"
+                f"Launching structured mission: **Phase 0a Intake → Phase 0b Initial Profiling → "
+                f"Phase 0c Karpathy Iterative Plan Refinement → Execution → Qualifying Bounty Reports** (`{autonomy_mode.value}` mode)."
             )
             self.history.append({"role": "assistant", "content": reply})
             return ChatTurnResult(
