@@ -18,6 +18,7 @@ from harness.adapters.code_and_host import (
     TrivyAdapter,
 )
 from harness.adapters.network import NetExecAdapter, NmapAdapter, TestSSLAdapter
+from harness.adapters.shannon import ShannonAdapter
 from harness.adapters.strix import StrixCtlAdapter
 from harness.adapters.surface import ApiExhaustionAdapter, DeepProfilerAdapter, SideDoorAdapter, SurfaceIntelAdapter
 from harness.adapters.web import HttpProbeAdapter, NucleiAdapter, ReconWebAdapter, SqlmapAdapter
@@ -68,7 +69,7 @@ class AdapterRegistry:
             DatabaseClientAdapter(),
             WifiAdapter(),
             SocialPostureAdapter(),
-            SubHarnessAdapter("shannon", "shannon", default_risk=RiskLevel.INTRUSIVE),
+            ShannonAdapter(),
             SubHarnessAdapter("stride_gpt", "stride_gpt", default_risk=RiskLevel.PASSIVE),
             SubHarnessAdapter("vulnhuntr", "vulnhuntr", default_risk=RiskLevel.PASSIVE),
             GenericCliAdapter("routersploit", layer="router", default_risk=RiskLevel.INTRUSIVE, requires_kali=True),

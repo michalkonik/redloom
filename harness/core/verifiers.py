@@ -83,6 +83,7 @@ class DeterministicVerifier:
             "mass_assignment_readback",
             "logic_abuse_readback",
             "strix_poc_validated",
+            "shannon_exploit_verified",
         }
     )
 
@@ -230,6 +231,36 @@ class DeterministicVerifier:
                 evidence_sha256=evidence_sha256,
                 root_cause="Validated by Strix multi-agent scan (PoC captured in agent run; see strix_run_id for the full run artifacts).",
                 recommended_action=str(candidate.get("recommended_action", "Reproduce the captured PoC, patch, and add a regression test.")),
+                hypothesis_id=hypothesis_id,
+                try_id=try_id,
+            )
+
+        if vtype == "shannon_exploit_verified":
+            # External Shannon white-box source-to-live-exploit finding: accept only when
+            # Shannon proved exploitation with a concrete live request/PoC, substantive
+            # proof summary, traceable run id, and non-info severity.
+            poc = str(candidate.get("poc_reference") or candidate.get("reproducible_command") or "").strip()
+            run_id = str(candidate.get("shannon_run_id", "")).strip()
+            sev = str(candidate.get("severity", "")).strip().upper()
+            if not poc or len(poc) < 12 or not run_id or len(proof) < 40:
+                return None
+            if sev in ("", "INFO", "INFORMATIONAL"):
+                return None
+            file_path = str(candidate.get("file_path", "")).strip()
+            line = candidate.get("line")
+            sink_note = f" (source sink: {file_path}:{line})" if file_path and line else (f" (source sink: {file_path})" if file_path else "")
+            return VerifiedFinding(
+                tier=FindingTier.TIER_A,
+                severity=_parse_severity(candidate.get("severity", "MEDIUM")),
+                title=title,
+                cve_cwe=str(candidate.get("cve_cwe", "CWE-unknown")),
+                affected_asset=asset,
+                verifier_type=vtype,
+                proof_summary=proof,
+                evidence_paths=evidence_paths,
+                evidence_sha256=evidence_sha256,
+                root_cause=f"Verified by Shannon white-box source-to-live-exploit workflow{sink_note} (shannon_run_id={run_id}).",
+                recommended_action=str(candidate.get("recommended_action", "Patch the vulnerable code sink, reproduce the live PoC, and add a regression test.")),
                 hypothesis_id=hypothesis_id,
                 try_id=try_id,
             )

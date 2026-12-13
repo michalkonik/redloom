@@ -279,6 +279,31 @@ class OnboardingOrchestrator:
                 )
             )
 
+        shannon_entry = next((t for t in diag.tools if t["name"] == "shannon"), None)
+        if shannon_entry and not shannon_entry["installed"]:
+            shannon_src = f"{tools_dir}/src/shannon"
+            shannon_cmd = (
+                f"(test -d {shannon_src}/.git || git clone --depth 1 https://github.com/KeygraphHQ/shannon.git {shannon_src}) && "
+                f"cd {shannon_src} && "
+                f"(command -v pnpm >/dev/null 2>&1 && PNPM=pnpm || PNPM='npx --yes pnpm@10.33.0') && "
+                f"$PNPM install --frozen-lockfile && $PNPM build && ./shannon --help >/dev/null"
+            )
+            if diag.docker_daemon_ready:
+                shannon_cmd += " && ./shannon build && docker pull temporalio/temporal:1.10.1"
+            steps.append(
+                SetupStep(
+                    id="install-shannon-subharness",
+                    title="Build Shannon white-box sub-harness (CLI + Docker/Temporal worker)",
+                    category="git_tools",
+                    command=shannon_cmd,
+                    rationale=(
+                        "Install Node/pnpm dependencies, build Shannon CLI and worker image, and pull Temporal "
+                        "so Shannon can run white-box source-to-live-exploit scans routed to local llama-swap."
+                    ),
+                    optional=True,
+                )
+            )
+
         if diag.docker_daemon_ready and not diag.kali_image_present:
             steps.append(
                 SetupStep(
