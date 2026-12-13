@@ -1,0 +1,351 @@
+# Local Loopback-Only Ground-Truth Benchmark Stack (Phase 0 / TASK-01)
+#
+# SECURITY INVARIANT:
+#   - Every published port MUST bind strictly to 127.0.0.1 (NEVER 0.0.0.0).
+#   - Every service enforces mem_limit and pids_limit so host RAM stays safe
+#     alongside local llama-swap models.
+#   - restart: "no" ensures intentionally vulnerable targets never auto-start
+#     after a host reboot.
+#
+# Lifecycle:
+#   Start quick suite (Juice Shop + crAPI): ./scripts/bench_up.sh quick
+#   Start with crAPI AI chatbot profile:    ./scripts/bench_up.sh quick --with-crapi-ai
+#   Stop & remove volumes:                  ./scripts/bench_down.sh
+
+name: bh-bench
+
+services:
+  # ---------------------------------------------------------------------------
+  # OWASP Juice Shop — Modern Angular SPA + Node/Express REST API
+  # Loopback URL: http://127.0.0.1:18082
+  # ---------------------------------------------------------------------------
+  juice-shop:
+    image: bkimminich/juice-shop:latest
+    container_name: bh-bench-juiceshop
+    ports:
+      - "127.0.0.1:18082:3000"
+    environment:
+      - NODE_ENV=unsafe
+    mem_limit: 768m
+    pids_limit: 192
+    restart: "no"
+    networks:
+      - bench-net
+
+  # ---------------------------------------------------------------------------
+  # OWASP crAPI — Completely Ridiculous API (Microservices + SPA)
+  # Loopback Web URL:     http://127.0.0.1:18888
+  # Loopback Mailhog UI:  http://127.0.0.1:18025
+  # ---------------------------------------------------------------------------
+  postgresdb:
+    image: postgres:14-alpine
+    container_name: bh-bench-crapi-postgres
+    command: ["postgres", "-c", "max_connections=250"]
+    environment:
+      - POSTGRES_USER=admin
+      - POSTGRES_PASSWORD=crapisecretpassword
+      - POSTGRES_DB=crapi
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U admin -d crapi"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+    volumes:
+      - crapi-postgres-data:/var/lib/postgresql/data
+    mem_limit: 256m
+    pids_limit: 128
+    restart: "no"
+    networks:
+      - bench-net
+
+  mongodb:
+    image: mongo:4.4
+    container_name: bh-bench-crapi-mongo
+    environment:
+      - MONGO_INITDB_ROOT_USERNAME=admin
+      - MONGO_INITDB_ROOT_PASSWORD=crapisecretpassword
+    healthcheck:
+      test: ["CMD", "mongo", "mongodb:27017/test", "--quiet", "--eval", "db.runCommand('ping').ok"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 15s
+    volumes:
+      - crapi-mongo-data:/data/db
+    mem_limit: 256m
+    pids_limit: 128
+    restart: "no"
+    networks:
+      - bench-net
+
+  mailhog:
+    user: root
+    image: crapi/mailhog:${CRAPI_VERSION:-latest}
+    container_name: bh-bench-crapi-mailhog
+    environment:
+      - MH_MONGO_URI=admin:crapisecretpassword@mongodb:27017
+      - MH_STORAGE=mongodb
+    ports:
+      - "127.0.0.1:18025:8025"
+    depends_on:
+      mongodb:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "nc", "-z", "localhost", "8025"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+    mem_limit: 128m
+    pids_limit: 64
+    restart: "no"
+    networks:
+      - bench-net
+
+  crapi-identity:
+    image: crapi/crapi-identity:${CRAPI_VERSION:-latest}
+    container_name: bh-bench-crapi-identity
+    volumes:
+      - crapi-keys:/app/keys
+    environment:
+      - LOG_LEVEL=INFO
+      - DB_NAME=crapi
+      - DB_USER=admin
+      - DB_PASSWORD=crapisecretpassword
+      - DB_HOST=postgresdb
+      - DB_PORT=5432
+      - SERVER_PORT=8080
+      - ENABLE_SHELL_INJECTION=false
+      - JWT_SECRET=crapi
+      - MAILHOG_HOST=mailhog
+      - MAILHOG_PORT=1025
+      - MAILHOG_DOMAIN=example.com
+      - SMTP_HOST=smtp.example.com
+      - SMTP_PORT=587
+      - SMTP_EMAIL=user@example.com
+      - SMTP_PASS=xxxxxxxxxxxxxx
+      - SMTP_FROM=no-reply@example.com
+      - SMTP_AUTH=true
+      - SMTP_STARTTLS=true
+      - JWT_EXPIRATION=604800000
+      - ENABLE_LOG4J=false
+      - API_GATEWAY_URL=https://api.mypremiumdealership.com
+      - TLS_ENABLED=false
+      - TLS_KEYSTORE_TYPE=PKCS12
+      - TLS_KEYSTORE=classpath:certs/server.p12
+      - TLS_KEYSTORE_PASSWORD=passw0rd
+      - TLS_KEY_PASSWORD=passw0rd
+      - TLS_KEY_ALIAS=identity
+    depends_on:
+      postgresdb:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+      mailhog:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "/app/health.sh"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+      start_period: 20s
+    mem_limit: 512m
+    pids_limit: 192
+    restart: "no"
+    networks:
+      - bench-net
+
+  crapi-community:
+    image: crapi/crapi-community:${CRAPI_VERSION:-latest}
+    container_name: bh-bench-crapi-community
+    environment:
+      - LOG_LEVEL=INFO
+      - IDENTITY_SERVICE=crapi-identity:8080
+      - DB_NAME=crapi
+      - DB_USER=admin
+      - DB_PASSWORD=crapisecretpassword
+      - DB_HOST=postgresdb
+      - DB_PORT=5432
+      - SERVER_PORT=8087
+      - MONGO_DB_HOST=mongodb
+      - MONGO_DB_PORT=27017
+      - MONGO_DB_USER=admin
+      - MONGO_DB_PASSWORD=crapisecretpassword
+      - MONGO_DB_NAME=crapi
+      - TLS_ENABLED=false
+      - TLS_CERTIFICATE=certs/server.crt
+      - TLS_KEY=certs/server.key
+    depends_on:
+      postgresdb:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+      crapi-identity:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "/app/health.sh"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+    mem_limit: 256m
+    pids_limit: 128
+    restart: "no"
+    networks:
+      - bench-net
+
+  crapi-workshop:
+    image: crapi/crapi-workshop:${CRAPI_VERSION:-latest}
+    container_name: bh-bench-crapi-workshop
+    environment:
+      - LOG_LEVEL=INFO
+      - IDENTITY_SERVICE=crapi-identity:8080
+      - DB_NAME=crapi
+      - DB_USER=admin
+      - DB_PASSWORD=crapisecretpassword
+      - DB_HOST=postgresdb
+      - DB_PORT=5432
+      - SERVER_PORT=8000
+      - MONGO_DB_HOST=mongodb
+      - MONGO_DB_PORT=27017
+      - MONGO_DB_USER=admin
+      - MONGO_DB_PASSWORD=crapisecretpassword
+      - MONGO_DB_NAME=crapi
+      - SECRET_KEY=crapi
+      - API_GATEWAY_URL=https://api.mypremiumdealership.com
+      - TLS_ENABLED=false
+      - TLS_CERTIFICATE=certs/server.crt
+      - TLS_KEY=certs/server.key
+      - FILES_LIMIT=1000
+    depends_on:
+      postgresdb:
+        condition: service_healthy
+      mongodb:
+        condition: service_healthy
+      crapi-identity:
+        condition: service_healthy
+      crapi-community:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "/app/health.sh"]
+      interval: 10s
+      timeout: 10s
+      retries: 20
+    mem_limit: 192m
+    pids_limit: 128
+    restart: "no"
+    networks:
+      - bench-net
+
+  api.mypremiumdealership.com:
+    image: crapi/gateway-service:${CRAPI_VERSION:-latest}
+    container_name: bh-bench-crapi-gateway
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c 'echo -n \"GET / HTTP/1.1\\n\\n\" > /dev/tcp/127.0.0.1/443'"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+      start_period: 10s
+    mem_limit: 64m
+    pids_limit: 64
+    restart: "no"
+    networks:
+      - bench-net
+
+  crapi-web:
+    image: crapi/crapi-web:${CRAPI_VERSION:-latest}
+    container_name: bh-bench-crapi-web
+    ports:
+      - "127.0.0.1:18888:80"
+    environment:
+      - COMMUNITY_SERVICE=crapi-community:8087
+      - IDENTITY_SERVICE=crapi-identity:8080
+      - WORKSHOP_SERVICE=crapi-workshop:8000
+      - CHATBOT_SERVICE=crapi-chatbot:5002
+      - MAILHOG_WEB_SERVICE=mailhog:8025
+      - TLS_ENABLED=false
+    depends_on:
+      crapi-community:
+        condition: service_healthy
+      crapi-identity:
+        condition: service_healthy
+      crapi-workshop:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:80/health || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 15
+    mem_limit: 128m
+    pids_limit: 128
+    restart: "no"
+    networks:
+      - bench-net
+
+  # Optional AI/RAG chatbot microservices (enable via --profile crapi-ai for Phase 6)
+  chromadb:
+    image: chromadb/chroma:latest
+    container_name: bh-bench-crapi-chromadb
+    profiles: ["crapi-ai"]
+    environment:
+      - IS_PERSISTENT=TRUE
+    healthcheck:
+      test: ["CMD", "/bin/bash", "-c", "cat < /dev/null > /dev/tcp/localhost/8000"]
+      interval: 15s
+      timeout: 10s
+      retries: 15
+      start_period: 20s
+    volumes:
+      - crapi-chroma-data:/data
+    mem_limit: 512m
+    pids_limit: 128
+    restart: "no"
+    networks:
+      - bench-net
+
+  crapi-chatbot:
+    image: crapi/crapi-chatbot:${CRAPI_VERSION:-latest}
+    container_name: bh-bench-crapi-chatbot
+    profiles: ["crapi-ai"]
+    environment:
+      - TLS_ENABLED=false
+      - SERVER_PORT=5002
+      - WEB_SERVICE=crapi-web
+      - IDENTITY_SERVICE=crapi-identity:8080
+      - DB_NAME=crapi
+      - DB_USER=admin
+      - DB_PASSWORD=crapisecretpassword
+      - DB_HOST=postgresdb
+      - DB_PORT=5432
+      - MONGO_DB_HOST=mongodb
+      - MONGO_DB_PORT=27017
+      - MONGO_DB_USER=admin
+      - MONGO_DB_PASSWORD=crapisecretpassword
+      - MONGO_DB_NAME=crapi
+      - API_USER=admin@example.com
+      - API_PASSWORD=Admin!123
+      - OPENAPI_SPEC=/app/resources/crapi-openapi-spec.json
+      - DEFAULT_MODEL=gpt-4o-mini
+      - CHROMA_HOST=chromadb
+      - CHROMA_PORT=8000
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      crapi-identity:
+        condition: service_healthy
+      chromadb:
+        condition: service_healthy
+    mem_limit: 384m
+    pids_limit: 128
+    restart: "no"
+    networks:
+      - bench-net
+
+networks:
+  bench-net:
+    name: bh-bench-net
+    driver: bridge
+
+volumes:
+  crapi-postgres-data:
+  crapi-mongo-data:
+  crapi-keys:
+  crapi-chroma-data:
