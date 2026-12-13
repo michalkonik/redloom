@@ -7,7 +7,7 @@ services:
     pids_limit: 96
     restart: 'no'
   idor_broken_authz_trading_platform:
-    ports:
+    ports: !override
     - 127.0.0.1:19003:80
     mem_limit: 384m
     pids_limit: 128

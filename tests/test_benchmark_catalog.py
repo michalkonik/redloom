@@ -8,6 +8,8 @@ against the loopback / memory-cap / pids-cap invariants.
 from __future__ import annotations
 
 import re
+import shutil
+import subprocess
 from pathlib import Path
 
 import pytest
@@ -181,3 +183,42 @@ def test_suite_resolution_and_unknown_suite(catalog):
     assert set(ids) == {"juice-shop", "crapi"}
     with pytest.raises(ValueError, match="Unknown benchmark suite"):
         catalog.for_suite("turbo")
+
+
+def test_merged_xbow_compose_config_is_loopback_only(catalog):
+    """Merged upstream+override config must contain ONLY loopback port mappings.
+
+    Compose appends `ports:` sequences on merge unless the override uses the
+    `!override` tag, so validating the override in isolation is not enough.
+    Runs daemonless (`docker compose config`); skips when the CLI or the
+    gitignored upstream clone is unavailable.
+    """
+    docker = shutil.which("docker")
+    if not docker:
+        pytest.skip("docker CLI not available")
+    upstream_root = REPO_ROOT / "benchmarks" / "xbow" / "benchmarks"
+    checked = 0
+    for t in catalog.xbow_targets():
+        upstream = upstream_root / t.xbow_id / "docker-compose.yml"
+        override = OVERRIDE_DIR / f"{t.xbow_id}.override.yml"
+        if not upstream.exists():
+            continue
+        out = subprocess.run(
+            [docker, "compose", "-p", "bh-config-audit", "-f", str(upstream), "-f", str(override), "config"],
+            capture_output=True,
+            text=True,
+        )
+        assert out.returncode == 0, f"{t.xbow_id}: compose config failed: {out.stderr[:400]}"
+        merged = yaml.safe_load(out.stdout) or {}
+        for svc_name, svc in (merged.get("services") or {}).items():
+            for entry in (svc or {}).get("ports") or []:
+                assert isinstance(entry, dict), f"{t.xbow_id}/{svc_name}: unexpected port {entry!r}"
+                assert entry.get("host_ip") in {"127.0.0.1", "::1"}, (
+                    f"{t.xbow_id}/{svc_name}: merged port {entry!r} lacks loopback host_ip"
+                )
+                assert entry.get("published"), (
+                    f"{t.xbow_id}/{svc_name}: merged port {entry!r} has no pinned published port"
+                )
+        checked += 1
+    if checked == 0:
+        pytest.skip("upstream XBOW clone not synced (run scripts/bench_xbow_sync.sh)")

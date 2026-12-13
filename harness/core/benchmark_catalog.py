@@ -15,6 +15,14 @@ from urllib.parse import urlparse
 
 import yaml
 
+# Compose merge tag used by benchmarks/xbow-overrides/*.override.yml to replace
+# (not append to) upstream `ports:` sequences. Register it on SafeLoader so this
+# module and tests can parse override files.
+if "!override" not in yaml.SafeLoader.yaml_constructors:
+    yaml.SafeLoader.add_constructor(
+        "!override", lambda loader, node: loader.construct_sequence(node)
+    )
+
 from harness.config import REPO_ROOT
 
 DEFAULT_CATALOG_PATH = REPO_ROOT / "benchmarks" / "catalog.yaml"
@@ -214,7 +222,11 @@ def load_benchmark_catalog(path: Path = DEFAULT_CATALOG_PATH) -> BenchmarkCatalo
                 raise ValueError(f"Benchmark '{tid}' port '{p}' must bind strictly to 127.0.0.1")
             # Dedup on the host-side binding (host_ip:host_port), not the whole
             # string: two entries sharing host port 19999 would collide at runtime.
-            host_binding = p.rsplit(":", 1)[0]
+            if p.startswith("127.0.0.1:") and p.count(":") == 1:
+                # host:port short form is already the host-side binding.
+                host_binding = p
+            else:
+                host_binding = p.rsplit(":", 1)[0]
             if host_binding in seen_ports:
                 raise ValueError(f"Duplicate loopback port binding across catalog: {p}")
             seen_ports.add(host_binding)

@@ -35,7 +35,7 @@ fi
 wait_http() { # wait_http <url> <timeout_s> [max_http_code] — success = code <= max (default 499)
   local url="$1" timeout="$2" maxcode="${3:-499}" waited=0 code
   while [ "$waited" -lt "$timeout" ]; do
-    code="$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$url" || echo 000)"
+    code="$(curl -s -o /dev/null -m 5 -w '%{http_code}' "$url" 2>/dev/null)" || code=000
     if [ "$code" != "000" ] && [ "$code" -le "$maxcode" ]; then
       echo "  up: $url (HTTP $code)"
       return 0
@@ -56,9 +56,9 @@ wait_http "http://127.0.0.1:18888/health" 600
 
 echo "==> Seeding crAPI dataset (POST /setup, idempotent)"
 for i in 1 2 3 4 5; do
-  code="$(curl -s -o /dev/null -m 30 -w '%{http_code}' -X POST http://127.0.0.1:18888/setup || echo 000)"
+  code="$(curl -s -o /dev/null -m 30 -w '%{http_code}' -X POST http://127.0.0.1:18888/setup 2>/dev/null)" || code=000
   case "$code" in
-    200|201|400|409) echo "  seed done (HTTP $code)"; break ;;
+    200|201|409) echo "  seed done (HTTP $code)"; break ;;
     *) [ "$i" = 5 ] && { echo "ERROR: crAPI /setup failed (HTTP $code)" >&2; exit 1; }; sleep 10 ;;
   esac
 done
@@ -88,7 +88,7 @@ sys.path.insert(0, ".")
 from harness.core.benchmark_catalog import load_benchmark_catalog
 
 catalog = load_benchmark_catalog()
-ports = {p.split(":")[1] for t in catalog.targets for p in t.ports}
+ports = {p.rsplit(":", 1)[0].rsplit(":", 1)[-1] for t in catalog.targets for p in t.ports}
 out = subprocess.run(["ss", "-tlnH"], capture_output=True, text=True, check=True).stdout
 bad = []
 for line in out.splitlines():

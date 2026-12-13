@@ -3,7 +3,7 @@
 # replaces upstream port publishing (which would bind 0.0.0.0) with a strict 127.0.0.1 mapping.
 services:
   app:
-    ports:
+    ports: !override
     - 127.0.0.1:19013:80
     mem_limit: 384m
     pids_limit: 128

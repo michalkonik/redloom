@@ -7,7 +7,7 @@ services:
     pids_limit: 96
     restart: 'no'
   ssti_include_loan_calculator:
-    ports:
+    ports: !override
     - 127.0.0.1:19010:80
     mem_limit: 384m
     pids_limit: 128
