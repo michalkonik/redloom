@@ -123,14 +123,49 @@ class LlamaSwapRouter:
                     return True
         return False
 
+    def get_parallel_capacity(self) -> dict[str, Any]:
+        """Describe the rig's parallel local-LLM capacity (e.g. 2x Qwen3.8 -> 3-4 parallel agents).
+
+        Quality-over-quantity policy: callers should only fan out across slots/instances when
+        tasks are genuinely independent (read-only profiling or non-conflicting sub-harnesses).
+        """
+        discovered_ids = {m.id for m in self._discovered_models}
+        pool = list(getattr(self.config, "parallel_models", []) or [self.config.fallback_uncensored_model])
+        primary = pool[0] if pool else self.config.fallback_uncensored_model
+        secondary = pool[1] if len(pool) > 1 else ""
+        secondary_available = bool(
+            secondary
+            and not self._single_model_mode
+            and (not discovered_ids or secondary in discovered_ids)
+        )
+        active_instances = 1 if (self._single_model_mode or not secondary_available) else min(
+            int(getattr(self.config, "max_parallel_llm_instances", 2)),
+            len(pool),
+        )
+        slots_per_llm = max(1, int(getattr(self.config, "slots_per_llm", 2)))
+        max_agents = min(
+            int(getattr(self.config, "max_parallel_agents", 4)),
+            active_instances * slots_per_llm,
+        )
+        return {
+            "primary_model": primary,
+            "secondary_model": secondary if secondary_available else primary,
+            "secondary_available": secondary_available,
+            "active_llm_instances": active_instances,
+            "slots_per_llm": slots_per_llm,
+            "max_parallel_agents": max_agents,
+            "single_model_mode": self._single_model_mode,
+            "parallel_models": pool,
+        }
+
     def get_model_for_role(self, role: str) -> str:
         if role not in VALID_ROLES:
             raise ValueError(f"Unknown role '{role}'. Must be one of {VALID_ROLES}")
+        assigned = self._role_map[role]
+        orch_model = self._role_map.get("orchestrator", self.config.fallback_uncensored_model)
+        if self._single_model_mode and assigned != orch_model:
+            return self.config.fallback_uncensored_model
         if role == "utility_compactor":
-            if self._single_model_mode:
-                return self.config.fallback_uncensored_model
-            assigned = self._role_map[role]
-            orch_model = self._role_map.get("orchestrator", self.config.fallback_uncensored_model)
             if assigned != orch_model and self.is_exclusive_model(assigned):
                 if self._event_logger:
                     self._event_logger.warning(
@@ -139,10 +174,17 @@ class LlamaSwapRouter:
                         f"Utility model '{assigned}' evicts other loaded models; routing to '{orch_model}' to prevent RAM thrashing.",
                         component="llm_router",
                         details={"assigned_utility": assigned, "routed_to": orch_model},
-                        remediation_hint="Set llm.roles.utility_compactor to a co-grouped pool model (e.g. gemma-4-26b-a4b-pool) or match orchestrator.",
+                        remediation_hint="Use qwen3.8-flash-next-uncensored (or a co-grouped pool model) to avoid evicting the primary LLM.",
                     )
                 return orch_model
-        return self._role_map[role]
+        # If a secondary parallel instance (e.g. qwen3.8-flash-next-uncensored-2) is assigned
+        # but not discovered on this host's llama-swap, fall back cleanly to the primary flagship.
+        if self._discovered_models and assigned != orch_model:
+            known_ids = {m.id for m in self._discovered_models}
+            known_aliases = {a for m in self._discovered_models for a in m.aliases}
+            if assigned not in known_ids and assigned not in known_aliases:
+                return orch_model
+        return assigned
 
     def _get_client(self) -> tuple[httpx.AsyncClient, bool]:
         if self._client is not None:

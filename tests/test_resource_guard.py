@@ -33,23 +33,23 @@ async def test_resource_guard_transitions_green_yellow_orange_red() -> None:
         process_terminator=fake_terminator,
     )
 
-    # 1. GREEN (>= 12 GB available, < 80% used)
+    # 1. GREEN (>= 4 GB available, < 94% used)
     snap = await guard.check_and_enforce()
     assert snap.state == ResourceState.GREEN
-    assert guard.max_concurrency(snap) == 2
+    assert guard.max_concurrency(snap) == 3
     assert guard.can_launch_tool("strix", snap)[0] is True
     assert single_model_flags[-1] is False
 
-    # 2. YELLOW (< 12 GB available or >= 80% used)
-    mem_state["val"] = (63.0, 10.5, 83.3)
+    # 2. YELLOW (< 4 GB available or >= 94% used)
+    mem_state["val"] = (128.0, 3.2, 95.0)
     snap = await guard.check_and_enforce()
     assert snap.state == ResourceState.YELLOW
     assert guard.max_concurrency(snap) == 1
     assert compactions[-1] == 0.30
     assert alerts[-1] == "YELLOW"
 
-    # 3. ORANGE (< 8 GB available or >= 88% used)
-    mem_state["val"] = (63.0, 6.8, 89.2)
+    # 3. ORANGE (< 2 GB available or >= 97% used)
+    mem_state["val"] = (128.0, 1.5, 97.5)
     snap = await guard.check_and_enforce()
     assert snap.state == ResourceState.ORANGE
     assert single_model_flags[-1] is True
@@ -58,10 +58,10 @@ async def test_resource_guard_transitions_green_yellow_orange_red() -> None:
     assert guard.can_launch_tool("nmap", snap)[0] is True
     assert alerts[-1] == "ORANGE"
 
-    # 4. RED (< 5 GB available or >= 93% used) -> kills heaviest child & pauses cleanly
+    # 4. RED (< 0.45 GB available or >= 99.4% used) -> kills heaviest child & pauses cleanly
     guard.register_child("c1", "nmap", estimated_rss_mb=180.0)
     guard.register_child("c2", "strix", container_id="ctr-strix-1", estimated_rss_mb=3200.0)
-    mem_state["val"] = (63.0, 3.8, 94.0)
+    mem_state["val"] = (128.0, 0.3, 99.6)
     snap = await guard.check_and_enforce()
     assert snap.state == ResourceState.RED
     assert killed_children == ["c2:strix"]
@@ -80,7 +80,7 @@ async def test_resource_guard_debounces_repeated_red_alerts_and_avoids_idle_crit
     # Idle server (no active mission / no on_emergency_pause, no tracked children)
     guard = ResourceGuard(
         ResourceGuardConfig(),
-        memory_reader=lambda: (60.0, 1.4, 97.7),
+        memory_reader=lambda: (128.0, 0.3, 99.6),
         on_alert=lambda level, payload: alerts.append(level),
         event_logger=ev_log,
     )

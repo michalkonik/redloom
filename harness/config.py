@@ -61,11 +61,11 @@ class PathsConfig(BaseModel):
 
 class LLMRolesConfig(BaseModel):
     orchestrator: str = "qwen3.8-flash-next-uncensored"
-    strix: str = "qwen3.8-flash-next-uncensored"
-    shannon: str = "qwen3.8-flash-next-uncensored"
-    stride_gpt: str = "qwen3.8-flash-next-uncensored"
-    vulnhuntr: str = "qwen3.8-flash-next-uncensored"
-    utility_compactor: str = "gemma-4-26b-a4b-pool"
+    strix: str = "qwen3.8-flash-next-uncensored-2"
+    shannon: str = "qwen3.8-flash-next-uncensored-2"
+    stride_gpt: str = "qwen3.8-flash-next-uncensored-2"
+    vulnhuntr: str = "qwen3.8-flash-next-uncensored-2"
+    utility_compactor: str = "qwen3.8-flash-next-uncensored"
 
 
 class LLMConfig(BaseModel):
@@ -73,6 +73,15 @@ class LLMConfig(BaseModel):
     api_key: str = "local-llama-swap"
     timeout_s: float = 120.0
     fallback_uncensored_model: str = "qwen3.8-flash-next-uncensored"
+    parallel_models: list[str] = Field(
+        default_factory=lambda: [
+            "qwen3.8-flash-next-uncensored",
+            "qwen3.8-flash-next-uncensored-2",
+        ]
+    )
+    max_parallel_llm_instances: int = 2
+    max_parallel_agents: int = 4
+    slots_per_llm: int = 2
     roles: LLMRolesConfig = Field(default_factory=LLMRolesConfig)
     context_window_tokens: int = 65536
     max_context_ratio: float = 0.60
@@ -94,7 +103,7 @@ class LLMConfig(BaseModel):
 
 
 class MissionConfig(BaseModel):
-    default_autonomy_mode: str = "semi-autonomous"
+    default_autonomy_mode: str = "autonomous"
     default_max_hours: float = 6.0
     compaction_interval_tries: int = 8
     max_hypothesis_attempts: int = 5
@@ -136,7 +145,7 @@ class OffensiveConfig(BaseModel):
     only encode how far the operator pre-authorized active and destructive actions.
     """
 
-    default_mode: str = "posture"  # posture | aggressive | full-spectrum
+    default_mode: str = "aggressive"  # posture | aggressive | full-spectrum
     # When True the harness additionally registers every installed security tool it can
     # discover on the host (PATH + ~/.tools) as a callable adapter for the planners.
     auto_discover_installed_tools: bool = True
@@ -163,17 +172,17 @@ class RunnerConfig(BaseModel):
 
 class ResourceGuardConfig(BaseModel):
     poll_interval_s: float = 5.0
-    green_min_available_gb: float = 12.0
-    yellow_min_available_gb: float = 8.0
-    orange_min_available_gb: float = 5.0
-    yellow_used_pct: float = 80.0
-    orange_used_pct: float = 88.0
-    red_used_pct: float = 93.0
+    green_min_available_gb: float = 4.0
+    yellow_min_available_gb: float = 2.0
+    orange_min_available_gb: float = 0.45
+    yellow_used_pct: float = 94.0
+    orange_used_pct: float = 97.0
+    red_used_pct: float = 99.4
     sigterm_grace_s: float = 5.0
-    green_max_concurrency: int = 2
+    green_max_concurrency: int = 3
     yellow_max_concurrency: int = 1
     recovery_cooldown_s: float = 120.0
-    recovery_hysteresis_gb: float = 4.0
+    recovery_hysteresis_gb: float = 2.0
 
 
 class HarnessConfig(BaseModel):

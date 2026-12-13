@@ -51,11 +51,11 @@ class AttachmentPayload(BaseModel):
 class StartMissionRequest(BaseModel):
     prompt: str
     target: str
-    autonomy_mode: AutonomyMode = AutonomyMode.SEMI_AUTONOMOUS
+    autonomy_mode: AutonomyMode = AutonomyMode.AUTONOMOUS
     max_hours: float = 6.0
     owner_type: str = "own_environment"
     written_authorization_ref: str = ""
-    offensive_mode: str = "posture"  # posture | aggressive | full-spectrum
+    offensive_mode: str = "aggressive"  # kept for legacy API compat; operator prompt/bounty brief govern rules
     cidrs: list[str] = Field(default_factory=list)
     hosts: list[str] = Field(default_factory=list)
     domains: list[str] = Field(default_factory=list)
@@ -71,7 +71,7 @@ class StartMissionRequest(BaseModel):
 
 class RetestProfileRequest(BaseModel):
     additional_info: str = ""
-    autonomy_mode: AutonomyMode = AutonomyMode.SEMI_AUTONOMOUS
+    autonomy_mode: AutonomyMode = AutonomyMode.AUTONOMOUS
     offensive_mode: str | None = None
     max_hours: float = 6.0
     max_steps: int | None = None
@@ -112,10 +112,10 @@ class AddBountyAccountRequest(BaseModel):
 
 class ChatMessageRequest(BaseModel):
     message: str
-    autonomy_mode: AutonomyMode = AutonomyMode.SEMI_AUTONOMOUS
+    autonomy_mode: AutonomyMode = AutonomyMode.AUTONOMOUS
     mission_id: str | None = None
     extra_allowlist: list[str] = Field(default_factory=list)
-    offensive_mode: str | None = None  # posture | aggressive | full-spectrum (None = server default)
+    offensive_mode: str | None = None  # legacy optional field; operator prompt/bounty brief govern rules
     attachments: list[AttachmentPayload] = Field(default_factory=list)
 
 
@@ -380,8 +380,28 @@ def create_app(
             "roles": rt.router.role_assignments,
             "valid_roles": list(VALID_ROLES),
             "single_model_mode": rt.router.single_model_mode,
+            "parallel_capacity": rt.router.get_parallel_capacity(),
             "refusal_events": rt.router.refusal_events[-10:],
         }
+
+    @app.get("/api/skills")
+    async def list_chat_skills():
+        """Auto-discover all harness skills from skills/*/SKILL.md for chat `/` autocomplete."""
+        brain = MarkdownBrain(program_md_path=rt.config.paths.resolve_program_md())
+        raw_skills = brain.list_skills()
+        items: list[dict[str, str]] = []
+        for sk in raw_skills:
+            slug = str(sk.get("dir") or sk.get("name") or "").strip().lstrip("/")
+            if not slug:
+                continue
+            items.append(
+                {
+                    "command": f"/{slug}",
+                    "name": str(sk.get("name") or slug),
+                    "description": str(sk.get("description") or "").strip(),
+                }
+            )
+        return {"skills": items, "count": len(items)}
 
     @app.post("/api/models/assign")
     async def assign_model(req: ModelAssignRequest):
@@ -554,10 +574,15 @@ def create_app(
                     or str((turn.metadata or {}).get("recommended_offensive_mode") or "")
                     or rt.config.offensive.default_mode
                 )
+                orig_prompt = str((turn.metadata or {}).get("original_prompt") or "").strip()
+                clarify_ans = str((turn.metadata or {}).get("clarification_answers") or "").strip()
+                base_operator_text = orig_prompt or req.message
+                if clarify_ans and clarify_ans != base_operator_text:
+                    base_operator_text = f"{base_operator_text}\n\nOperator clarifications: {clarify_ans}"
                 mission_prompt = (
-                    req.message
+                    base_operator_text
                     if not bounty_att
-                    else f"/pen-test-app {turn.detected_target}\n\nOperator request: {req.message}"
+                    else f"/pen-test-app {turn.detected_target}\n\nOperator request: {base_operator_text}"
                 )
                 start_req = StartMissionRequest(
                     prompt=mission_prompt,
@@ -569,6 +594,7 @@ def create_app(
                     hosts=list(dict.fromkeys(turn.detected_hosts + extra_hosts)),
                     urls=turn.detected_urls,
                     attachments=mission_attachments[:5],
+                    additional_context=clarify_ans,
                     bounty_id=str((turn.metadata or {}).get("bounty_id") or ""),
                 )
                 started = await create_and_start_mission(start_req)

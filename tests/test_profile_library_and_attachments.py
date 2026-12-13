@@ -204,6 +204,14 @@ def test_api_profiles_retest_and_chat_file_attachments(tmp_path: Path) -> None:
         assert chat_resp.status_code == 200
         chat_data = chat_resp.json()
         assert chat_data["detected_target"] == "https://portal.example.test"
+        # BOLA objective without credentials triggers Socratic pre-mission clarification even in autonomous mode
+        if chat_data.get("intent") == "clarify_mission":
+            follow_resp = client.post(
+                "/api/chat",
+                json={"message": "proceed", "autonomy_mode": "autonomous"},
+            )
+            assert follow_resp.status_code == 200
+            chat_data = follow_resp.json()
         assert chat_data["started_mission"] is True
 
         # Verify attached instruction file was saved to the target's permanent profile

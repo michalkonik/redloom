@@ -625,12 +625,21 @@ class MissionOrchestrator:
             self.step_num += 1
             return self.step_num
 
+        max_prof_parallel = 1
+        try:
+            snap = self.resource_guard.sample_memory()
+            if snap.state == ResourceState.GREEN:
+                max_prof_parallel = min(3, max(1, self.resource_guard.max_concurrency(snap)))
+        except Exception:
+            max_prof_parallel = 1
+
         profile, steps_used = await profiler.profile(
             mission_id=self.mission_id,
             target=self.target,
             target_kind=self.target_kind,
             mission_dir=self.mission_dir,
             next_step=_next_step,
+            max_parallel=max_prof_parallel,
         )
         self.target_profile = TargetProfile.load_existing(self.target, self.mission_dir)
         # Update permanent per-target Markdown profile library & feed it into planning context

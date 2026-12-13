@@ -128,32 +128,48 @@ def test_ephemeral_scope_guard_never_puts_https_url_into_cidrs(tmp_path: Path) -
 
 @pytest.mark.asyncio
 async def test_chat_agent_understands_earn_bounty_reward_by_file_stem(tmp_path: Path) -> None:
-    """Exact operator repro: 'Earn the bounty reward described here: BP-0004-dashboard-itc'."""
+    """Exact operator repro: 'Earn the bounty reward described here: BP-0004-dashboard-itc'.
+
+    Because BP-0004 targets lite->pro tier upgrade without a password/token, the agent first
+    asks a Socratic impact-framed clarifying question (even in autonomous mode), then launches
+    the mission once the operator answers.
+    """
     agent, _ = _make_agent(tmp_path)
-    turn = await agent.handle_message(
+    turn1 = await agent.handle_message(
         "Earn the bounty reward described here: BP-0004-dashboard-itc",
         autonomy_mode=AutonomyMode.AUTONOMOUS,
-        offensive_mode="aggressive",
+    )
+    assert turn1.intent == "clarify_mission"
+    assert turn1.should_start_mission is False
+    assert turn1.detected_target == "https://app.intothecryptoverse.com"
+    assert turn1.metadata.get("bounty_id") == "BP-0004"
+    assert "OQ-001" in turn1.reply
+    assert "Why I'm asking" in turn1.reply
+
+    # Operator replies -> converges and launches mission
+    turn = await agent.handle_message(
+        "Test unauthenticated first",
+        autonomy_mode=AutonomyMode.AUTONOMOUS,
     )
     assert turn.should_start_mission is True
     assert turn.intent == "start_mission"
     assert turn.detected_target == "https://app.intothecryptoverse.com"
     assert "https://app.intothecryptoverse.com" in turn.detected_urls
     assert turn.metadata.get("bounty_id") == "BP-0004"
+    assert turn.metadata.get("convergence") == "converged"
     bounty_att = turn.metadata.get("bounty_attachment")
     assert isinstance(bounty_att, dict)
     assert bounty_att["filename"] == "BP-0004-dashboard-itc.md"
     assert "lite" in bounty_att["content"].lower()
     assert "pro" in bounty_att["content"].lower()
-    assert "BP-0004" in turn.reply
 
 
 @pytest.mark.asyncio
 async def test_chat_agent_fuzzy_finds_bounty_without_bp_id(tmp_path: Path) -> None:
-    """Operator refers to the target by domain/name without typing BP-0004."""
+    """Operator refers to the target by domain/name without typing BP-0004 (or skips questions explicitly)."""
     agent, _ = _make_agent(tmp_path)
     turn = await agent.handle_message(
-        "Let's pursue the intothecryptoverse bounty now",
+        "Let's pursue the intothecryptoverse bounty now, no questions",
         autonomy_mode=AutonomyMode.SEMI_AUTONOMOUS,
     )
     assert turn.should_start_mission is True
@@ -195,12 +211,24 @@ def test_api_chat_earn_bounty_returns_200_json_and_starts_mission(tmp_path: Path
     _seed_itc_bounty(app.state.runtime.bounty_library)
 
     client = TestClient(app)
-    resp = client.post(
+    resp1 = client.post(
         "/api/chat",
         json={
             "message": "Earn the bounty reward described here: BP-0004-dashboard-itc",
             "autonomy_mode": "autonomous",
-            "offensive_mode": "aggressive",
+        },
+    )
+    assert resp1.status_code == 200
+    data1 = resp1.json()
+    assert data1["intent"] == "clarify_mission"
+    assert data1["started_mission"] is False
+    assert data1["detected_target"] == "https://app.intothecryptoverse.com"
+
+    resp = client.post(
+        "/api/chat",
+        json={
+            "message": "proceed",
+            "autonomy_mode": "autonomous",
         },
     )
     assert resp.status_code == 200
@@ -208,4 +236,3 @@ def test_api_chat_earn_bounty_returns_200_json_and_starts_mission(tmp_path: Path
     assert data["started_mission"] is True
     assert data["mission_id"]
     assert data["detected_target"] == "https://app.intothecryptoverse.com"
-    assert "BP-0004" in data["reply"]

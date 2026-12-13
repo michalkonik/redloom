@@ -423,7 +423,7 @@ class OperatorChatAgent:
             tools_root=self.tools_root,
         )
         self.brain = MarkdownBrain(program_md_path=config.paths.resolve_program_md())
-        self.offensive_mode: str = str(getattr(config.offensive, "default_mode", "posture"))
+        self.offensive_mode: str = str(getattr(config.offensive, "default_mode", "aggressive"))
         self.event_logger = event_logger
         self.on_ui_event = on_ui_event
         self.custom_executor = custom_executor
@@ -432,6 +432,7 @@ class OperatorChatAgent:
         self.last_detected_target: str = ""
         self.last_discovered_devices: list[dict[str, str]] = []
         self.pending_bounty_confirmation: dict[str, Any] | None = None
+        self.pending_mission_intake: dict[str, Any] | None = None
         self._stop_requested = False
         self.is_running = False
         self.active_tool: str = ""
@@ -470,6 +471,7 @@ class OperatorChatAgent:
                 "base_url": self.router.config.base_url,
                 "roles": self.router.role_assignments,
                 "single_model_mode": self.router.single_model_mode,
+                "parallel_capacity": self.router.get_parallel_capacity(),
                 "available_models": [m["id"] for m in self.router.get_cached_models()],
             },
             "tools": {
@@ -1668,12 +1670,264 @@ class OperatorChatAgent:
 
         return "\n".join(lines)
 
+    async def _build_mission_intake_ledger(
+        self,
+        *,
+        message: str,
+        combined_message: str,
+        target: str,
+        bounty_doc: dict[str, Any] | None,
+        has_md_attachment: bool,
+        force_interview: bool = False,
+    ) -> dict[str, Any]:
+        """Build a structured Socratic Interview Ledger (`REQ-*`, `CON-*`, `ASM-*`, `OQ-*`).
+
+        Adapted from `hansonkim/agent-skills` (`requirements-interview` + `pr-understanding-question`):
+        - Runs at the start of any new engagement — even in `autonomous` mode.
+        - Prioritizes blocking open questions (`OQ-*`) by impact and attaches a full Impact Frame
+          (`why`, `impact_areas`, `if_a`, `if_b`) to each question so the operator understands
+          exactly what changes based on their answer.
+        - Uses a Qualitative Convergence Gate (`converged` vs `continue`) — never a fake numeric score.
+        """
+        low = combined_message.lower()
+        msg_low = message.strip().lower()
+        skip_requested = (not force_interview) and any(
+            skip in msg_low
+            for skip in (
+                "no questions",
+                "skip questions",
+                "don't ask",
+                "dont ask",
+                "just start",
+                "start immediately",
+                "proceed without",
+            )
+        )
+
+        bounty_obj = str((bounty_doc or {}).get("operator_objective") or "").strip()
+        bounty_md = str((bounty_doc or {}).get("markdown") or "")
+        requirements: list[dict[str, Any]] = []
+        constraints: list[dict[str, Any]] = [
+            {
+                "id": "CON-001",
+                "status": "confirmed",
+                "text": "Generic safety guardrails remain active (no data deletion/corruption, no DoS, strict ScopeGuard allowlist).",
+            }
+        ]
+        assumptions: list[dict[str, Any]] = []
+        open_questions: list[dict[str, Any]] = []
+
+        if bounty_obj:
+            requirements.append({"id": "REQ-001", "status": "confirmed", "text": bounty_obj})
+        elif message.strip():
+            requirements.append({"id": "REQ-001", "status": "proposed", "text": message.strip()[:260]})
+
+        for i, rule in enumerate((bounty_doc or {}).get("must_not_do") or [], start=2):
+            if i > 6:
+                break
+            constraints.append({"id": f"CON-{i:03d}", "status": "confirmed", "text": str(rule)[:220]})
+
+        if skip_requested:
+            return {
+                "frame": {
+                    "target": target,
+                    "goal": bounty_obj or message.strip()[:200],
+                    "bounty_id": str((bounty_doc or {}).get("bounty_id") or ""),
+                },
+                "requirements": requirements,
+                "constraints": constraints,
+                "assumptions": assumptions,
+                "open_questions": [],
+                "convergence": "converged",
+            }
+
+        oq_seq = 1
+        full_text_low = f"{low}\n{bounty_obj.lower()}\n{bounty_md[:4000].lower()}"
+
+        # Priority 1: Auth / tier / account boundary credentials
+        auth_goal_keywords = (
+            "tier",
+            "pro access",
+            "lite",
+            "subscription",
+            "upgrade",
+            "privilege",
+            "escalat",
+            "idor",
+            "bola",
+            "authenticated",
+            "account",
+            "role",
+            "admin",
+        )
+        has_auth_goal = any(k in full_text_low for k in auth_goal_keywords)
+        test_accounts = list((bounty_doc or {}).get("test_accounts") or [])
+        has_secret_in_accounts = any(
+            isinstance(a, dict) and (str(a.get("password") or "").strip() or str(a.get("token") or "").strip())
+            for a in test_accounts
+        )
+        parsed_creds = parse_account_details_from_text(combined_message)
+        has_secret_in_text = bool(parsed_creds.get("password") or parsed_creds.get("token"))
+        if has_auth_goal and not (has_secret_in_accounts or has_secret_in_text):
+            acct_hint = ""
+            if test_accounts and isinstance(test_accounts[0], dict):
+                uname = test_accounts[0].get("email") or test_accounts[0].get("username") or ""
+                if uname:
+                    acct_hint = f" for `{uname}`"
+            open_questions.append(
+                {
+                    "id": f"OQ-{oq_seq:03d}",
+                    "category": "auth_credentials",
+                    "blocking": True,
+                    "status": "open",
+                    "question": f"Do you have a password, session cookie, or Bearer/JWT token{acct_hint} for authenticated testing, or should I test unauthenticated only?",
+                    "why": "Your objective targets account/tier/authorization boundaries. Without valid session credentials, authenticated BOLA/IDOR and tier-escalation probes cannot inspect gated endpoints.",
+                    "impact_areas": ["auth & credentials", "tooling & strategy", "verification"],
+                    "if_a": "If you share credentials/cookie/JWT (e.g. `password=...` or `token=...`): I will store them in the private vault and run full authenticated BOLA/mass-assignment/logic-abuse checks.",
+                    "if_b": "If you want unauthenticated testing only: I will focus on public API exposure, client-side bundle/BaaS mining, auth-bypass flows, and side-door portals.",
+                }
+            )
+            oq_seq += 1
+
+        # Priority 2: Scope exclusions & rate-limit constraints when no bounty brief / .md file was supplied
+        is_local_or_lan = any(
+            p in target.lower()
+            for p in ("127.0.0.1", "localhost", "192.168.", "10.", "172.16.", "172.17.", "172.18.", "172.19.")
+        )
+        has_limits_mentioned = any(
+            k in low
+            for k in (
+                "no limit",
+                "no limitation",
+                "no restrict",
+                "exclude",
+                "out of scope",
+                "out-of-scope",
+                "don't touch",
+                "do not touch",
+                "rate limit",
+                "guardrail",
+                "must not",
+                "allowed",
+                "any tool",
+                "anything",
+            )
+        )
+        if (bounty_doc is None and not has_md_attachment and not is_local_or_lan and not has_limits_mentioned) or (
+            force_interview and not has_limits_mentioned and bounty_doc is None
+        ):
+            open_questions.append(
+                {
+                    "id": f"OQ-{oq_seq:03d}",
+                    "category": "scope_constraints",
+                    "blocking": True,
+                    "status": "open",
+                    "question": "Are there any specific exclusions, out-of-scope endpoints/subdomains, or rate limits I must obey (beyond standard non-destructive guardrails)?",
+                    "why": "Without explicit exclusions, active scanners and fuzzers may probe sensitive subdomains or trigger WAF blocks/program disqualification.",
+                    "impact_areas": ["scope", "rules & safety", "operations"],
+                    "if_a": "If there are exclusions or RPS limits: I will hard-lock them into ScopeGuard and pacing rules before Phase 0 starts.",
+                    "if_b": "If there are no extra restrictions: I will use all relevant installed tools & harnesses at full active depth while preserving generic non-destructive safety.",
+                }
+            )
+            oq_seq += 1
+
+        # Priority 3: Vague / bare-target request with no explicit objective or proof bar
+        stripped_msg = re.sub(r"(?i)/(?:pen-test-[a-z-]+|run-[a-z-]+|interview-operator)\b", "", message).strip()
+        stripped_msg = stripped_msg.replace(target, "").strip(" :-,.")
+        if (bounty_doc is None and not has_md_attachment and len(stripped_msg) < 12) or (
+            force_interview and not bounty_obj and len(stripped_msg) < 20
+        ):
+            open_questions.append(
+                {
+                    "id": f"OQ-{oq_seq:03d}",
+                    "category": "objective_verification",
+                    "blocking": True,
+                    "status": "open",
+                    "question": "What is your primary goal and what proof counts as success (e.g., auth/tier bypass, IDOR/BOLA, injection/RCE, exposed APIs, or broad full-surface assessment)?",
+                    "why": "The Karpathy planning loop ranks every tool and hypothesis by its likelihood of proving your concrete success goal.",
+                    "impact_areas": ["tooling & strategy", "verification"],
+                    "if_a": "If you name a focused goal (e.g., tier escalation or IDOR): I will allocate Phase-0c planning and deep exploit chains directly to that attack class.",
+                    "if_b": "If you want broad full-surface coverage: I will run balanced multi-layer discovery across web, API, auth, TLS, and known CVEs.",
+                }
+            )
+            oq_seq += 1
+
+        return {
+            "frame": {
+                "target": target,
+                "goal": bounty_obj or stripped_msg or "Full security assessment",
+                "bounty_id": str((bounty_doc or {}).get("bounty_id") or ""),
+            },
+            "requirements": requirements,
+            "constraints": constraints,
+            "assumptions": assumptions,
+            "open_questions": open_questions[:3],
+            "convergence": "continue" if any(q.get("blocking") and q.get("status") == "open" for q in open_questions) else "converged",
+        }
+
+    @staticmethod
+    def _format_impact_framed_question(
+        oq: dict[str, Any],
+        *,
+        index: int,
+        total: int,
+        autonomy_mode_label: str,
+        header_prefix: str = "",
+    ) -> str:
+        """Render a single Socratic, impact-framed clarifying question (one at a time)."""
+        impacts = ", ".join(f"`{a}`" for a in (oq.get("impact_areas") or [])) or "`scope`"
+        parts: list[str] = []
+        if header_prefix:
+            parts.append(header_prefix.strip())
+            parts.append("")
+        parts.extend(
+            [
+                f"### Pre-Execution Clarification (`{oq.get('id', 'OQ-001')}` — Question {index} of {total})",
+                f"**Question:** {oq.get('question', '')}",
+                f"**Why I'm asking:** {oq.get('why', '')}",
+                f"**Impact:** {impacts}",
+                "**What changes based on your answer:**",
+                f"- {oq.get('if_a', '')}",
+                f"- {oq.get('if_b', '')}",
+                "",
+                f"_Answer above so I can lock in the **Mission Handoff Contract** before **{autonomy_mode_label}** execution starts (or type **`proceed`** to accept defaults & start now, or **`cancel`** to abort)._",
+            ]
+        )
+        return "\n".join(parts)
+
+    @staticmethod
+    def _build_handoff_contract(ledger: dict[str, Any]) -> str:
+        """Compile the converged Interview Ledger into a deterministic Mission Handoff Contract."""
+        frame = ledger.get("frame") or {}
+        reqs = ledger.get("requirements") or []
+        cons = ledger.get("constraints") or []
+        asms = ledger.get("assumptions") or []
+        lines = [
+            "## Mission Handoff Contract (Converged Intake Ledger)",
+            f"- **Target:** `{frame.get('target', '')}`",
+            f"- **Primary Goal:** {frame.get('goal', '')}",
+            f"- **Convergence Gate:** `converged`",
+        ]
+        if reqs:
+            lines.append("### Confirmed Requirements")
+            for r in reqs:
+                lines.append(f"- `{r['id']}` ({r.get('status', 'confirmed')}): {r['text']}")
+        if cons:
+            lines.append("### Must Preserve (Constraints & Guardrails)")
+            for c in cons:
+                lines.append(f"- `{c['id']}`: {c['text']}")
+        if asms:
+            lines.append("### Accepted Assumptions")
+            for a in asms:
+                lines.append(f"- `{a['id']}`: {a['text']}")
+        return "\n".join(lines)
+
     async def handle_message(
         self,
         message: str,
         *,
         active_mission: dict[str, Any] | None = None,
-        autonomy_mode: AutonomyMode = AutonomyMode.SEMI_AUTONOMOUS,
+        autonomy_mode: AutonomyMode = AutonomyMode.AUTONOMOUS,
         extra_allowlist: list[str] | None = None,
         offensive_mode: str | None = None,
         attachments: list[dict[str, Any]] | None = None,
@@ -1895,6 +2149,15 @@ class OperatorChatAgent:
                 else ""
             )
             accts_cnt = len(b.get("test_accounts") or [])
+            audit = b.get("understanding_audit") or {}
+            u_gaps = [g for g in (audit.get("unverified_gaps") or []) if isinstance(g, dict)]
+            gaps_block = ""
+            if u_gaps:
+                gap_lines = "\n".join(
+                    f"  - **{g.get('category', 'Policy')}** (`Unverified from provided context`): {g.get('detail', '')}"
+                    for g in u_gaps[:4]
+                )
+                gaps_block = f"\n- **Program Understanding Audit ({len(u_gaps)} unverified gap(s) flagged in doc):**\n{gap_lines}"
             reply = (
                 f"Created bug bounty program document **`bounties/{b.get('file_stem', b['slug'])}.md`** "
                 f"(ID: **`{b.get('bounty_id')}`**) for **{b['program_name']}** ({b['platform']}).\n"
@@ -1905,6 +2168,7 @@ class OperatorChatAgent:
                 f"- **Qualifying Reward Entries:** {len(b.get('qualifying_findings') or [])} | "
                 f"**Must-Not-Do Guardrails:** {len(b.get('must_not_do') or [])} | "
                 f"**Test Accounts:** {accts_cnt}"
+                f"{gaps_block}"
                 f"{ask_line}"
             )
             self.history.append({"role": "assistant", "content": reply})
@@ -1963,6 +2227,134 @@ class OperatorChatAgent:
                 reply = "Understood — keeping the bounty document in the vault without launching a pen-test."
                 self.history.append({"role": "assistant", "content": reply})
                 return ChatTurnResult(reply=reply, intent="question")
+
+        # 0c. Operator answering Socratic pre-mission interview (progressive ledger + convergence gate)
+        if self.pending_mission_intake is not None and not message.strip().startswith("/"):
+            low_ans = message.strip().lower()
+            if low_ans in ("cancel", "abort", "stop", "never mind", "nevermind", "no"):
+                self.pending_mission_intake = None
+                reply = "Cancelled the pending mission launch. Tell me whenever you're ready to start a new assessment."
+                self.history.append({"role": "assistant", "content": reply})
+                return ChatTurnResult(reply=reply, intent="question")
+
+            pending = self.pending_mission_intake
+            ptarget = str(pending["target"])
+            p_bounty_id = str(pending.get("bounty_id") or "")
+            p_meta = dict(pending.get("metadata") or {})
+            ledger = pending.get("ledger") or {"requirements": [], "constraints": [], "assumptions": [], "open_questions": []}
+            answers_log: list[str] = list(pending.get("answers_log") or [])
+            answers_log.append(combined_message)
+            pending["answers_log"] = answers_log
+
+            # Mark the active open question resolved and record it in the Interview Ledger
+            open_qs = [q for q in (ledger.get("open_questions") or []) if q.get("status") == "open"]
+            fast_proceed = low_ans in ("proceed", "go", "go ahead", "start", "start now", "skip", "defaults", "proceed as-is")
+            resolved_id = ""
+            if fast_proceed:
+                for idx_a, q in enumerate(open_qs, start=len(ledger.get("assumptions") or []) + 1):
+                    q["status"] = "accepted_default"
+                    ledger.setdefault("assumptions", []).append(
+                        {"id": f"ASM-{idx_a:03d}", "text": f"Operator opted to proceed with default handling for `{q['id']}` ({q.get('category', '')})."}
+                    )
+                resolved_id = ", ".join(q["id"] for q in open_qs)
+            elif open_qs:
+                cur_q = open_qs[0]
+                cur_q["status"] = "resolved"
+                cur_q["answer"] = combined_message[:600]
+                resolved_id = str(cur_q["id"])
+                cat = str(cur_q.get("category") or "")
+                if cat == "scope_constraints":
+                    cid = f"CON-{len(ledger.get('constraints') or []) + 1:03d}"
+                    ledger.setdefault("constraints", []).append({"id": cid, "status": "confirmed", "text": combined_message[:300]})
+                else:
+                    rid = f"REQ-{len(ledger.get('requirements') or []) + 1:03d}"
+                    ledger.setdefault("requirements", []).append({"id": rid, "status": "confirmed", "text": f"[{cat}] {combined_message[:300]}"})
+
+            # If operator supplied credentials/token in their reply and we have a linked bounty doc, persist to vault!
+            parsed_ans_creds = parse_account_details_from_text(combined_message)
+            if p_bounty_id and self.bounty_library is not None and (parsed_ans_creds.get("password") or parsed_ans_creds.get("token")):
+                try:
+                    self.bounty_library.add_account(
+                        p_bounty_id,
+                        email=parsed_ans_creds.get("email", ""),
+                        username=parsed_ans_creds.get("username", ""),
+                        password=parsed_ans_creds.get("password", ""),
+                        token=parsed_ans_creds.get("token", ""),
+                        role=parsed_ans_creds.get("role", "standard"),
+                        login_url=parsed_ans_creds.get("login_url", ""),
+                        target_asset=ptarget,
+                        notes="Provided during pre-mission clarifying intake.",
+                        sync_remote=False,
+                    )
+                    refreshed_b = self.bounty_library.get_bounty(p_bounty_id)
+                    if refreshed_b is not None:
+                        file_stem = str(refreshed_b.get("file_stem") or refreshed_b.get("slug") or "bounty")
+                        p_meta["bounty_attachment"] = {
+                            "filename": f"{file_stem}.md",
+                            "content": str(refreshed_b.get("markdown", "")),
+                            "content_type": "text/markdown",
+                        }
+                except Exception:
+                    pass
+
+            # Qualitative Convergence Gate: check if another blocking OQ remains!
+            remaining_blocking = [
+                q for q in (ledger.get("open_questions") or []) if q.get("status") == "open" and q.get("blocking")
+            ]
+            if remaining_blocking and len(answers_log) < 3:
+                ledger["convergence"] = "continue"
+                total_qs = len(ledger.get("open_questions") or [])
+                asked_so_far = total_qs - len(remaining_blocking) + 1
+                next_q = remaining_blocking[0]
+                prefix = f"**Ledger Updated:** Recorded `{resolved_id}` -> running qualitative convergence check (`continue` — 1 blocking question remaining)."
+                reply = self._format_impact_framed_question(
+                    next_q,
+                    index=asked_so_far,
+                    total=total_qs,
+                    autonomy_mode_label=autonomy_mode.value,
+                    header_prefix=prefix,
+                )
+                self.history.append({"role": "assistant", "content": reply})
+                return ChatTurnResult(
+                    reply=reply,
+                    intent="clarify_mission",
+                    detected_target=ptarget,
+                    detected_cidrs=list(pending.get("cidrs") or []),
+                    detected_hosts=list(pending.get("hosts") or []),
+                    detected_urls=list(pending.get("urls") or []),
+                    should_start_mission=False,
+                    metadata={
+                        **p_meta,
+                        "awaiting_clarification": True,
+                        "active_oq_id": next_q["id"],
+                        "convergence": "continue",
+                    },
+                )
+
+            # Converged! Build Mission Handoff Contract and launch autonomous execution
+            ledger["convergence"] = "converged"
+            handoff_md = self._build_handoff_contract(ledger)
+            self.pending_mission_intake = None
+            p_meta["clarification_answers"] = "\n".join(answers_log) + "\n\n" + handoff_md
+            p_meta["original_prompt"] = str(pending.get("original_prompt") or "")
+            p_meta["handoff_contract"] = handoff_md
+            p_meta["convergence"] = "converged"
+            reply = (
+                f"**Convergence Gate: `converged`** — Mission Handoff Contract locked in for **`{ptarget}`**.\n\n"
+                f"Launching full assessment in **`{autonomy_mode.value}`** mode:\n"
+                f"**Phase 0a Intake → Phase 0b Parallel Profiling → Phase 0c Karpathy Plan Refinement → Autonomous Execution → Qualifying Bounty Reports**."
+            )
+            self.history.append({"role": "assistant", "content": reply})
+            return ChatTurnResult(
+                reply=reply,
+                intent="start_mission",
+                detected_target=ptarget,
+                detected_cidrs=list(pending.get("cidrs") or []),
+                detected_hosts=list(pending.get("hosts") or []),
+                detected_urls=list(pending.get("urls") or []),
+                should_start_mission=True,
+                metadata=p_meta,
+            )
 
         # 1a. Live Operator Steering during an actively running mission!
         # Must run BEFORE start_bounty_mission so corrective messages mentioning the current
@@ -2024,8 +2416,23 @@ class OperatorChatAgent:
                 bdoc=resolved_bounty_doc,
             )
 
+        is_explicit_interview = message.strip().lower().startswith("/interview-operator")
+        if is_explicit_interview and not target:
+            reply = (
+                "### Pre-Execution Clarification (`OQ-001` — Frame)\n"
+                "**Question:** Which target URL, host, IP, or Vault Bounty Program ID (e.g. `BP-0004`) should we assess?\n"
+                "**Why I'm asking:** ScopeGuard requires an explicit authorized target before any planning or probing can begin.\n"
+                "**Impact:** `scope`, `rules & safety`\n"
+                "**What changes based on your answer:**\n"
+                "- If you give a `BP-XXXX` ID: I will load the bounty rules, guardrails, and unverified gaps automatically.\n"
+                "- If you give a URL/host: I will run a quick Socratic intake to clarify goals, credentials, and exclusions before launching."
+            )
+            self.history.append({"role": "assistant", "content": reply})
+            return ChatTurnResult(reply=reply, intent="clarify_mission")
+
         if target and (
-            routed_intent == "start_bounty_mission"
+            is_explicit_interview
+            or routed_intent == "start_bounty_mission"
             or self._wants_full_mission(combined_message)
             or (has_md_attachment and not has_active)
         ):
@@ -2057,9 +2464,64 @@ class OperatorChatAgent:
                     + f"\n- **Test Accounts Loaded:** {accts_cnt} | **In-Scope Assets:** {len(resolved_bounty_doc.get('in_scope_targets') or [])}"
                 )
             id_note = f" (linked to `{resolved_bounty_id}`)" if resolved_bounty_id else ""
+
+            # Socratic Impact-Framed Pre-Mission Interview (runs even in autonomous mode so goals,
+            # auth access, and limitations are crystal clear before launching autonomous execution!)
+            ledger = await self._build_mission_intake_ledger(
+                message=message,
+                combined_message=combined_message,
+                target=target,
+                bounty_doc=resolved_bounty_doc,
+                has_md_attachment=has_md_attachment,
+                force_interview=is_explicit_interview,
+            )
+            blocking_qs = [
+                q for q in (ledger.get("open_questions") or []) if q.get("status") == "open" and q.get("blocking")
+            ]
+            if blocking_qs:
+                self.pending_mission_intake = {
+                    "target": target,
+                    "cidrs": list(cidrs),
+                    "hosts": list(hosts),
+                    "urls": list(urls),
+                    "bounty_id": resolved_bounty_id,
+                    "original_prompt": combined_message,
+                    "metadata": meta_out,
+                    "ledger": ledger,
+                    "answers_log": [],
+                }
+                header = f"Target detected: `{target}`{id_note} (workflow: `{cmd_type}`).{bounty_details}"
+                reply = self._format_impact_framed_question(
+                    blocking_qs[0],
+                    index=1,
+                    total=len(blocking_qs),
+                    autonomy_mode_label=autonomy_mode.value,
+                    header_prefix=header,
+                )
+                self.history.append({"role": "assistant", "content": reply})
+                return ChatTurnResult(
+                    reply=reply,
+                    intent="clarify_mission",
+                    detected_target=target,
+                    detected_cidrs=cidrs,
+                    detected_hosts=hosts,
+                    detected_urls=urls,
+                    should_start_mission=False,
+                    metadata={
+                        **meta_out,
+                        "clarifying_questions": [q["question"] for q in blocking_qs],
+                        "active_oq_id": blocking_qs[0]["id"],
+                        "convergence": "continue",
+                        "awaiting_clarification": True,
+                    },
+                )
+
+            handoff_md = self._build_handoff_contract(ledger)
+            meta_out["handoff_contract"] = handoff_md
+            meta_out["convergence"] = "converged"
             reply = (
                 f"Target detected: `{target}`{id_note} (workflow: `{cmd_type}`).{bounty_details}\n\n"
-                f"Launching structured mission: **Phase 0a Intake → Phase 0b Initial Profiling → "
+                f"**Convergence Gate: `converged`** — launching structured mission: **Phase 0a Intake → Phase 0b Parallel Profiling → "
                 f"Phase 0c Karpathy Iterative Plan Refinement → Execution → Qualifying Bounty Reports** (`{autonomy_mode.value}` mode)."
             )
             self.history.append({"role": "assistant", "content": reply})
