@@ -113,7 +113,8 @@ targets:
   ports:
   - 127.0.0.1:18888:80
   - 127.0.0.1:18025:8025
-  mem_limit_mb: 2560
+  - 127.0.0.1:18443:443
+  mem_limit_mb: 3584
   categories:
   - microservices
   - bola

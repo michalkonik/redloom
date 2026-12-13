@@ -222,3 +222,16 @@ def test_merged_xbow_compose_config_is_loopback_only(catalog):
         checked += 1
     if checked == 0:
         pytest.skip("upstream XBOW clone not synced (run scripts/bench_xbow_sync.sh)")
+
+
+def test_main_compose_published_ports_are_in_catalog(catalog):
+    """Every published port of the main stack must be audited: ss-audit and tests
+    only know about ports declared in the catalog, so compose<->catalog drift
+    would silently open a loopback hole."""
+    data = yaml.safe_load(DEFAULT_COMPOSE_PATH.read_text(encoding="utf-8")) or {}
+    catalog_ports = {str(p) for t in catalog.targets for p in t.ports}
+    for svc_name, svc in (data.get("services") or {}).items():
+        for p in (svc or {}).get("ports") or []:
+            assert str(p) in catalog_ports, (
+                f"service {svc_name}: published port {p} missing from catalog.yaml"
+            )

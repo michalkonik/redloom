@@ -22,16 +22,17 @@ empirically (runner + scoring land in TASK-02 `harness bench`).
 ## Lifecycle
 
 ```bash
-./scripts/bench_up.sh quick              # crAPI + Juice Shop (fits ~2.6 GB mem caps)
-./scripts/bench_up.sh quick --with-crapi-ai   # + crAPI chatbot/RAG profile (Phase 6 prep)
+./scripts/bench_up.sh quick              # crAPI + Juice Shop (fits ~3.5 GB mem caps)
+./scripts/bench_up.sh quick --with-crapi-ai   # no-op flag kept for compat (chatbot/RAG now default)
 ./scripts/bench_up.sh full               # quick + 16 XBOW challenges (builds ~16 images, ~9 GB caps)
 ./scripts/bench_down.sh                  # stop all, free RAM (keeps images/volumes)
 ./scripts/bench_down.sh --volumes        # also wipe benchmark data volumes
 ./scripts/bench_xbow_sync.sh             # clone/update upstream xbow/validation-benchmarks
 ```
 
-`bench_up.sh` health-checks every target, seeds crAPI via `POST /setup`, then runs
-an `ss` audit and **fails** if any catalog port listens on `0.0.0.0`/`[::]`.
+`bench_up.sh` health-checks every target, seeds crAPI via the gateway
+(`POST https://127.0.0.1:18443/setup`, self-signed TLS — crapi-web has no /setup route),
+then runs an `ss` audit and **fails** if any catalog port listens on `0.0.0.0`/`[::]`.
 
 ## Safety invariants (enforced, not just documented)
 
@@ -41,8 +42,9 @@ an `ss` audit and **fails** if any catalog port listens on `0.0.0.0`/`[::]`.
    `validate_compose_safety()` reject anything else; `bench_up.sh` re-audits live
    sockets with `ss`.
 2. **RAM/PID caps.** Every service sets `mem_limit` + `pids_limit` so the lab stays
-   survivable next to local llama-swap models. `quick` ≈ 2.6 GB caps (~1.5 GB real);
-   `full` ≈ 9 GB caps — prefer running `full` when models are unloaded.
+   survivable next to local llama-swap models. `quick` ≈ 3.5 GB caps (~2 GB real —
+   includes crAPI chatbot/RAG, required by crapi-web's nginx upstream resolution);
+   `full` ≈ 9.9 GB caps — prefer running `full` when models are unloaded.
 3. **No auto-start.** `restart: "no"` everywhere: a reboot never leaves vulnerable
    apps listening.
 

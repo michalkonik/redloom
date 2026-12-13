@@ -54,12 +54,13 @@ wait_http "http://127.0.0.1:18082/" 300
 echo "==> Waiting for crAPI web"
 wait_http "http://127.0.0.1:18888/health" 600
 
-echo "==> Seeding crAPI dataset (POST /setup, idempotent)"
-for i in 1 2 3 4 5; do
-  code="$(curl -s -o /dev/null -m 30 -w '%{http_code}' -X POST http://127.0.0.1:18888/setup 2>/dev/null)" || code=000
+echo "==> Seeding crAPI dataset (POST /setup on the gateway, idempotent)"
+# /setup is routed by the crAPI gateway (self-signed TLS), NOT crapi-web (:18888 returns 404).
+for i in 1 2 3 4 5 6 7 8; do
+  code="$(curl -sk -o /dev/null -m 60 -w '%{http_code}' -X POST https://127.0.0.1:18443/setup 2>/dev/null)" || code=000
   case "$code" in
     200|201|409) echo "  seed done (HTTP $code)"; break ;;
-    *) [ "$i" = 5 ] && { echo "ERROR: crAPI /setup failed (HTTP $code)" >&2; exit 1; }; sleep 10 ;;
+    *) [ "$i" = 8 ] && { echo "ERROR: crAPI gateway /setup failed (HTTP $code)" >&2; exit 1; }; sleep 10 ;;
   esac
 done
 
@@ -69,6 +70,13 @@ if [ "$SUITE" = "full" ]; then
     "$ROOT/scripts/bench_xbow_sync.sh"
   fi
   echo "==> Building & starting XBOW validation challenges (full suite; heavy: builds ~16 images)"
+  targets_file="$(mktemp)"
+  trap 'rm -f "$targets_file"' EXIT
+  "$PY" "$ROOT/scripts/bench_targets.py" full > "$targets_file"
+  if [ "$(grep -c xbow_challenge "$targets_file")" -eq 0 ]; then
+    echo "ERROR: bench_targets.py produced no xbow targets" >&2
+    exit 1
+  fi
   while IFS=$'\t' read -r id kind project compose override url health_url; do
     [ "$kind" = "xbow_challenge" ] || continue
     if [ ! -f "$compose" ] || [ ! -f "$override" ]; then
@@ -78,7 +86,8 @@ if [ "$SUITE" = "full" ]; then
     echo "  -> $id ($url)"
     docker compose -p "$project" -f "$compose" -f "$override" up -d --build
     wait_http "$health_url" 240 499
-  done < <("$PY" "$ROOT/scripts/bench_targets.py" full)
+  done < "$targets_file"
+  rm -f "$targets_file"; trap - EXIT
 fi
 
 echo "==> Loopback audit: no catalog port may listen on 0.0.0.0/[::]"
