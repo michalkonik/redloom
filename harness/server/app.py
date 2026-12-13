@@ -518,6 +518,121 @@ def create_app(
         rt.onboarding.mark_setup_complete(diag, base_url, primary, util)
         return {"setup_completed": True, "state": rt.onboarding.load_setup_state()}
 
+    def _build_mission_chat_context(orch: MissionOrchestrator) -> dict[str, Any]:
+        findings = orch.store.list_findings(orch.mission_id)
+        tries = orch.store.list_tries(orch.mission_id)
+        keep_count = sum(1 for t in tries if str(t.get("outcome_class") or "") in ("PROOF_A", "PROOF_B", "SIGNAL_GAIN"))
+        tool_counts: dict[str, int] = {}
+        for t in tries:
+            tn = str(t.get("tool_name") or "").strip()
+            if tn:
+                tool_counts[tn] = tool_counts.get(tn, 0) + 1
+        tier_a = [f for f in findings if str(f.get("tier") or "").upper() == "TIER_A"]
+        tier_b = [f for f in findings if str(f.get("tier") or "").upper() == "TIER_B"]
+        bounty_reports = list(getattr(orch, "bounty_reports_created", []) or [])
+        profile_summary: dict[str, Any] = {}
+        tp = getattr(orch, "target_profile", None)
+        if tp is not None:
+            profile_summary = {
+                "technologies": list(getattr(tp, "technologies", []) or [])[:25],
+                "packages": list(getattr(tp, "packages", []) or [])[:30],
+                "known_cves": list(getattr(tp, "known_cves", []) or [])[:25],
+                "open_ports": list(getattr(tp, "open_ports", []) or [])[:20],
+            }
+        return {
+            "mission_id": orch.mission_id,
+            "target": orch.target,
+            "status": orch.status.value,
+            "autonomy_mode": orch.gate.mode.value,
+            "step_num": orch.step_num,
+            "bounty_id": getattr(orch, "bounty_id", ""),
+            "findings_count": len(findings),
+            "tier_a_count": len(tier_a),
+            "tier_b_count": len(tier_b),
+            "findings": [
+                {
+                    "tier": f.get("tier", ""),
+                    "severity": f.get("severity", ""),
+                    "title": f.get("title", ""),
+                    "cve_cwe": f.get("cve_cwe", ""),
+                    "affected_asset": f.get("affected_asset", ""),
+                    "verifier_type": f.get("verifier_type", ""),
+                    "proof_summary": str(f.get("proof_summary") or "")[:300],
+                }
+                for f in findings[:25]
+            ],
+            "bounty_reports_created": bounty_reports,
+            "bounty_reward_qualified": bool(bounty_reports or tier_a),
+            "tries_count": len(tries),
+            "keep_count": keep_count,
+            "discard_count": max(0, len(tries) - keep_count),
+            "tools_used": tool_counts,
+            "iterations": orch.iterations_counted,
+            "iteration_floor": rt.config.mission.min_iterations,
+            "iteration_ceiling": rt.config.mission.max_iterations,
+            "wave": orch.current_wave,
+            "coverage": orch.coverage.snapshot(orch.mission_id),
+            "target_profile": profile_summary,
+            "report_md_path": str((orch.last_report_paths or {}).get("markdown") or (orch.mission_dir / "reports" / "report.md")),
+        }
+
+    def _load_latest_disk_mission_context() -> dict[str, Any] | None:
+        if not rt.missions_dir.exists():
+            return None
+        dirs = sorted(
+            (d for d in rt.missions_dir.iterdir() if d.is_dir() and (d / "mission.db").exists()),
+            key=lambda d: d.stat().st_mtime,
+            reverse=True,
+        )
+        if not dirs:
+            return None
+        latest_dir = dirs[0]
+        try:
+            store = MissionStore(latest_dir)
+            mid = latest_dir.name
+            m = store.get_mission(mid)
+            if not m:
+                return None
+            findings = store.list_findings(mid)
+            tries = store.list_tries(mid)
+            tool_counts: dict[str, int] = {}
+            for t in tries:
+                tn = str(t.get("tool_name") or "").strip()
+                if tn:
+                    tool_counts[tn] = tool_counts.get(tn, 0) + 1
+            tier_a = [f for f in findings if str(f.get("tier") or "").upper() == "TIER_A"]
+            tier_b = [f for f in findings if str(f.get("tier") or "").upper() == "TIER_B"]
+            return {
+                "mission_id": mid,
+                "target": str(m.get("target") or ""),
+                "status": str(m.get("status") or "COMPLETE"),
+                "autonomy_mode": str(m.get("autonomy_mode") or "autonomous"),
+                "step_num": len(tries),
+                "bounty_id": "",
+                "findings_count": len(findings),
+                "tier_a_count": len(tier_a),
+                "tier_b_count": len(tier_b),
+                "findings": [
+                    {
+                        "tier": f.get("tier", ""),
+                        "severity": f.get("severity", ""),
+                        "title": f.get("title", ""),
+                        "cve_cwe": f.get("cve_cwe", ""),
+                        "affected_asset": f.get("affected_asset", ""),
+                        "verifier_type": f.get("verifier_type", ""),
+                        "proof_summary": str(f.get("proof_summary") or "")[:300],
+                    }
+                    for f in findings[:25]
+                ],
+                "bounty_reports_created": [],
+                "bounty_reward_qualified": bool(tier_a),
+                "tries_count": len(tries),
+                "tools_used": tool_counts,
+                "report_md_path": str(latest_dir / "reports" / "report.md"),
+            }
+        except Exception:
+            return None
+
     # --- Conversational Flexible Operator Chat ---
     @app.post("/api/chat")
     async def operator_chat(req: ChatMessageRequest):
@@ -526,28 +641,20 @@ def create_app(
         if req.mission_id and req.mission_id in rt.missions:
             active_orch = rt.missions[req.mission_id]
         else:
-            # Auto-attach to the latest actively running mission if the UI did not pass mission_id
+            # Prefer an actively running mission; otherwise attach the most recent completed mission
+            # so post-mission Q&A ("what are the 7 findings?", "did you earn the bounty?") has full context.
             running = [
                 o for o in rt.missions.values()
                 if o.status.value not in ("COMPLETE", "STOPPED", "FAILED")
             ]
             if running:
                 active_orch = running[-1]
+            elif rt.missions:
+                active_orch = list(rt.missions.values())[-1]
         if active_orch is not None:
-            active_info = {
-                "mission_id": active_orch.mission_id,
-                "target": active_orch.target,
-                "status": active_orch.status.value,
-                "autonomy_mode": active_orch.gate.mode.value,
-                "step_num": active_orch.step_num,
-                "findings_count": len(active_orch.store.list_findings(active_orch.mission_id)),
-                "tries_count": len(active_orch.store.list_tries(active_orch.mission_id)),
-                "iterations": active_orch.iterations_counted,
-                "iteration_floor": rt.config.mission.min_iterations,
-                "iteration_ceiling": rt.config.mission.max_iterations,
-                "wave": active_orch.current_wave,
-                "coverage": active_orch.coverage.snapshot(active_orch.mission_id),
-            }
+            active_info = _build_mission_chat_context(active_orch)
+        else:
+            active_info = _load_latest_disk_mission_context()
 
         raw_attachments = [a.model_dump() for a in req.attachments[:5]]
         try:
@@ -848,26 +955,81 @@ def create_app(
 
     @app.get("/api/architecture")
     async def get_architecture():
+        from harness.core.attack_catalog import build_live_attack_catalog
+
         snap = rt.chat_agent.get_architecture_snapshot()
-        # Overlay active MissionOrchestrator tool/hypotheses if a background mission is running
+        # Overlay active (or most recent) MissionOrchestrator tool/hypotheses/plan state
         active_orchs = [
             o for o in rt.missions.values()
             if o.status.value not in ("COMPLETE", "STOPPED", "FAILED")
         ]
-        if active_orchs and not rt.chat_agent.is_running:
-            orch = active_orchs[-1]
+        target_orch = active_orchs[-1] if active_orchs else (list(rt.missions.values())[-1] if rt.missions else None)
+        if target_orch is not None and not rt.chat_agent.is_running:
+            orch = target_orch
+            is_live = orch.status.value not in ("COMPLETE", "STOPPED", "FAILED")
             act = orch.get_activity_snapshot()
-            snap["core"]["active_phase"] = act.get("phase", "IDLE")
-            snap["core"]["active_tool"] = act.get("tool", "")
+            active_tool = str(act.get("tool") or "") if is_live else ""
+            snap["core"]["active_phase"] = act.get("phase", "IDLE") if is_live else orch.status.value
+            snap["core"]["active_tool"] = active_tool
             snap["core"]["target"] = orch.target
-            if act.get("tool"):
-                for t in snap["tools"]:
-                    if t["tool"] == act["tool"]:
-                        t["status"] = "RUNNING"
-                        t["active_detail"] = act.get("detail", "")
+
+            tries = orch.store.list_tries(orch.mission_id)
+            hyps = orch.store.list_hypotheses(orch.mission_id)
+            completed_tools: set[str] = {str(tr.get("tool_name") or "").lower() for tr in tries if tr.get("tool_name")}
+            completed_layers: set[str] = set()
+            active_layers: set[str] = set()
+            planned_layers: set[str] = set()
+            planned_tools: set[str] = set()
+
+            # Include planned tools/harnesses from Phase-0c AssessmentPlan
+            aplan = getattr(orch, "assessment_plan", None)
+            if aplan is not None and is_live:
+                for st in (getattr(aplan, "selected_tools", None) or []):
+                    tname = str(st.get("tool") if isinstance(st, dict) else st).strip().lower()
+                    if tname and tname not in completed_tools:
+                        planned_tools.add(tname)
+                for sh in (getattr(aplan, "selected_harnesses", None) or []):
+                    hname = str(sh.get("name") if isinstance(sh, dict) else sh).strip().lower()
+                    if hname and hname not in completed_tools:
+                        planned_tools.add(hname)
+
+            for h in hyps:
+                h_status = str(h.get("status") or "").upper()
+                h_layer = str(h.get("layer") or "").lower()
+                if not h_layer:
+                    continue
+                if h_status == "ACTIVE" and is_live:
+                    active_layers.add(h_layer)
+                elif h_status == "PENDING" and is_live:
+                    planned_layers.add(h_layer)
+                elif h_status in ("EXHAUSTED", "VERIFIED", "COMPLETED"):
+                    completed_layers.add(h_layer)
+
+            # Overlay live RUNNING / PLANNED / COMPLETED statuses onto every tool block
+            for t in snap["tools"]:
+                t_low = str(t["tool"]).lower()
+                t_aliases = {t_low, *(str(a).lower() for a in (t.get("aliases") or []))}
+                if active_tool and active_tool.lower() in t_aliases:
+                    t["status"] = "RUNNING"
+                    t["active_detail"] = act.get("detail", "")
+                elif t_aliases & planned_tools:
+                    t["status"] = "PLANNED"
+                elif t_aliases & completed_tools:
+                    t["status"] = "COMPLETED"
+                    t["run_count"] = sum(1 for tr in tries if str(tr.get("tool_name") or "").lower() in t_aliases)
+
+            snap["attack_types"] = build_live_attack_catalog(
+                tools_catalog=snap["tools"],
+                active_tool=active_tool,
+                active_layers=active_layers,
+                planned_layers=planned_layers,
+                planned_tools=planned_tools,
+                completed_layers=completed_layers,
+                completed_tools=completed_tools,
+            )
+
             # Build mission chronological plan from tries + open hypotheses
             mission_plan: list[dict[str, Any]] = []
-            tries = orch.store.list_tries(orch.mission_id)
             for idx, tr in enumerate(tries, 1):
                 mission_plan.append(
                     {
@@ -882,7 +1044,7 @@ def create_app(
                     }
                 )
             next_step = len(mission_plan) + 1
-            for h in orch.store.list_hypotheses(orch.mission_id):
+            for h in hyps:
                 if h["status"] in ("PENDING", "ACTIVE"):
                     mission_plan.append(
                         {
@@ -890,7 +1052,7 @@ def create_app(
                             "tool": h["layer"],
                             "target": orch.target,
                             "args": [],
-                            "status": "RUNNING" if h["status"] == "ACTIVE" else "PLANNED",
+                            "status": "RUNNING" if (h["status"] == "ACTIVE" and is_live) else "PLANNED",
                             "rationale": h["title"],
                             "duration_s": None,
                             "adapted": "Follow-up" in h["title"],
@@ -900,6 +1062,15 @@ def create_app(
             if mission_plan:
                 snap["plan"] = mission_plan
         return snap
+
+    @app.get("/api/attacks")
+    async def get_attack_types():
+        snap = await get_architecture()
+        return {
+            "attack_types": snap.get("attack_types") or [],
+            "tools": snap.get("tools") or [],
+            "core": snap.get("core") or {},
+        }
 
     # --- Missions & Live Orchestrator Controls ---
     @app.get("/api/missions")

@@ -139,6 +139,23 @@ class SubHarnessAdapter(ToolAdapter):
         self.binary_name = name
         self.default_risk = default_risk
 
+    def binary_available(self, tools_root=None) -> bool:
+        import shutil
+        from pathlib import Path
+
+        root = Path(tools_root).expanduser() if tools_root else Path("~/.tools").expanduser()
+        hyphen = self.name.replace("_", "-")
+        candidates = [
+            root / "venvs" / self.name / "bin" / self.name,
+            root / "venvs" / hyphen / "bin" / hyphen,
+            root / "venvs" / self.name,
+            root / "src" / self.name,
+            root / "src" / hyphen,
+        ]
+        if any(p.exists() for p in candidates):
+            return True
+        return bool(shutil.which(self.name) or shutil.which(hyphen))
+
     def parse_output(
         self,
         *,

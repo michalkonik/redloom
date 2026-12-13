@@ -30,5 +30,19 @@ class StrixCtlAdapter(BuiltinProbeAdapter):
     default_risk = RiskLevel.INTRUSIVE
 
     def binary_available(self, tools_root: Path | None = None) -> bool:
-        binary = os.environ.get("BH_STRIX_BIN", "~/.venvs/strix/bin/strix")
-        return Path(binary).expanduser().exists()
+        import shutil
+
+        candidates: list[Path] = []
+        env_bin = os.environ.get("BH_STRIX_BIN", "").strip()
+        if env_bin:
+            candidates.append(Path(env_bin).expanduser())
+        root = Path(tools_root).expanduser() if tools_root else Path("~/.tools").expanduser()
+        candidates.extend(
+            [
+                root / "venvs" / "strix" / "bin" / "strix",
+                Path("~/.venvs/strix/bin/strix").expanduser(),
+            ]
+        )
+        if any(p.exists() for p in candidates):
+            return True
+        return bool(shutil.which("strix"))

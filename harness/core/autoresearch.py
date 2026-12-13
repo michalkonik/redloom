@@ -205,6 +205,8 @@ class TargetProfile:
         self.open_ports: list[dict[str, Any]] = []
         self.services: list[str] = []
         self.technologies: list[str] = []
+        self.packages: list[dict[str, Any]] = []
+        self.known_cves: list[dict[str, Any]] = []
         self.endpoints: list[str] = []
         self.params: list[str] = []
         self.auth_surfaces: list[str] = []
@@ -244,6 +246,8 @@ class TargetProfile:
         self.open_ports = [p for p in data.get("open_ports") or [] if isinstance(p, dict)]
         self.services = [str(s) for s in data.get("services") or []]
         self.technologies = [str(t) for t in data.get("tech_stack") or data.get("technologies") or []]
+        self.packages: list[dict[str, Any]] = [p for p in data.get("packages") or [] if isinstance(p, dict)]
+        self.known_cves: list[dict[str, Any]] = [c for c in data.get("known_cves") or [] if isinstance(c, dict)]
         self.endpoints = [str(e) for e in data.get("endpoints") or data.get("endpoint_samples") or []]
         self.params = [str(p) for p in data.get("params") or []]
         self.auth_surfaces = [str(a) for a in data.get("auth_surfaces") or []]
@@ -271,6 +275,8 @@ class TargetProfile:
             "services": self.services,
             "tech_stack": self.technologies,  # legacy key kept for resume compatibility
             "technologies": self.technologies,
+            "packages": self.packages,
+            "known_cves": self.known_cves,
             "endpoint_samples": self.endpoints[:60],  # legacy key kept
             "endpoints": self.endpoints,
             "endpoint_count": len(self.endpoints),

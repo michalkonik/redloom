@@ -626,6 +626,36 @@ def mode_side_door(target: str, client: httpx.Client, *, timeout_s: float,
     for base in hosts:
         if deadline_partial:
             break
+        # Capture SPA / catch-all soft-404 baseline so an app returning 200 index.html for
+        # every unknown route never triggers false-positive side-door findings.
+        soft404_status: int | None = None
+        soft404_title = ""
+        soft404_len = 0
+        soft404_prefix = ""
+        try:
+            probe_r = _bounded(
+                client,
+                "GET",
+                base.rstrip("/") + "/__bh_nonexistent_soft404_probe_9e4f2a__",
+                cap=65_536,
+                timeout=min(timeout_s, 6.0),
+                follow_redirects=True,
+                headers={"User-Agent": USER_AGENT},
+            )
+            soft404_status = probe_r.status_code
+            if soft404_status == 200:
+                soft404_title = _title(probe_r.text).lower()
+                soft404_len = len(probe_r.text)
+                soft404_prefix = probe_r.text[:512].strip().lower()
+                signals["spa_soft404_baseline"] = {
+                    "host": base,
+                    "status": soft404_status,
+                    "title": soft404_title,
+                    "body_len": soft404_len,
+                }
+        except Exception:
+            pass
+
         for path in SIDE_DOOR_PATHS:
             if _expired(deadline):
                 deadline_partial = True
@@ -636,6 +666,13 @@ def mode_side_door(target: str, client: httpx.Client, *, timeout_s: float,
                              follow_redirects=True, headers={"User-Agent": USER_AGENT})
             except Exception:
                 continue
+            if r.status_code == 200 and soft404_status == 200:
+                cur_title = _title(r.text).lower()
+                cur_len = len(r.text)
+                cur_prefix = r.text[:512].strip().lower()
+                near_same_len = soft404_len > 0 and abs(cur_len - soft404_len) <= max(64, int(soft404_len * 0.05))
+                if (cur_prefix and cur_prefix == soft404_prefix) or (cur_title and cur_title == soft404_title and near_same_len):
+                    continue
             if r.status_code in (200, 401, 403) and r.status_code != 0:
                 endpoints.append(url)
             if r.status_code != 200:
@@ -643,8 +680,9 @@ def mode_side_door(target: str, client: httpx.Client, *, timeout_s: float,
                     panel_hits.append({"url": url, "status_code": 401, "product": "auth-protected panel"})
                 continue
             body = r.text.lower()
+            hdr_blob = " ".join(f"{k.lower()}: {str(v).lower()}" for k, v in (r.headers or {}).items())
             for product, markers, sev in SIDE_DOOR_FINGERPRINTS:
-                if any(m.lower() in body or m.lower() in path.lower() for m in markers):
+                if any(m.lower() in body or m.lower() in hdr_blob for m in markers):
                     panel_hits.append({"url": url, "status_code": 200, "product": product, "severity": sev,
                                        "title": _title(r.text)})
                     break

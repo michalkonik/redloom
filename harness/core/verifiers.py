@@ -319,11 +319,14 @@ class DeterministicVerifier:
         if vtype == "cve_kev_match":
             cve_cwe = str(candidate.get("cve_cwe", "")).strip()
             template_id = str(candidate.get("template_id", "")).strip()
+            sev_obj = _parse_severity(candidate.get("severity", "HIGH"))
+            if sev_obj == Severity.INFO:
+                return None
             if not (CVE_PATTERN.search(cve_cwe) or CVE_PATTERN.search(title) or template_id):
                 return None
             return VerifiedFinding(
                 tier=FindingTier.TIER_B,
-                severity=_parse_severity(candidate.get("severity", "HIGH")),
+                severity=sev_obj,
                 title=title,
                 cve_cwe=cve_cwe,
                 affected_asset=asset,
@@ -338,11 +341,12 @@ class DeterministicVerifier:
             )
 
         if vtype in ("exposed_port_or_service", "tls_crypto_weakness", "secret_or_sast_match", "account_posture_exposure"):
-            if not proof:
+            sev_obj = _parse_severity(candidate.get("severity", "HIGH"))
+            if not proof or sev_obj == Severity.INFO:
                 return None
             return VerifiedFinding(
                 tier=FindingTier.TIER_B,
-                severity=_parse_severity(candidate.get("severity", "HIGH")),
+                severity=sev_obj,
                 title=title,
                 cve_cwe=str(candidate.get("cve_cwe", "")),
                 affected_asset=asset,

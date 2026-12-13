@@ -339,11 +339,12 @@ function setArchToolState(toolName, patch) {
   const key = String(toolName || "").toLowerCase();
   let matched = false;
   for (const t of archState.tools) {
-    if (t.tool.toLowerCase() === key) {
+    const aliases = Array.isArray(t.aliases) ? t.aliases.map((a) => String(a).toLowerCase()) : [];
+    if (t.tool.toLowerCase() === key || aliases.includes(key)) {
       Object.assign(t, patch);
       matched = true;
     } else if (patch.status === "RUNNING" && t.status === "RUNNING") {
-      t.status = t.run_count > 0 ? "DONE" : "READY";
+      t.status = t.run_count > 0 ? "COMPLETED" : "READY";
       t.active_detail = "";
     }
   }
@@ -351,6 +352,18 @@ function setArchToolState(toolName, patch) {
     if (patch.status === "RUNNING") {
       archState.core.active_tool = key;
       archState.core.active_phase = "EXECUTING_TOOL";
+      if (Array.isArray(archState.attack_types)) {
+        for (const a of archState.attack_types) {
+          const mapped = [...(a.tools || []), ...(a.ai_harnesses || [])].map((x) => String(x).toLowerCase());
+          if (mapped.includes(key) || (key === "strixctl" && mapped.includes("strix"))) {
+            a.status = "RUNNING";
+            a.active_tool = key;
+          } else if (a.status === "RUNNING") {
+            a.status = "COMPLETED";
+            a.active_tool = "";
+          }
+        }
+      }
     } else if (archState.core.active_tool === key) {
       archState.core.active_tool = "";
     }
@@ -432,15 +445,23 @@ function renderArchitecture() {
           const st = t.status || (t.ready ? "READY" : "MISSING");
           const badgeCls =
             st === "RUNNING" ? "badge-GREEN" :
-            st === "DONE" ? "badge-info" :
+            st === "PLANNED" ? "badge-YELLOW" :
+            st === "COMPLETED" || st === "DONE" ? "badge-info" :
             st === "ERROR" ? "badge-RED" : "badge-muted";
           const exp = expandedTools.has(t.tool);
+          const isHarness = Boolean(t.is_ai_harness);
+          const kindBadge = isHarness
+            ? `<span class="badge badge-harness">AI HARNESS</span>`
+            : t.kind === "native_probe"
+              ? `<span class="badge badge-probe">NATIVE</span>`
+              : `<span class="badge badge-cli">TOOL</span>`;
           return `
-            <div class="tool-block status-${escapeHtml(st)} ${exp ? "expanded" : ""}" onclick="toggleToolBlock('${escapeHtml(t.tool)}')">
+            <div class="tool-block status-${escapeHtml(st)} ${isHarness ? "is-ai-harness" : ""} ${exp ? "expanded" : ""}" onclick="toggleToolBlock('${escapeHtml(t.tool)}')">
               <div class="tool-block-head">
                 <span class="tool-block-name">${escapeHtml(t.tool)}</span>
-                <span class="badge ${badgeCls}">${st === "RUNNING" ? "ACTIVE" : escapeHtml(st)}</span>
+                <span class="row" style="gap:4px;">${kindBadge}<span class="badge ${badgeCls}">${st === "RUNNING" ? "ACTIVE" : escapeHtml(st)}</span></span>
               </div>
+              ${t.specialization ? `<div class="tool-block-spec">${isHarness ? "<strong>Specialization:</strong> " : ""}${escapeHtml(t.specialization)}</div>` : ""}
               ${t.active_detail && st === "RUNNING" ? `<div class="tool-block-live">${escapeHtml(t.active_detail)}</div>` : ""}
               <div class="tool-block-desc">${escapeHtml(t.description || "")}</div>
               ${(t.run_count > 0 || exp) ? `
@@ -456,6 +477,8 @@ function renderArchitecture() {
       </div>
     </div>
   `).join("");
+
+  renderAttackTypes();
 
   if (!plan.length) {
     planEl.innerHTML = `<div class="msg system">No active plan yet. Ask the agent to discover your LAN or investigate a target in chat.</div>`;
@@ -487,6 +510,98 @@ function renderArchitecture() {
       `;
     }).join("");
   }
+}
+
+function renderAttackTypes() {
+  const container = document.getElementById("attacks-catalog-list");
+  const cntBadge = document.getElementById("cnt-attacks-active");
+  const filterInput = document.getElementById("attacks-filter");
+  if (!container) return;
+
+  const attacks = Array.isArray(archState.attack_types) ? archState.attack_types : [];
+  const runningCnt = attacks.filter((a) => a.status === "RUNNING").length;
+  const plannedCnt = attacks.filter((a) => a.status === "PLANNED").length;
+  if (cntBadge) {
+    cntBadge.textContent = runningCnt > 0 ? `${runningCnt} LIVE` : plannedCnt > 0 ? `${plannedCnt} PLAN` : `${attacks.length}`;
+    cntBadge.classList.toggle("alert", runningCnt > 0);
+  }
+  if (!attacks.length) {
+    container.innerHTML = `<div class="msg system">No attack types loaded yet. Click Refresh to load the live catalog.</div>`;
+    return;
+  }
+
+  const q = (filterInput ? filterInput.value : "").trim().toLowerCase();
+  const filtered = q
+    ? attacks.filter((a) => {
+        const hay = [
+          a.name,
+          a.category,
+          a.description,
+          a.bounty_impact,
+          ...(a.suitable_targets || []),
+          ...(a.tools || []),
+          ...(a.ai_harnesses || []),
+        ].join(" ").toLowerCase();
+        return hay.includes(q);
+      })
+    : attacks;
+
+  if (!filtered.length) {
+    container.innerHTML = `<div class="msg system">No attack types match "${escapeHtml(q)}".</div>`;
+    return;
+  }
+
+  const groups = {};
+  for (const a of filtered) {
+    const cat = a.category || "Security Assessments";
+    if (!groups[cat]) groups[cat] = [];
+    groups[cat].push(a);
+  }
+
+  container.innerHTML = Object.entries(groups).map(([cat, list]) => `
+    <div class="attack-group">
+      <div class="attack-group-title">${escapeHtml(cat)} (${list.length})</div>
+      <div class="attack-grid">
+        ${list.map((a) => {
+          const st = String(a.status || "IDLE").toUpperCase();
+          const stBadge =
+            st === "RUNNING" ? `<span class="badge badge-GREEN">EXECUTING NOW${a.active_tool ? `: ${escapeHtml(a.active_tool)}` : ""}</span>` :
+            st === "PLANNED" ? `<span class="badge badge-YELLOW">PLANNED</span>` :
+            st === "COMPLETED" ? `<span class="badge badge-info">TESTED</span>` :
+            `<span class="badge badge-muted">READY</span>`;
+          const targetsHtml = (a.suitable_targets || []).map((t) => `<span class="target-chip">${escapeHtml(t)}</span>`).join("");
+          const harnessesHtml = (a.ai_harnesses || []).map((h) => `<span class="harness-chip">${escapeHtml(h)}</span>`).join("");
+          const toolsHtml = (a.tools || []).map((t) => `<span class="tool-chip">${escapeHtml(t)}</span>`).join("");
+          return `
+            <div class="attack-card status-${escapeHtml(st)}">
+              <div class="attack-card-head">
+                <div class="attack-card-title">${escapeHtml(a.name)}</div>
+                ${stBadge}
+              </div>
+              <div class="attack-card-desc">${escapeHtml(a.description || "")}</div>
+              <div class="attack-chips-row">
+                <span class="attack-chip-label">Targets:</span>
+                ${targetsHtml}
+              </div>
+              ${harnessesHtml ? `
+                <div class="attack-chips-row">
+                  <span class="attack-chip-label">AI Harnesses:</span>
+                  ${harnessesHtml}
+                </div>
+              ` : ""}
+              ${toolsHtml ? `
+                <div class="attack-chips-row">
+                  <span class="attack-chip-label">Tools:</span>
+                  ${toolsHtml}
+                </div>
+              ` : ""}
+              ${a.bounty_impact ? `<div class="attack-impact"><strong>Bounty Impact:</strong> ${escapeHtml(a.bounty_impact)}</div>` : ""}
+            </div>
+          `;
+        }).join("")}
+      </div>
+    </div>
+  `).join("");
 }
 
 function setDetectedTarget(target) {
