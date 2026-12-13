@@ -521,63 +521,85 @@ def create_app(
             }
 
         raw_attachments = [a.model_dump() for a in req.attachments[:5]]
-        turn = await rt.chat_agent.handle_message(
-            req.message,
-            active_mission=active_info,
-            autonomy_mode=req.autonomy_mode,
-            extra_allowlist=req.extra_allowlist,
-            offensive_mode=(req.offensive_mode or rt.config.offensive.default_mode),
-            attachments=raw_attachments,
-        )
-        started_mission_id: str | None = None
-
-        if turn.should_start_mission and turn.detected_target:
-            # Start a mission automatically from the target detected in chat!
-            extra_cidrs = [x.strip() for x in req.extra_allowlist if "/" in x]
-            extra_hosts = [x.strip() for x in req.extra_allowlist if x.strip() and "/" not in x]
-            mission_attachments = list(req.attachments[:5])
-            bounty_att = (turn.metadata or {}).get("bounty_attachment")
-            if isinstance(bounty_att, dict) and bounty_att.get("content"):
-                mission_attachments.append(AttachmentPayload(**bounty_att))
-            start_req = StartMissionRequest(
-                prompt=req.message if not bounty_att else f"/pen-test-app {turn.detected_target} (bounty brief attached)",
-                target=turn.detected_target,
+        try:
+            turn = await rt.chat_agent.handle_message(
+                req.message,
+                active_mission=active_info,
                 autonomy_mode=req.autonomy_mode,
+                extra_allowlist=req.extra_allowlist,
                 offensive_mode=(req.offensive_mode or rt.config.offensive.default_mode),
-                written_authorization_ref="operator-chat-turn",
-                cidrs=list(dict.fromkeys(turn.detected_cidrs + extra_cidrs)),
-                hosts=list(dict.fromkeys(turn.detected_hosts + extra_hosts)),
-                urls=turn.detected_urls,
-                attachments=mission_attachments[:5],
-                bounty_id=str((turn.metadata or {}).get("bounty_id") or ""),
+                attachments=raw_attachments,
             )
-            started = await create_and_start_mission(start_req)
-            started_mission_id = started["mission_id"]
-        elif turn.should_steer_mission and active_orch is not None:
-            steer_text = req.message
-            if raw_attachments:
-                att_summary = "\n\n".join(
-                    f"[Attached File: {a['filename']}]\n{a['content'][:4000]}"
-                    for a in raw_attachments
-                    if a.get("content")
+            started_mission_id: str | None = None
+
+            if turn.should_start_mission and turn.detected_target:
+                # Start a mission automatically from the target detected in chat!
+                extra_cidrs = [x.strip() for x in req.extra_allowlist if "/" in x and not x.strip().startswith(("http://", "https://"))]
+                extra_hosts = [x.strip() for x in req.extra_allowlist if x.strip() and "/" not in x]
+                mission_attachments = list(req.attachments[:5])
+                bounty_att = (turn.metadata or {}).get("bounty_attachment")
+                if isinstance(bounty_att, dict) and bounty_att.get("content"):
+                    mission_attachments.append(AttachmentPayload(**bounty_att))
+                eff_offensive = (
+                    req.offensive_mode
+                    or str((turn.metadata or {}).get("recommended_offensive_mode") or "")
+                    or rt.config.offensive.default_mode
                 )
-                if att_summary:
-                    steer_text = f"{req.message}\n\n{att_summary}".strip()
-            active_orch.steer(steer_text)
-            await rt.hub.broadcast("chat", {"mission_id": active_orch.mission_id, "role": "operator", "content": steer_text})
+                mission_prompt = (
+                    req.message
+                    if not bounty_att
+                    else f"/pen-test-app {turn.detected_target}\n\nOperator request: {req.message}"
+                )
+                start_req = StartMissionRequest(
+                    prompt=mission_prompt,
+                    target=turn.detected_target,
+                    autonomy_mode=req.autonomy_mode,
+                    offensive_mode=eff_offensive,
+                    written_authorization_ref="operator-chat-turn",
+                    cidrs=list(dict.fromkeys(turn.detected_cidrs + extra_cidrs)),
+                    hosts=list(dict.fromkeys(turn.detected_hosts + extra_hosts)),
+                    urls=turn.detected_urls,
+                    attachments=mission_attachments[:5],
+                    bounty_id=str((turn.metadata or {}).get("bounty_id") or ""),
+                )
+                started = await create_and_start_mission(start_req)
+                started_mission_id = started["mission_id"]
+            elif turn.should_steer_mission and active_orch is not None:
+                steer_text = req.message
+                if raw_attachments:
+                    att_summary = "\n\n".join(
+                        f"[Attached File: {a['filename']}]\n{a['content'][:4000]}"
+                        for a in raw_attachments
+                        if a.get("content")
+                    )
+                    if att_summary:
+                        steer_text = f"{req.message}\n\n{att_summary}".strip()
+                active_orch.steer(steer_text)
+                await rt.hub.broadcast("chat", {"mission_id": active_orch.mission_id, "role": "operator", "content": steer_text})
 
-        if turn.detected_target:
-            await rt.hub.broadcast("target_detected", {"target": turn.detected_target, "mission_id": started_mission_id or req.mission_id})
+            if turn.detected_target:
+                await rt.hub.broadcast("target_detected", {"target": turn.detected_target, "mission_id": started_mission_id or req.mission_id})
 
-        return {
-            "reply": turn.reply,
-            "intent": turn.intent,
-            "detected_target": turn.detected_target,
-            "mission_id": started_mission_id or req.mission_id,
-            "started_mission": bool(started_mission_id),
-            "tool_runs": turn.tool_runs,
-            "findings": turn.findings,
-        }
+            return {
+                "reply": turn.reply,
+                "intent": turn.intent,
+                "detected_target": turn.detected_target,
+                "mission_id": started_mission_id or req.mission_id,
+                "started_mission": bool(started_mission_id),
+                "tool_runs": turn.tool_runs,
+                "findings": turn.findings,
+            }
+        except HTTPException:
+            raise
+        except Exception as exc:
+            rt.event_logger.error(
+                EventCategory.SYSTEM,
+                "CHAT_ENDPOINT_ERROR",
+                f"Unhandled error in /api/chat: {exc}",
+                component="server",
+                details={"message_preview": req.message[:200], "error_type": type(exc).__name__},
+            )
+            raise HTTPException(status_code=500, detail=f"Chat handler error ({type(exc).__name__}): {exc}")
 
     @app.post("/api/chat/stop")
     async def stop_chat_agent():
