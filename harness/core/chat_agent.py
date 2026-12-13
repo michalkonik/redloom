@@ -463,7 +463,12 @@ class OperatorChatAgent:
         diag = self.doctor.diagnose(extra_llm_endpoints=[self.router.config.base_url])
         net = inspect_local_network()
         installed_tools = [t["name"] for t in diag.tools if t["installed"]]
-        missing_tools = [t["name"] for t in diag.tools if not t["installed"]]
+        broken_tools = [
+            {"name": t["name"], "error": t.get("error", ""), "location": t.get("location", "")}
+            for t in diag.tools
+            if t.get("status") == "BROKEN"
+        ]
+        missing_tools = [t["name"] for t in diag.tools if t.get("status") == "MISSING"]
         return {
             "host": {
                 "os": f"{diag.os_name} {diag.architecture}",
@@ -485,6 +490,8 @@ class OperatorChatAgent:
             "tools": {
                 "installed_count": len(installed_tools),
                 "installed": installed_tools,
+                "broken_count": len(broken_tools),
+                "broken": broken_tools,
                 "missing_count": len(missing_tools),
                 "missing": missing_tools,
             },
@@ -556,7 +563,11 @@ class OperatorChatAgent:
             listed.add(adapter.name.lower())
         return catalog
 
-    def _full_architecture_tools(self, installed_set: set[str]) -> list[dict[str, Any]]:
+    def _full_architecture_tools(
+        self,
+        installed_set: set[str],
+        tool_health: dict[str, dict[str, Any]] | None = None,
+    ) -> list[dict[str, Any]]:
         """Complete categorized tool & complex AI sub-harness inventory with live status."""
         from harness.core.attack_catalog import build_enriched_tool_catalog
 
@@ -573,6 +584,7 @@ class OperatorChatAgent:
         return build_enriched_tool_catalog(
             tools_root=self.tools_root,
             installed_set=installed_set,
+            tool_health=tool_health,
             active_tool=self.active_tool,
             planned_tools=planned_tools,
             completed_tools=completed_tools,
@@ -580,14 +592,15 @@ class OperatorChatAgent:
             force_ready=self.custom_executor is not None,
         )
 
-    def get_architecture_snapshot(self) -> dict[str, Any]:
+    def get_architecture_snapshot(self, *, refresh: bool = False) -> dict[str, Any]:
         """Return live architecture graph state (core nodes, all tools/harnesses, attack types, dynamic plan)."""
         from harness.core.attack_catalog import build_live_attack_catalog
 
-        diag = self.doctor.diagnose(extra_llm_endpoints=[self.router.config.base_url])
+        diag = self.doctor.diagnose(extra_llm_endpoints=[self.router.config.base_url], refresh=refresh)
         installed_set = {t["name"] for t in diag.tools if t["installed"]}
+        tool_health = {str(t["name"]).lower(): t for t in diag.tools}
         mem = self.resource_guard.sample_memory()
-        tools = self._full_architecture_tools(installed_set)
+        tools = self._full_architecture_tools(installed_set, tool_health=tool_health)
         planned_tools = {
             str(step.get("tool") or "").lower()
             for step in self.current_plan

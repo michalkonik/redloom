@@ -63,9 +63,9 @@ Bounties Hunter routes local `llama-swap` roles (`config.yaml` → `llm.roles`) 
 
 ---
 
-## 4. Host-Wide Auto-Discovered Security Tools (`harness/core/tool_discovery.py`)
+## 4. Host-Wide Auto-Discovered Security Tools & Active Health Verification (`harness/core/tool_discovery.py`)
 
-When `offensive.auto_discover_installed_tools: true` (default), `AdapterRegistry` scans `~/.tools/bin`, `~/.tools/venvs/*/bin`, `~/.local/bin`, `~/.local/go/bin`, and `PATH` and automatically registers any installed binary not already covered by a first-class adapter as a `GenericCliAdapter`:
+When `offensive.auto_discover_installed_tools: true` (default), `AdapterRegistry` scans `~/.tools/bin`, `~/.tools/venvs/*/bin`, `~/.local/bin`, `~/.local/go/bin`, and `PATH` and runs cached active executable health probes (`discover_security_tools_health()` / `probe_executable()`). Only binaries that verify as **`READY`** are registered as `GenericCliAdapter`s; broken binaries, non-executable files, broken symlinks, and empty virtualenvs are classified as **`BROKEN`** and excluded from planner selection until repaired:
 
 | Category | Auto-Discovered Binaries |
 |---|---|
@@ -83,7 +83,7 @@ When `offensive.auto_discover_installed_tools: true` (default), `AdapterRegistry
 ## 5. Containerization (`cybersec-kali`) & Binary-Availability Gate
 
 - **Cgroup-Capped Container Execution (`docker/cybersec-kali/`):** Tools marked `requires_kali=True` (`nmap`, `testssl`, `db_client`, `wifite2`, `routersploit`, `binwalk`, `arp-scan`, `avahi-browse`, `responder`, `bettercap`, `spooftooph`) can run either natively on the host or inside the `cybersec-kali` container via `kali-run` with `--memory 4g --pids-limit 256` (`--memory 6g` for heavy tools).
-- **Binary-Availability Efficiency Gate (`ToolAdapter.binary_available()`):** Before planning or executing any action, `HypothesisPlanner` verifies that the required executable exists on the host (and for `kali-run` wrappers, caches a one-time inner binary check). Missing binaries are skipped automatically so campaigns never waste iterations on exit-127 failures and pivot immediately to installed tools or built-in Python probes.
+- **Active 3-State Health Verification & Binary-Availability Gate (`HostDoctor` + `ToolAdapter.binary_available()`):** `HostDoctor` actively verifies every curated tool and sub-harness (`--version` / `--help`, 5 s timeout, cached per process with `POST /api/doctor/refresh` and `harness doctor --refresh`) into `READY`, `BROKEN`, or `MISSING` (and performs a single batched `command -v` check inside `cybersec-kali` for containerized tools). Broken virtualenvs (such as an empty `~/.tools/venvs/strix`) or unbuilt source checkouts are never reported as `READY` in the planner or Live Architecture UI. Before executing any action, `HypothesisPlanner` also enforces `ToolAdapter.binary_available()` so campaigns never waste iterations on exit-127 failures and pivot immediately to verified tools or built-in Python probes.
 
 ---
 

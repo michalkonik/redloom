@@ -4,16 +4,23 @@
 
 1. **Clone & install Python environment:**
    ```bash
-   git clone git@github.com:michalkonik/bounties-hunter.git
+   git clone https://github.com/michalkonik/bounties-hunter.git
    cd bounties-hunter
    python3 -m venv .venv
    .venv/bin/pip install -e ".[dev]"
    ```
-2. **Diagnose the host machine:**
+2. **Diagnose the host machine & actively verify tool health:**
    ```bash
    .venv/bin/harness doctor
+   .venv/bin/harness doctor --json
+   .venv/bin/harness doctor --refresh
    ```
-   Reports OS/architecture, total/available host RAM, free disk space, GPUs, WiFi monitor-mode capability, Docker & `cybersec-kali` status, reachable local LLM endpoints (`llama-swap`, `ollama`, `lm-studio`, `vllm-local`), and installed vs. missing tools across the 39 curated tools.
+   Reports OS/architecture, total/available host RAM, free disk space, GPUs, WiFi monitor-mode capability, Docker & `cybersec-kali` status, reachable local LLM endpoints (`llama-swap`, `ollama`, `lm-studio`, `vllm-local`), and active 3-state executable verification across all 39 curated tools:
+   - **`READY`:** Resolved binary/script exists, is executable, and responded cleanly to a fast health probe (`--version` or `--help`, 5 s timeout, cached per process).
+   - **`BROKEN`:** Path, virtualenv, or source checkout exists, but the target binary/entrypoint is missing, non-executable, a broken symlink, or failed its health probe (with the exact diagnostic error surfaced in CLI output, `--json`, and the Live Architecture UI).
+   - **`MISSING`:** Not installed in `~/.tools` or `PATH`.
+
+   When running `harness serve`, the same cached diagnostics are exposed via `GET /api/doctor`, invalidated on demand via `POST /api/doctor/refresh`, and surfaced live in the UI via `GET /api/architecture?refresh=true`.
 3. **Run the AI-orchestrated first-run setup wizard:**
    ```bash
    .venv/bin/harness setup

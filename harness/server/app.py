@@ -953,11 +953,30 @@ def create_app(
         await rt.hub.broadcast("target_detected", {"target": target, "mission_id": started["mission_id"]})
         return {**started, "target": target, "slug": slug}
 
+    @app.get("/api/doctor")
+    async def get_host_doctor(refresh: bool = Query(default=False)):
+        diag = rt.onboarding.doctor.diagnose(
+            extra_llm_endpoints=[rt.router.config.base_url],
+            refresh=refresh,
+        )
+        return diag.to_dict()
+
+    @app.post("/api/doctor/refresh")
+    async def refresh_host_doctor():
+        from harness.core.host_doctor import clear_probe_cache
+
+        clear_probe_cache()
+        diag = rt.onboarding.doctor.diagnose(
+            extra_llm_endpoints=[rt.router.config.base_url],
+            refresh=True,
+        )
+        return diag.to_dict()
+
     @app.get("/api/architecture")
-    async def get_architecture():
+    async def get_architecture(refresh: bool = Query(default=False)):
         from harness.core.attack_catalog import build_live_attack_catalog
 
-        snap = rt.chat_agent.get_architecture_snapshot()
+        snap = rt.chat_agent.get_architecture_snapshot(refresh=refresh)
         # Overlay active (or most recent) MissionOrchestrator tool/hypotheses/plan state
         active_orchs = [
             o for o in rt.missions.values()

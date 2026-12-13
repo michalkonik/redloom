@@ -45,7 +45,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
 def _cmd_doctor(args: argparse.Namespace) -> int:
     cfg = load_config(args.config)
     doc = HostDoctor(tools_root=cfg.paths.resolve_tools_root())
-    diag = doc.diagnose(extra_llm_endpoints=[cfg.llm.base_url])
+    diag = doc.diagnose(extra_llm_endpoints=[cfg.llm.base_url], refresh=bool(getattr(args, "refresh", False)))
     if args.json:
         print(json.dumps(diag.to_dict(), indent=2))
         return 0
@@ -54,7 +54,14 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     print(f"Docker daemon ready: {diag.docker_daemon_ready} | cybersec-kali image: {diag.kali_image_present}")
     print(f"WiFi monitor-mode capable: {diag.wifi_monitor_capable}")
     print(f"Detected local LLMs: {[e['base_url'] + ' (' + str(len(e['models'])) + ' models)' for e in diag.detected_llm_endpoints]}")
-    print(f"Tools: {diag.installed_count} installed, {diag.missing_count} missing")
+    print(f"Tools: {diag.installed_count} ready, {diag.broken_count} broken, {diag.missing_count} missing")
+    broken = [t for t in diag.tools if t.get("status") == "BROKEN"]
+    if broken:
+        print("\nBroken tools (require repair):")
+        for t in broken:
+            loc = f" [{t['location']}]" if t.get("location") else ""
+            err = t.get("error") or "Health probe failed"
+            print(f"  - {t['name']}{loc}: {err}")
     return 0
 
 
@@ -196,6 +203,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_doc = sub.add_parser("doctor", help="Diagnose host machine hardware, LLMs, and installed tools")
     p_doc.add_argument("--json", action="store_true")
+    p_doc.add_argument("--refresh", action="store_true", help="Bypass cached executable health probes")
     p_doc.set_defaults(func=_cmd_doctor)
 
     p_setup = sub.add_parser("setup", help="Run AI-orchestrated first-run setup & tool provisioning wizard")

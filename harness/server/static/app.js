@@ -317,9 +317,10 @@ function renderFindingsDossier() {
   }).join("");
 }
 
-async function loadArchitecture() {
+async function loadArchitecture(refresh = false) {
   try {
-    const resp = await fetch("/api/architecture");
+    const url = refresh ? "/api/architecture?refresh=true" : "/api/architecture";
+    const resp = await fetch(url);
     if (!resp.ok) return;
     archState = await resp.json();
     renderArchitecture();
@@ -437,9 +438,13 @@ function renderArchitecture() {
     groups[cat].push(t);
   }
 
-  toolsEl.innerHTML = Object.entries(groups).map(([cat, list]) => `
+  toolsEl.innerHTML = Object.entries(groups).map(([cat, list]) => {
+    const readyN = list.filter((x) => x.ready).length;
+    const brokenN = list.filter((x) => (x.health_status || x.status) === "BROKEN").length;
+    const brokenSuffix = brokenN > 0 ? `, <span style="color:var(--red);">${brokenN} broken</span>` : "";
+    return `
     <div class="arch-group">
-      <div class="arch-group-title">${escapeHtml(cat)} (${list.filter((x) => x.ready).length}/${list.length} ready)</div>
+      <div class="arch-group-title">${escapeHtml(cat)} (${readyN}/${list.length} ready${brokenSuffix})</div>
       <div class="arch-tool-grid">
         ${list.map((t) => {
           const st = t.status || (t.ready ? "READY" : "MISSING");
@@ -447,7 +452,7 @@ function renderArchitecture() {
             st === "RUNNING" ? "badge-GREEN" :
             st === "PLANNED" ? "badge-YELLOW" :
             st === "COMPLETED" || st === "DONE" ? "badge-info" :
-            st === "ERROR" ? "badge-RED" : "badge-muted";
+            st === "BROKEN" || st === "ERROR" ? "badge-RED" : "badge-muted";
           const exp = expandedTools.has(t.tool);
           const isHarness = Boolean(t.is_ai_harness);
           const kindBadge = isHarness
@@ -455,6 +460,9 @@ function renderArchitecture() {
             : t.kind === "native_probe"
               ? `<span class="badge badge-probe">NATIVE</span>`
               : `<span class="badge badge-cli">TOOL</span>`;
+          const brokenErr = st === "BROKEN" && t.health_error
+            ? `<div class="tool-block-broken-err">${escapeHtml(t.health_error)}</div>`
+            : "";
           return `
             <div class="tool-block status-${escapeHtml(st)} ${isHarness ? "is-ai-harness" : ""} ${exp ? "expanded" : ""}" onclick="toggleToolBlock('${escapeHtml(t.tool)}')">
               <div class="tool-block-head">
@@ -463,6 +471,7 @@ function renderArchitecture() {
               </div>
               ${t.specialization ? `<div class="tool-block-spec">${isHarness ? "<strong>Specialization:</strong> " : ""}${escapeHtml(t.specialization)}</div>` : ""}
               ${t.active_detail && st === "RUNNING" ? `<div class="tool-block-live">${escapeHtml(t.active_detail)}</div>` : ""}
+              ${brokenErr}
               <div class="tool-block-desc">${escapeHtml(t.description || "")}</div>
               ${(t.run_count > 0 || exp) ? `
                 <div class="tool-block-foot">
@@ -476,7 +485,8 @@ function renderArchitecture() {
         }).join("")}
       </div>
     </div>
-  `).join("");
+  `;
+  }).join("");
 
   renderAttackTypes();
 

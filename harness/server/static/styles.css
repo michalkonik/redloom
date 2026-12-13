@@ -525,6 +525,23 @@ th { color: var(--muted); font-weight: 600; }
   border-color: var(--red);
   background: rgba(239,68,68,0.08);
 }
+.tool-block.status-BROKEN {
+  border-color: rgba(239,68,68,0.75);
+  border-style: dashed;
+  background: rgba(239,68,68,0.09);
+}
+.tool-block-broken-err {
+  font-size: 10.5px;
+  color: #fca5a5;
+  font-family: var(--font-mono);
+  line-height: 1.3;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  word-break: break-word;
+}
+.tool-block.expanded .tool-block-broken-err { -webkit-line-clamp: unset; }
 .tool-block.status-MISSING {
   opacity: 0.48;
   border-style: dashed;
@@ -937,6 +954,11 @@ th { color: var(--muted); font-weight: 600; }
   background: rgba(56, 189, 248, 0.16);
   color: #7dd3fc;
   border-color: rgba(56, 189, 248, 0.4);
+}
+.legend-chip.status-BROKEN {
+  background: rgba(239, 68, 68, 0.18);
+  color: #fca5a5;
+  border-color: rgba(239, 68, 68, 0.55);
 }
 .tool-block.is-ai-harness {
   border-left: 3px solid #a855f7;
