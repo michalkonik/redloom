@@ -28,9 +28,86 @@ class BuiltinProbeAdapter(ToolAdapter):
     name = "builtin_probe"
     layer = "general"
     default_risk = RiskLevel.LOW
+    default_mode: str = ""
+    valid_modes: tuple[str, ...] = ()
+    mode_aliases: dict[str, str] = {}
+    flag_to_mode: dict[str, str] = {}
+    allowed_value_flags: tuple[str, ...] = ("--mode", "--depth", "--attempt", "--timeout", "--hosts-file", "--budget-s", "--endpoints")
+    allowed_bool_flags: tuple[str, ...] = ("--stealth",)
 
     def binary_available(self, tools_root: Path | None = None) -> bool:
         return True  # shipped with the harness; runs on the harness interpreter itself.
+
+    def _sanitize_builtin_args(self, target: str, args: list[str]) -> list[str]:
+        """Normalize LLM-invented --mode aliases and strip unsupported CLI flags cleanly."""
+        clean: list[str] = []
+        has_mode = False
+        inferred_mode = ""
+        i = 0
+        while i < len(args):
+            tok = str(args[i]).strip()
+            if not tok:
+                i += 1
+                continue
+            low = tok.lower()
+            # Map LLM-invented boolean flags like --check-baas-keys -> --mode baas_mining
+            if low in self.flag_to_mode:
+                inferred_mode = self.flag_to_mode[low]
+                i += 1
+                continue
+            # Strip --url / --target / -u (positional target is appended automatically)
+            if low in ("--url", "--target", "-u"):
+                i += 2 if (i + 1 < len(args) and not str(args[i + 1]).startswith("-")) else 1
+                continue
+            if low.startswith(("--url=", "--target=")):
+                i += 1
+                continue
+            if low == "--mode" and i + 1 < len(args):
+                raw_mode = str(args[i + 1]).strip().lower().replace("-", "_")
+                mapped = self.mode_aliases.get(raw_mode, raw_mode)
+                if self.valid_modes and mapped not in self.valid_modes:
+                    mapped = self.default_mode or self.valid_modes[0]
+                clean.extend(["--mode", mapped])
+                has_mode = True
+                i += 2
+                continue
+            if low.startswith("--mode="):
+                raw_mode = low.split("=", 1)[1].strip().replace("-", "_")
+                mapped = self.mode_aliases.get(raw_mode, raw_mode)
+                if self.valid_modes and mapped not in self.valid_modes:
+                    mapped = self.default_mode or self.valid_modes[0]
+                clean.extend(["--mode", mapped])
+                has_mode = True
+                i += 1
+                continue
+            if low in self.allowed_bool_flags:
+                if low not in clean:
+                    clean.append(low)
+                i += 1
+                continue
+            if low in self.allowed_value_flags and i + 1 < len(args):
+                clean.extend([low, str(args[i + 1])])
+                i += 2
+                continue
+            if any(low.startswith(f + "=") for f in self.allowed_value_flags):
+                clean.append(tok)
+                i += 1
+                continue
+            # Drop unknown --flags (and their non-flag values) so argparse never exits 2
+            if tok.startswith("-"):
+                i += 2 if (i + 1 < len(args) and not str(args[i + 1]).startswith("-") and not str(args[i + 1]).startswith("http")) else 1
+                continue
+            # Skip duplicate positional target tokens (we append target once at the end)
+            if target and tok.rstrip("/") == target.rstrip("/"):
+                i += 1
+                continue
+            i += 1
+
+        if not has_mode:
+            chosen = inferred_mode or self.default_mode
+            if chosen:
+                clean = ["--mode", chosen, *clean]
+        return clean
 
     def build_command(
         self,
@@ -40,8 +117,9 @@ class BuiltinProbeAdapter(ToolAdapter):
         tools_root: Path | None = None,
         env_overrides: dict[str, str] | None = None,
     ) -> tuple[list[str], dict[str, str]]:
-        cmd = [sys.executable, "-m", self.module, *args]
-        if target and target not in args:
+        clean_args = self._sanitize_builtin_args(target, args)
+        cmd = [sys.executable, "-m", self.module, *clean_args]
+        if target:
             cmd.append(target)
         env = dict(os.environ)
         if env_overrides:
@@ -100,6 +178,29 @@ class SurfaceIntelAdapter(BuiltinProbeAdapter):
     aliases = ("ct_logs", "origin_exposure", "baas_mining")
     layer = "surface_exposure"
     default_risk = RiskLevel.LOW
+    default_mode = "ct_logs"
+    valid_modes = ("ct_logs", "origin_exposure", "subdomain_sweep", "baas_mining", "side_door", "exhaustion")
+    mode_aliases = {
+        "origin_bypass": "origin_exposure",
+        "origin": "origin_exposure",
+        "origin_ip": "origin_exposure",
+        "cdn_bypass": "origin_exposure",
+        "baas": "baas_mining",
+        "baas_keys": "baas_mining",
+        "supabase": "baas_mining",
+        "firebase": "baas_mining",
+        "ct": "ct_logs",
+        "crt": "ct_logs",
+        "subdomains": "subdomain_sweep",
+        "subdomain": "subdomain_sweep",
+    }
+    flag_to_mode = {
+        "--check-baas-keys": "baas_mining",
+        "--baas": "baas_mining",
+        "--check-origin-ip": "origin_exposure",
+        "--origin-bypass": "origin_exposure",
+        "--ct-logs": "ct_logs",
+    }
 
 
 class SideDoorAdapter(BuiltinProbeAdapter):
@@ -109,6 +210,9 @@ class SideDoorAdapter(BuiltinProbeAdapter):
     aliases = ("side_door", "subdomain_sweep")
     layer = "side_door"
     default_risk = RiskLevel.LOW
+    default_mode = "side_door"
+    valid_modes = ("side_door", "subdomain_sweep", "ct_logs", "origin_exposure", "baas_mining", "exhaustion")
+    mode_aliases = SurfaceIntelAdapter.mode_aliases
 
 
 class ApiExhaustionAdapter(BuiltinProbeAdapter):
@@ -118,3 +222,6 @@ class ApiExhaustionAdapter(BuiltinProbeAdapter):
     aliases = ("exhaustion",)
     layer = "api_exhaustion"
     default_risk = RiskLevel.LOW
+    default_mode = "exhaustion"
+    valid_modes = ("exhaustion", "side_door", "ct_logs", "origin_exposure", "subdomain_sweep", "baas_mining")
+    mode_aliases = SurfaceIntelAdapter.mode_aliases

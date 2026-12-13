@@ -259,9 +259,12 @@ def parse_bounty_markdown(md_text: str, filename: str = "") -> BountyBriefContex
                 if item not in ctx.non_qualifying:
                     ctx.non_qualifying.append(item)
         elif any(k in heading for k in ("must not", "prohibited", "do not", "disqualif", "rules of engagement", "legal", "guardrail")):
+            existing_norm = {re.sub(r"^\*\*prohibited:\*\*\s*", "", x, flags=re.IGNORECASE).strip().lower() for x in ctx.must_not_do}
             for item in _extract_bullets(body):
-                if item not in ctx.must_not_do:
-                    ctx.must_not_do.append(item)
+                cleaned = re.sub(r"^\*\*prohibited:\*\*\s*", "", item, flags=re.IGNORECASE).strip()
+                if cleaned and cleaned.lower() not in existing_norm:
+                    ctx.must_not_do.append(cleaned)
+                    existing_norm.add(cleaned.lower())
         elif any(k in heading for k in ("reward", "qualif", "payout", "bounty", "financial", "success")):
             for item in _extract_bullets(body):
                 if item not in ctx.qualifying_findings:

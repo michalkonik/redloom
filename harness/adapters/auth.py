@@ -22,3 +22,26 @@ class AuthFuzzAdapter(BuiltinProbeAdapter):
     aliases = ("auth_bootstrap", "bola", "mass_assign", "logic_abuse", "tier2_auth")
     layer = "auth_fuzz"
     default_risk = RiskLevel.LOW
+    default_mode = "bootstrap"
+    valid_modes = ("bootstrap", "bola", "mass_assign", "logic_abuse")
+    allowed_value_flags = ("--mode", "--attempt", "--timeout", "--budget-s", "--state-file", "--endpoints")
+    allowed_bool_flags = ("--stealth", "--allow-write")
+    mode_aliases = {
+        "tier_escalation": "logic_abuse",
+        "privilege_escalation": "logic_abuse",
+        "priv_esc": "logic_abuse",
+        "privesc": "logic_abuse",
+        "escalation": "logic_abuse",
+        "subscription": "logic_abuse",
+        "checkout": "logic_abuse",
+        "coupon": "logic_abuse",
+        "mass_assignment": "mass_assign",
+        "mass": "mass_assign",
+        "idor": "bola",
+        "idor_check": "bola",
+        "auth_diff": "bola",
+        "access_control": "bola",
+        "login": "bootstrap",
+        "init": "bootstrap",
+        "session": "bootstrap",
+    }
