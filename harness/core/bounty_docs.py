@@ -288,8 +288,251 @@ BOUNTY_EXTRACT_SCHEMA: dict[str, Any] = {
         "submission_requirements": {"type": "array", "items": {"type": "string"}},
         "recommended_tools": {"type": "array", "items": {"type": "string"}},
         "recommended_harnesses": {"type": "array", "items": {"type": "string"}},
+        "operator_objective": {"type": "string"},
+        "recommended_offensive_mode": {"type": "string"},
+        "detected_accounts": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "email": {"type": "string"},
+                    "username": {"type": "string"},
+                    "role": {"type": "string"},
+                    "target_asset": {"type": "string"},
+                    "notes": {"type": "string"},
+                },
+            },
+        },
     },
 }
+
+
+KNOWN_BOUNTY_PORTAL_HOSTS: tuple[str, ...] = (
+    "hack.cert.pl",
+    "intigriti.com",
+    "yeswehack.com",
+    "hackenproof.com",
+    "hackerone.com",
+    "bugcrowd.com",
+    "immunefi.com",
+)
+
+
+def is_bounty_portal_url(url: str) -> bool:
+    host = (urlparse(url).hostname or "").lower()
+    return any(p in host for p in KNOWN_BOUNTY_PORTAL_HOSTS)
+
+
+def _enrich_spec_from_operator_text(
+    url: str,
+    platform: str,
+    operator_text: str,
+    spec: dict[str, Any],
+) -> tuple[dict[str, Any], list[dict[str, Any]]]:
+    """Ensure every detail provided by the operator (direct app URL, tier/role switch goal,
+    mentioned accounts, custom scope/tool rules) is captured cleanly into the bounty spec."""
+    out = dict(spec)
+    op = (operator_text or "").strip()
+    detected_accounts: list[dict[str, Any]] = []
+
+    # 1. If URL is a direct target application (not a bounty platform page), ensure it is In-Scope
+    in_scope: list[dict[str, Any]] = list(out.get("in_scope_targets") or [])
+    if url.startswith(("http://", "https://")) and not is_bounty_portal_url(url):
+        norm_u = url.rstrip("/").lower()
+        already = any(
+            isinstance(x, dict) and str(x.get("asset", "")).rstrip("/").lower() == norm_u
+            for x in in_scope
+        )
+        if not already:
+            in_scope.insert(
+                0,
+                {
+                    "asset": url.rstrip("/"),
+                    "asset_type": "web_application",
+                    "tier": "primary",
+                    "notes": "Direct target application specified by operator",
+                },
+            )
+    # Also capture any extra URLs mentioned in operator text
+    for extra_u in re.findall(r"https?://[^\s<>\"'`)\]]+", op):
+        clean_u = extra_u.rstrip(".,;:)")
+        if clean_u.lower() == url.rstrip("/").lower() or is_bounty_portal_url(clean_u):
+            continue
+        if not any(isinstance(x, dict) and str(x.get("asset", "")).rstrip("/").lower() == clean_u.lower() for x in in_scope):
+            in_scope.append(
+                {
+                    "asset": clean_u,
+                    "asset_type": "web_application",
+                    "tier": "secondary",
+                    "notes": "Referenced in operator bounty brief",
+                }
+            )
+    out["in_scope_targets"] = in_scope
+
+    if not op:
+        return out, detected_accounts
+
+    out["operator_brief"] = op
+
+    # 2. Extract specific objective (e.g., tier/plan/role switch, privilege escalation, custom goal)
+    tier_m = re.search(
+        r"(?i)(?:chang(?:e|ing)|upgrad(?:e|ing)|switch(?:ing)?|escalat(?:e|ing))\s+"
+        r"(?:the\s+)?(?:tier|plan|role|subscription|access(?:\s+level)?)"
+        r"(?:\s+of\s+(?:the\s+)?([^\s,;]+(?:\s+user)?))?\s+from\s+[\"'`]?([a-zA-Z0-9_-]+)[\"'`]?\s+to\s+[\"'`]?([a-zA-Z0-9_-]+)[\"'`]?",
+        op,
+    )
+    email_m = re.search(r"\b([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\b", op)
+    mentioned_email = email_m.group(1) if email_m else ""
+
+    from_tier = tier_m.group(2) if tier_m else ""
+    to_tier = tier_m.group(3) if tier_m else ""
+
+    objective_text = str(out.get("operator_objective") or "").strip()
+    if not objective_text:
+        if from_tier and to_tier:
+            acct_part = f" for account `{mentioned_email}`" if mentioned_email else ""
+            objective_text = (
+                f"Upgrade / switch account tier{acct_part} from `{from_tier}` to `{to_tier}` "
+                f"(or gain unauthorized access to `{to_tier}`-tier data/endpoints on `{url}`)."
+            )
+        else:
+            # First 1-2 sentences of operator text as concise objective
+            sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", op) if s.strip()]
+            objective_text = " ".join(sentences[:2])[:320]
+    out["operator_objective"] = objective_text
+
+    # 3. Ensure Qualifying Findings explicitly include the operator's bounty objective
+    qualifying: list[dict[str, Any]] = list(out.get("qualifying_findings") or [])
+    has_tier_entry = any(
+        isinstance(q, dict)
+        and (
+            (to_tier and to_tier.lower() in json.dumps(q).lower())
+            or "primary bounty objective" in str(q.get("severity_or_category", "")).lower()
+            or "tier" in str(q.get("qualifying_vulns", "")).lower()
+        )
+        for q in qualifying
+    )
+    if not has_tier_entry:
+        if from_tier and to_tier:
+            qualifying.insert(
+                0,
+                {
+                    "severity_or_category": "Critical / Primary Bounty Objective",
+                    "reward_amount": "Full Program Bounty Award",
+                    "qualifying_vulns": (
+                        f"Privilege / Tier Escalation (`{from_tier}` -> `{to_tier}`), "
+                        f"Broken Access Control / BOLA / IDOR, Subscription / Entitlement Bypass, "
+                        f"Mass Assignment, or Unauthorized Access to `{to_tier}`-tier API endpoints"
+                    ),
+                    "notes": (
+                        f"Target account: `{mentioned_email or 'operator account'}` (currently `{from_tier}` tier). "
+                        f"Operator brief: {op[:240]}"
+                    ),
+                },
+            )
+        else:
+            qualifying.insert(
+                0,
+                {
+                    "severity_or_category": "Primary Bounty Objective (Operator-Defined)",
+                    "reward_amount": "Program Bounty Award",
+                    "qualifying_vulns": objective_text,
+                    "notes": "Directly specified by operator in /create-bounty-document brief.",
+                },
+            )
+    out["qualifying_findings"] = qualifying
+
+    # 4. Prepend concrete operator Conditions of Success
+    conditions: list[str] = list(out.get("conditions_of_success") or [])
+    if from_tier and to_tier:
+        primary_cond = (
+            f"Demonstrate changing/upgrading `{mentioned_email or 'the target user'}` from `{from_tier}` tier to `{to_tier}` tier, "
+            f"OR deterministically prove access to `{to_tier}`-only data/endpoints using the `{from_tier}` account."
+        )
+    else:
+        primary_cond = f"Achieve and deterministically verify the operator-defined bounty objective: {objective_text}"
+    if not any(primary_cond[:60].lower() in str(c).lower() for c in conditions):
+        conditions.insert(0, primary_cond)
+    out["conditions_of_success"] = conditions
+
+    # 5. Update generic reward summary
+    cur_rew = str(out.get("reward_summary") or "").strip()
+    if not cur_rew or cur_rew.lower() in ("see qualifying findings table", "see reward table"):
+        if from_tier and to_tier:
+            out["reward_summary"] = f"Custom Bounty Award — Escalate `{from_tier}` -> `{to_tier}` tier access"
+        else:
+            out["reward_summary"] = "Custom Bounty Award — Operator-specified objective (see Section 0 & 2)"
+
+    # 6. Auto-extract mentioned user account (e.g. michal.konik.praca@gmail.com, role=lite)
+    if mentioned_email:
+        detected_accounts.append(
+            {
+                "email": mentioned_email,
+                "username": mentioned_email,
+                "role": from_tier or "lite" if "lite" in op.lower() else "standard",
+                "target_asset": url.rstrip("/"),
+                "notes": (
+                    f"Mentioned in bounty brief (current tier: `{from_tier or 'existing'}`, "
+                    f"target tier: `{to_tier or 'elevated'}`). Add password/token via `/add-bounty-account` if needed."
+                ),
+            }
+        )
+    for llm_acc in out.get("detected_accounts") or []:
+        if isinstance(llm_acc, dict) and (llm_acc.get("email") or llm_acc.get("username")):
+            em = str(llm_acc.get("email") or llm_acc.get("username")).strip()
+            if not any(a.get("username") == em for a in detected_accounts):
+                detected_accounts.append(
+                    {
+                        "email": str(llm_acc.get("email") or em).strip(),
+                        "username": str(llm_acc.get("username") or em).strip(),
+                        "role": str(llm_acc.get("role") or from_tier or "standard").strip(),
+                        "target_asset": str(llm_acc.get("target_asset") or url.rstrip("/")).strip(),
+                        "notes": str(llm_acc.get("notes") or "Extracted from bounty brief").strip()[:300],
+                    }
+                )
+
+    # 7. Respect operator-stated authorization ("no limitations / any tools and techniques")
+    no_limits = bool(
+        re.search(
+            r"(?i)\b(?:no\s+limitations?|any\s+tools?|any\s+techni(?:cs|ques?)|unrestricted|no\s+restrictions?)\b",
+            op,
+        )
+    )
+    if no_limits:
+        out["recommended_offensive_mode"] = "aggressive"
+        rate_hdrs = list(out.get("rate_limits_and_headers") or [])
+        auth_note = (
+            "Operator explicitly recorded: bounty provider imposes NO tool/technique limitations on this authorized target "
+            "(active probing, authenticated logic fuzzing, and all installed tools/sub-harnesses permitted within ScopeGuard allowlist)."
+        )
+        if not any("NO tool/technique limitations" in str(r) for r in rate_hdrs):
+            rate_hdrs.insert(0, auth_note)
+        out["rate_limits_and_headers"] = rate_hdrs
+        # Replace generic boilerplate DoS/rate-limit rules with minimal scope & non-destructive safety baseline
+        out["must_not_do"] = [
+            "Do NOT test hosts/assets outside the explicitly authorized target scope (ScopeGuard allowlist).",
+            "Do NOT perform irreversible host/data destruction (dropping production databases or impacting other real users).",
+            "Do NOT publicly disclose findings prior to reporting to the bounty provider.",
+        ]
+    else:
+        out.setdefault("recommended_offensive_mode", "posture")
+
+    # 8. Prioritize authenticated logic & API tools when tier/role switch is the goal
+    if from_tier or to_tier or mentioned_email or any(k in op.lower() for k in ("tier", "endpoint", "auth", "role", "subscription", "pro")):
+        rec_tools = list(out.get("recommended_tools") or [])
+        for priority_tool in ("auth_fuzz", "http_probe", "arjun", "ffuf", "httpx", "surface_intel", "nuclei", "sqlmap"):
+            if priority_tool not in rec_tools:
+                rec_tools.append(priority_tool)
+        # Put auth_fuzz & http_probe first
+        ordered = ["auth_fuzz", "http_probe", "arjun"] + [t for t in rec_tools if t not in ("auth_fuzz", "http_probe", "arjun")]
+        out["recommended_tools"] = ordered[:10]
+        rec_harnesses = list(out.get("recommended_harnesses") or [])
+        for h in ("strixctl", "shannon"):
+            if h not in rec_harnesses:
+                rec_harnesses.append(h)
+        out["recommended_harnesses"] = rec_harnesses
+
+    return out, detected_accounts
 
 
 def _extract_deterministic_from_json(url: str, platform: str, data: dict[str, Any], raw_text: str) -> dict[str, Any]:
@@ -759,7 +1002,15 @@ class BountyProgramLibrary:
         if url.startswith(("http://", "https://")):
             fetched = await fetch_bounty_page(url)
 
-        combined_text = "\n\n".join(part for part in (fetched.get("text", ""), operator_text) if part).strip()
+        # Place operator-provided instructions FIRST so they are never truncated by large fetched pages
+        combined_parts: list[str] = []
+        if operator_text:
+            combined_parts.append(
+                "=== OPERATOR-PROVIDED BOUNTY BRIEF & OBJECTIVES (HIGHEST PRIORITY) ===\n" + operator_text
+            )
+        if fetched.get("text"):
+            combined_parts.append("=== FETCHED TARGET / PROGRAM PAGE ===\n" + str(fetched.get("text")))
+        combined_text = "\n\n".join(combined_parts).strip()
 
         if fetched.get("blocked_by_antibot") and not operator_text:
             return {
@@ -779,7 +1030,7 @@ class BountyProgramLibrary:
                 "error": fetched.get("error") or f"Could not fetch readable policy content from {url}.",
             }
 
-        # Deterministic baseline extraction first
+        # Deterministic baseline extraction first + operator brief enrichment
         base_spec = _extract_deterministic_from_json(
             url,
             platform,
@@ -788,17 +1039,35 @@ class BountyProgramLibrary:
         )
         if fetched.get("title") and base_spec["program_name"] == bounty_url_to_slug(url):
             base_spec["program_name"] = str(fetched["title"])
+        base_spec, det_accounts = _enrich_spec_from_operator_text(url, platform, operator_text, base_spec)
 
-        # Enrich with local LLM (orchestrator role) if router is available
-        spec = await self._llm_extract_spec(url, platform, combined_text, base_spec)
+        # Enrich with local LLM (orchestrator role) if router is available, then re-verify operator details are preserved
+        spec = await self._llm_extract_spec(url, platform, combined_text, operator_text, base_spec)
+        spec, final_accounts = _enrich_spec_from_operator_text(url, platform, operator_text, spec)
         slug = bounty_url_to_slug(url, spec.get("program_name", ""))
         existing_mp, existing_meta = self._find_meta_file(url)
         if existing_meta is None:
             existing_mp, existing_meta = self._find_meta_file(slug)
         bounty_id = str((existing_meta or {}).get("bounty_id") or self._next_bounty_id()).upper()
         existing_accounts = list((existing_meta or {}).get("test_accounts") or [])
-        stem = self._file_stem_for(bounty_id, slug)
         now = _utc_now()
+        for acc in final_accounts or det_accounts:
+            uname = str(acc.get("username") or acc.get("email") or "").strip()
+            if uname and not any(str(prev.get("username") or prev.get("email") or "").strip().lower() == uname.lower() for prev in existing_accounts):
+                existing_accounts.append(
+                    {
+                        "role": str(acc.get("role") or "standard"),
+                        "target_asset": str(acc.get("target_asset") or url.rstrip("/")),
+                        "email": str(acc.get("email") or uname),
+                        "username": uname,
+                        "password": "",
+                        "token": "",
+                        "login_url": "",
+                        "notes": str(acc.get("notes") or "")[:400],
+                        "added_at": now,
+                    }
+                )
+        stem = self._file_stem_for(bounty_id, slug)
         md_path, meta_path = self._paths(stem)
 
         meta: dict[str, Any] = {
@@ -837,38 +1106,52 @@ class BountyProgramLibrary:
         url: str,
         platform: str,
         raw_text: str,
+        operator_text: str,
         fallback: dict[str, Any],
     ) -> dict[str, Any]:
         if self.router is None:
             return fallback
         try:
             prompt = (
-                f"Analyze this bug bounty program page from {platform} ({url}) and extract EVERY detail into JSON.\n"
+                f"Analyze this bug bounty brief for {platform} ({url}) and extract EVERY detail into JSON.\n"
                 "CRITICAL REQUIREMENTS:\n"
-                "1. Include ALL in-scope targets (domains, URLs, APIs, apps, tiers).\n"
-                "2. Include ALL vulnerability classes and severity tiers that qualify for FINANCIAL REWARD with exact payout amounts/ranges.\n"
-                "3. List concrete conditions_of_success to win a financial bounty.\n"
-                "4. List EVERY rule in must_not_do (forbidden tests, out-of-scope rules, legal/disqualification guardrails, rate limits, data handling).\n"
-                "5. Do not invent payouts or targets not present in the source text.\n\n"
+                "1. HIGHEST PRIORITY: Capture EVERY operator-provided instruction, custom bounty goal (e.g., tier/plan/role upgrade, "
+                "specific endpoints to reach, specific user email/account, and authorization/tool rules) into `operator_objective`, "
+                "`qualifying_findings`, `conditions_of_success`, `detected_accounts`, and `must_not_do`.\n"
+                "2. Include ALL in-scope targets. If the URL is the target application itself (not a bounty portal), include that URL in `in_scope_targets`.\n"
+                "3. Include ALL vulnerability classes and severity tiers that qualify for FINANCIAL REWARD.\n"
+                "4. List concrete `conditions_of_success` to win the financial bounty.\n"
+                "5. Accurately reflect program rules in `must_not_do` — if the operator explicitly says the bounty provider sets no tool/technique limitations, "
+                "set `recommended_offensive_mode` to `aggressive` and keep only scope/irreversible-damage guardrails.\n"
+                "6. Do not invent payouts or targets not present in the source text.\n\n"
                 f"SOURCE TEXT:\n{raw_text[:18000]}"
             )
-            data = await self.router.chat_json(
+            resp = await self.router.chat(
                 role="orchestrator",
                 messages=[
                     {
                         "role": "system",
                         "content": (
                             "You are a senior bug bounty strategist extracting program scope, "
-                            "financial reward tables, and disqualification rules into strict JSON."
+                            "operator-specified bounty goals, test accounts, financial reward criteria, "
+                            "and rules of engagement into strict JSON."
                         ),
                     },
                     {"role": "user", "content": prompt},
                 ],
                 json_schema=BOUNTY_EXTRACT_SCHEMA,
                 temperature=0.1,
-                max_tokens=1600,
+                max_tokens=1800,
             )
-            if isinstance(data, dict) and data.get("program_name"):
+            data = resp.parsed_json
+            if not isinstance(data, dict) and resp.content:
+                m = re.search(r"\{.*\}", resp.content, re.DOTALL)
+                if m:
+                    try:
+                        data = json.loads(m.group(0))
+                    except Exception:
+                        data = None
+            if isinstance(data, dict):
                 merged = dict(fallback)
                 for key in (
                     "program_name",
@@ -876,6 +1159,8 @@ class BountyProgramLibrary:
                     "reward_currency",
                     "reward_summary",
                     "submission_url",
+                    "operator_objective",
+                    "recommended_offensive_mode",
                 ):
                     if data.get(key):
                         merged[key] = str(data[key]).strip()
@@ -890,6 +1175,7 @@ class BountyProgramLibrary:
                     "submission_requirements",
                     "recommended_tools",
                     "recommended_harnesses",
+                    "detected_accounts",
                 ):
                     if isinstance(data.get(list_key), list) and data[list_key]:
                         merged[list_key] = data[list_key]
@@ -915,6 +1201,9 @@ class BountyProgramLibrary:
         bid = str(meta.get("bounty_id") or "").upper()
         title_prefix = f"[{bid}] " if bid else ""
         accounts = meta.get("test_accounts") or []
+        op_objective = str(meta.get("operator_objective") or "").strip()
+        op_brief = str(meta.get("operator_brief") or "").strip()
+        rec_off_mode = str(meta.get("recommended_offensive_mode") or "posture").strip()
         lines: list[str] = [
             f"# {title_prefix}Bug Bounty Program Brief — {meta.get('program_name') or meta.get('slug')}",
             "",
@@ -928,6 +1217,20 @@ class BountyProgramLibrary:
             "",
             "---",
             "",
+        ]
+        if op_objective or op_brief:
+            lines += [
+                "## 0. Operator-Specified Bounty Objective & Custom Brief",
+                "",
+            ]
+            if op_objective:
+                lines.append(f"**Primary Reward Objective:** {op_objective}")
+                lines.append("")
+            if op_brief:
+                lines.append("**Verbatim Operator Instructions:**")
+                lines.append(f"> {op_brief}")
+                lines.append("")
+        lines += [
             "## 1. Target & In-Scope Assets",
             "",
         ]
@@ -1008,7 +1311,7 @@ class BountyProgramLibrary:
             "## 5. Recommended `bounties-hunter` Assessment Configuration",
             "",
             f"- **Recommended Autonomy Mode:** `semi-autonomous` (switch to `interactive` for sensitive flows)",
-            f"- **Recommended Offensive Mode:** `posture` (or `aggressive` ONLY for explicitly in-scope assets with non-destructive rules)",
+            f"- **Recommended Offensive Mode:** `{rec_off_mode}` (within explicit ScopeGuard allowlist)",
             f"- **Recommended Tools:** {', '.join(f'`{t}`' for t in rec_tools) or '`http_probe`, `surface_intel`, `auth_fuzz`, `nuclei`'}",
             f"- **Recommended Secondary Harnesses:** {', '.join(f'`{h}`' for h in rec_harnesses) or '`strixctl`'}",
             "",
