@@ -38,17 +38,29 @@ install_go_tool() {
 install_venv_tool() {
   local name="$1"
   local pkg_spec="$2"
+  local expected_bin="${3:-$name}"
+  local py_spec="${4:-}"
   local venv_dir="$TOOLS/venvs/$name"
-  if [ -d "$venv_dir" ]; then
-    note "skip venv $name (already present)"
+  if [ -x "$venv_dir/bin/$expected_bin" ]; then
+    note "skip venv $name (binary $expected_bin already present)"
     return 0
+  fi
+  if [ -d "$venv_dir" ]; then
+    note "repairing incomplete venv $name (missing bin/$expected_bin)"
+    rm -rf "$venv_dir"
   fi
   note "creating venv for $name ($pkg_spec)"
   if command -v uv >/dev/null 2>&1; then
-    uv venv "$venv_dir" >>"$LOG" 2>&1 && uv pip install --python "$venv_dir/bin/python" "$pkg_spec" >>"$LOG" 2>&1 \
+    local uv_py_args=()
+    if [ -n "$py_spec" ]; then
+      uv_py_args=(--python "$py_spec")
+    fi
+    uv venv "${uv_py_args[@]}" "$venv_dir" >>"$LOG" 2>&1 && uv pip install --python "$venv_dir/bin/python" "$pkg_spec" >>"$LOG" 2>&1 \
       && note "installed venv $name" || note "FAILED venv $name"
   else
-    python3 -m venv "$venv_dir" >>"$LOG" 2>&1 && "$venv_dir/bin/pip" install --upgrade pip "$pkg_spec" >>"$LOG" 2>&1 \
+    local py_bin="${py_spec:-python3}"
+    command -v "$py_bin" >/dev/null 2>&1 || py_bin="python3"
+    "$py_bin" -m venv "$venv_dir" >>"$LOG" 2>&1 && "$venv_dir/bin/pip" install --upgrade pip "$pkg_spec" >>"$LOG" 2>&1 \
       && note "installed venv $name" || note "FAILED venv $name"
   fi
 }
@@ -95,12 +107,12 @@ step_python_tools() {
   install_venv_tool schemathesis "schemathesis"
   install_venv_tool mitmproxy    "mitmproxy"
   install_venv_tool semgrep      "semgrep"
-  install_venv_tool impacket     "impacket"
-  install_venv_tool sherlock     "sherlock-project"
-  install_venv_tool theharvester "theHarvester @ git+https://github.com/laramies/theHarvester"
-  install_venv_tool netexec      "netexec @ git+https://github.com/Pennyw0rth/NetExec"
-  install_venv_tool strix        "strix @ git+https://github.com/usestrix/strix"
-  install_venv_tool vulnhuntr    "vulnhuntr @ git+https://github.com/protectai/vulnhuntr"
+  install_venv_tool impacket     "impacket" "smbclient.py"
+  install_venv_tool sherlock     "sherlock-project" "sherlock"
+  install_venv_tool theharvester "theHarvester @ git+https://github.com/laramies/theHarvester" "theHarvester"
+  install_venv_tool netexec      "netexec @ git+https://github.com/Pennyw0rth/NetExec" "nxc"
+  install_venv_tool strix        "strix-agent" "strix" "python3.12"
+  install_venv_tool vulnhuntr    "vulnhuntr @ git+https://github.com/protectai/vulnhuntr" "vulnhuntr"
 }
 
 step_git_and_binary_tools() {
@@ -143,6 +155,15 @@ step_kali_container() {
   note "building cybersec-kali Docker image"
   docker build -t cybersec-kali -f "$REPO_ROOT/docker/cybersec-kali/Dockerfile" "$REPO_ROOT/docker/cybersec-kali" >>"$LOG" 2>&1 \
     && note "cybersec-kali built" || note "FAILED cybersec-kali build"
+
+  local strix_img="${STRIX_IMAGE:-ghcr.io/usestrix/strix-sandbox:1.4.2}"
+  if docker image inspect "$strix_img" >/dev/null 2>&1; then
+    note "skip strix sandbox image pull ($strix_img already present)"
+  else
+    note "pulling Strix sandbox Docker image ($strix_img)"
+    docker pull "$strix_img" >>"$LOG" 2>&1 \
+      && note "pulled $strix_img" || note "WARN: failed to pull $strix_img"
+  fi
 }
 
 write_inventory() {

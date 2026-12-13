@@ -246,7 +246,7 @@ SECTION_7_TOOLS: tuple[ToolSpec, ...] = (
     ToolSpec("sherlock", "account_takeover", "venv", "sherlock", "sherlock-project"),
     ToolSpec("theharvester", "account_takeover", "venv", "theHarvester", "theHarvester @ git+https://github.com/laramies/theHarvester", probe_args=("--help",)),
     ToolSpec("netexec", "lan_shares", "venv", "nxc", "netexec @ git+https://github.com/Pennyw0rth/NetExec", probe_args=("--version", "--help")),
-    ToolSpec("strix", "sub_harness", "venv", "strix", "strix @ git+https://github.com/usestrix/strix", probe_args=("--help", "--version")),
+    ToolSpec("strix", "sub_harness", "venv", "strix", "strix-agent", probe_args=("--help", "--version")),
     ToolSpec("vulnhuntr", "sast", "venv", "vulnhuntr", "vulnhuntr @ git+https://github.com/protectai/vulnhuntr", probe_args=("--help",)),
     ToolSpec("jwt_tool", "http_proxy", "git", "jwt_tool.py", "https://github.com/ticarpi/jwt_tool.git", probe_args=("--help",), src_entry="jwt_tool.py"),
     ToolSpec("testssl.sh", "tls", "git", "testssl.sh", "https://github.com/drwetter/testssl.sh.git", probe_args=("--version", "--help"), src_entry="testssl.sh", src_dir_aliases=("testssl",)),
