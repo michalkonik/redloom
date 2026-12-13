@@ -36,7 +36,7 @@ When assigning a task (e.g., *"Execute `TASK-04` from `docs/plans/DEVELOPMENT_TA
 | [x] | `TASK-03` | Phase 1 | Harden `HostDoctor` executable health checks (eliminate empty-venv false READY) | `TASK-00` | 2h |
 | [x] | `TASK-04` | Phase 1 | Repair `Strix` installation & verify local `qwen3.8-2` Docker sandbox integration | `TASK-03` | 4h |
 | [x] | `TASK-05` | Phase 1 | Build `Shannon` control plane (`shannonctl.py`) & local `llama-swap` adapter | `TASK-03` | 6h |
-| [ ] | `TASK-06` | Phase 1 | Build managed `HexStrike AI` loopback bridge (`hexstrikectl.py`) & curated adapter | `TASK-03` | 5h |
+| [x] | `TASK-06` | Phase 1 | Build managed `HexStrike AI` loopback bridge (`hexstrikectl.py`) & curated adapter | `TASK-03` | 5h |
 | [x] | `TASK-07` | Phase 1 | Register `jwt_tool`, wire `Schemathesis` with live auth, & unify `Vulnhuntr`+`Semgrep` | `TASK-03` | 4h |
 | [ ] | `TASK-08` | Phase 1 | Phase 1 Exit Gate: Benchmark & verify all secondary harnesses end-to-end | `TASK-02`, `TASK-04`..`TASK-07` | 2h |
 | [ ] | `TASK-09` | Phase 2 | Build managed `mitmproxy` capture daemon & SQLite Captured Traffic Store | `TASK-00` | 5h |

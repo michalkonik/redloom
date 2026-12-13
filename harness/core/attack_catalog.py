@@ -114,14 +114,16 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
     },
     {
         "tool": "hexstrike_ai",
-        "aliases": ["hexstrike_mcp", "hexstrike-ai"],
+        "aliases": ["hexstrike_mcp", "hexstrike-ai", "hexstrikectl", "hexstrike"],
         "kind": "ai_harness",
         "is_ai_harness": True,
-        "specialization": "MCP Multi-Tool Security Orchestration & Adaptive Recon/Testing Sub-Harness",
+        "specialization": "Managed Loopback Multi-Tool Security Bridge & Adaptive Recon/API Sub-Harness (hexstrikectl)",
         "category": "Complex AI Sub-Harnesses",
         "description": (
-            "Model Context Protocol (MCP) AI security sub-harness bridging specialized recon, web, "
-            "and network scanners for coordinated multi-stage assessments."
+            "On-demand loopback-only (127.0.0.1) HexStrike AI bridge (hexstrikectl) with ScopeGuard "
+            "enforcement, ResourceGuard RAM gating, 10-minute idle auto-shutdown, and curated web/API/"
+            "network/workflow tools (analyze_target, select_tools, graphql_scanner, jwt_analyzer, "
+            "api_schema_analyzer, httpx, katana, nuclei, nmap) normalized for orchestrator reasoning."
         ),
         "risk_level": "LOW",
         "always_builtin": False,

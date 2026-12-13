@@ -304,6 +304,33 @@ class OnboardingOrchestrator:
                 )
             )
 
+        hexstrike_entry = next((t for t in diag.tools if t["name"] == "hexstrike-ai"), None)
+        if hexstrike_entry and not hexstrike_entry["installed"]:
+            hex_src = f"{tools_dir}/src/hexstrike-ai"
+            hex_cmd = (
+                f"(test -d {hex_src}/.git || git clone --depth 1 https://github.com/0x4m4/hexstrike-ai.git {hex_src}) && "
+                f"cd {hex_src} && "
+                f"uv venv --python 3.12 --clear .venv && "
+                f"uv pip install --python .venv/bin/python "
+                f"'flask>=2.3.0,<4.0.0' 'requests>=2.31.0,<3.0.0' 'psutil>=5.9.0,<6.0.0' "
+                f"'fastmcp>=0.2.0,<1.0.0' 'beautifulsoup4>=4.12.0,<5.0.0' 'selenium>=4.15.0,<5.0.0' "
+                f"'webdriver-manager>=4.0.0,<5.0.0' 'aiohttp>=3.8.0,<4.0.0' 'mitmproxy>=9.0.0,<11.0.0' && "
+                f".venv/bin/python hexstrike_server.py --help >/dev/null"
+            )
+            steps.append(
+                SetupStep(
+                    id="install-hexstrike-subharness",
+                    title="Install HexStrike AI loopback sub-harness (.venv + core dependencies)",
+                    category="git_tools",
+                    command=hex_cmd,
+                    rationale=(
+                        "Populate HexStrike AI's Python 3.12 virtualenv so hexstrikectl can serve curated "
+                        "specialist workflows strictly on 127.0.0.1 with ScopeGuard and idle auto-shutdown."
+                    ),
+                    optional=True,
+                )
+            )
+
         if diag.docker_daemon_ready and not diag.kali_image_present:
             steps.append(
                 SetupStep(

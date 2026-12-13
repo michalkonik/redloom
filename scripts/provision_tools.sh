@@ -144,6 +144,21 @@ step_git_and_binary_tools() {
     fi
   fi
   clone_repo_tool hexstrike-ai "https://github.com/0x4m4/hexstrike-ai.git"
+  if [ -f "$TOOLS/src/hexstrike-ai/hexstrike_server.py" ] && ! "$TOOLS/src/hexstrike-ai/.venv/bin/python" "$TOOLS/src/hexstrike-ai/hexstrike_server.py" --help >/dev/null 2>&1; then
+    if command -v uv >/dev/null 2>&1; then
+      note "building Python 3.12 virtualenv for hexstrike-ai in $TOOLS/src/hexstrike-ai/.venv"
+      (
+        cd "$TOOLS/src/hexstrike-ai" && \
+        uv venv --python 3.12 --clear .venv && \
+        uv pip install --python .venv/bin/python \
+          "flask>=2.3.0,<4.0.0" "requests>=2.31.0,<3.0.0" "psutil>=5.9.0,<6.0.0" \
+          "fastmcp>=0.2.0,<1.0.0" "beautifulsoup4>=4.12.0,<5.0.0" "selenium>=4.15.0,<5.0.0" \
+          "webdriver-manager>=4.0.0,<5.0.0" "aiohttp>=3.8.0,<4.0.0" "mitmproxy>=9.0.0,<11.0.0"
+      ) >>"$LOG" 2>&1 && note "built hexstrike-ai venv" || note "WARN: hexstrike-ai venv build failed"
+    else
+      note "WARN: uv not found; skipping hexstrike-ai venv build"
+    fi
+  fi
   clone_repo_tool pskracker    "https://github.com/soxrok2212/PSKracker.git"
 
   # Trivy binary
