@@ -143,9 +143,11 @@ class ReconWebAdapter(ToolAdapter):
         tools_root: Path | None = None,
         env_overrides: dict[str, str] | None = None,
     ) -> tuple[list[str], dict[str, str]]:
-        cmd = self.resolve_binary(tools_root) + list(args)
-        has_u = any(a in ("-u", "-l", "-d") for a in args)
-        if target and not has_u and target not in args:
+        # Rewrite common LLM-invented httpx flags (e.g. `-tls` -> `-tls-grab`)
+        norm_args = ["-tls-grab" if a == "-tls" else a for a in args]
+        cmd = self.resolve_binary(tools_root) + norm_args
+        has_u = any(a in ("-u", "-l", "-d") for a in norm_args)
+        if target and not has_u and target not in norm_args:
             cmd.extend(["-u", target])
         env = dict(os.environ)
         if env_overrides:
@@ -286,6 +288,82 @@ class HttpProbeAdapter(ToolAdapter):
     def binary_available(self, tools_root: Path | None = None) -> bool:
         return True  # runs on the harness interpreter itself; always available.
 
+    _VALUE_FLAGS = frozenset(
+        {"--mode", "--depth", "--attempt", "--step", "--timeout", "--method", "--header", "-H", "--data", "--body", "-d", "--path", "--endpoints"}
+    )
+    _BOOL_FLAGS = frozenset({"--stealth"})
+    _KNOWN_MODES = frozenset({"recon", "idor", "idor_check", "sqli", "sqli_check", "auth_diff", "auth-diff", "api_enum"})
+
+    def _sanitize_args(self, target: str, args: list[str]) -> tuple[list[str], bool]:
+        """Normalize LLM-generated http_probe flags and detect whether a target URL is already supplied."""
+        clean: list[str] = []
+        has_url = False
+        i = 0
+        while i < len(args):
+            tok = str(args[i]).strip()
+            if not tok:
+                i += 1
+                continue
+            low = tok.lower()
+            if low in ("--url", "--target", "-u"):
+                if i + 1 < len(args) and str(args[i + 1]).startswith(("http://", "https://")):
+                    clean.append(str(args[i + 1]))
+                    has_url = True
+                    i += 2
+                else:
+                    i += 1
+                continue
+            if low in ("-H", "--header") and i + 1 < len(args):
+                clean.extend(["--header", str(args[i + 1])])
+                i += 2
+                continue
+            if low in ("-d", "--data", "--body") and i + 1 < len(args):
+                clean.extend(["--data", str(args[i + 1])])
+                i += 2
+                continue
+            if low in self._VALUE_FLAGS and i + 1 < len(args):
+                clean.extend([low, str(args[i + 1])])
+                i += 2
+                continue
+            if any(low.startswith(f + "=") for f in self._VALUE_FLAGS):
+                flag_k, _, val_v = tok.partition("=")
+                norm_k = "--data" if flag_k.lower() == "--body" else flag_k.lower()
+                clean.extend([norm_k, val_v])
+                i += 1
+                continue
+            if low in self._BOOL_FLAGS:
+                if low not in clean:
+                    clean.append(low)
+                i += 1
+                continue
+            if tok.startswith(("http://", "https://")):
+                # Comma-separated URLs in one token -> split into --endpoints + primary
+                parts = [p.strip() for p in tok.split(",") if p.strip().startswith(("http://", "https://"))]
+                if parts:
+                    clean.append(parts[0])
+                    if len(parts) > 1:
+                        clean.extend(["--endpoints", ",".join(parts[1:])])
+                    has_url = True
+                i += 1
+                continue
+            if low in self._KNOWN_MODES and "--mode" not in clean:
+                clean.extend(["--mode", low])
+                i += 1
+                continue
+            if tok.startswith("/"):
+                clean.extend(["--path", tok])
+                i += 1
+                continue
+            # Drop unknown LLM-invented flags (and their immediate non-flag value if any) cleanly
+            if tok.startswith("-"):
+                if i + 1 < len(args) and not str(args[i + 1]).startswith("-") and not str(args[i + 1]).startswith(("http://", "https://")):
+                    i += 2
+                else:
+                    i += 1
+                continue
+            i += 1
+        return clean, has_url
+
     def build_command(
         self,
         target: str,
@@ -294,8 +372,9 @@ class HttpProbeAdapter(ToolAdapter):
         tools_root: Path | None = None,
         env_overrides: dict[str, str] | None = None,
     ) -> tuple[list[str], dict[str, str]]:
-        cmd = [sys.executable, "-m", "harness.tools.http_probe", *args]
-        if target and target not in args:
+        clean_args, has_url = self._sanitize_args(target, args)
+        cmd = [sys.executable, "-m", "harness.tools.http_probe", *clean_args]
+        if target and not has_url:
             cmd.append(target)
         env = dict(os.environ)
         if env_overrides:

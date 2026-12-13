@@ -175,9 +175,9 @@ class ResourceGuardConfig(BaseModel):
     green_min_available_gb: float = 4.0
     yellow_min_available_gb: float = 2.0
     orange_min_available_gb: float = 0.45
-    yellow_used_pct: float = 94.0
-    orange_used_pct: float = 97.0
-    red_used_pct: float = 99.4
+    yellow_used_pct: float = 97.0
+    orange_used_pct: float = 98.5
+    red_used_pct: float = 99.6
     sigterm_grace_s: float = 5.0
     green_max_concurrency: int = 3
     yellow_max_concurrency: int = 1

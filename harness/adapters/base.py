@@ -14,8 +14,16 @@ from harness.models import RiskLevel, StructuredToolResult
 
 
 SYNTAX_ERR_PATTERNS = (
-    re.compile(r"unknown flag|unrecognized option|invalid option|usage:|flag provided but not defined|unknown argument", re.IGNORECASE),
+    re.compile(
+        r"unknown flag|unrecognized option|unrecognized arguments?:|invalid option|usage:|flag provided but not defined|invalid value .*? for flag|unknown argument",
+        re.IGNORECASE,
+    ),
 )
+# Hard rate-limit / active WAF block patterns (valid even on exit_code=0)
+HARD_RATE_LIMIT_PATTERNS = (
+    re.compile(r"\bhttp[/\s]+429\b|status[_ ]code[\":\s]+429\b|too many requests|access denied by waf|blocked by firewall|cf-mitigated", re.IGNORECASE),
+)
+# Soft rate-limit / WAF patterns (only meaningful when tool exited non-zero)
 RATE_LIMIT_PATTERNS = (
     re.compile(r"\b429\b|too many requests|rate limit|waf detected|access denied by waf|cloudflare|blocked by firewall|throttl", re.IGNORECASE),
 )
@@ -119,15 +127,17 @@ class ToolAdapter(ABC):
         if timed_out:
             return "TIMEOUT"
         combined = f"{stdout}\n{stderr}"
+        if exit_code == 0:
+            if any(p.search(combined) for p in HARD_RATE_LIMIT_PATTERNS):
+                return "RATE_LIMITED"
+            return ""
         if any(p.search(combined) for p in RATE_LIMIT_PATTERNS):
             return "RATE_LIMITED"
-        if exit_code != 0:
-            if any(p.search(combined) for p in SYNTAX_ERR_PATTERNS):
-                return "SYNTAX_ERR"
-            if any(p.search(combined) for p in AUTH_REQUIRED_PATTERNS):
-                return "AUTH_REQUIRED"
-            return "TOOL_CRASH"
-        return ""
+        if any(p.search(combined) for p in SYNTAX_ERR_PATTERNS):
+            return "SYNTAX_ERR"
+        if any(p.search(combined) for p in AUTH_REQUIRED_PATTERNS):
+            return "AUTH_REQUIRED"
+        return "TOOL_CRASH"
 
     @abstractmethod
     def parse_output(
