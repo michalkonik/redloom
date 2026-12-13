@@ -55,13 +55,21 @@ echo "==> Waiting for crAPI web"
 wait_http "http://127.0.0.1:18888/health" 600
 
 echo "==> Seeding crAPI dataset (POST /setup on the gateway, idempotent)"
-# /setup is routed by the crAPI gateway (self-signed TLS), NOT crapi-web (:18888 returns 404).
+# /setup is routed by the crAPI gateway by VIRTUAL_HOST (self-signed TLS), NOT by
+# crapi-web (:18888 has no /setup). A request WITHOUT the Host header hits the
+# vhost-less catch-all which returns 200 + "crAPI Gateway." — a false "seeded".
 for i in 1 2 3 4 5 6 7 8; do
-  code="$(curl -sk -o /dev/null -m 60 -w '%{http_code}' -X POST https://127.0.0.1:18443/setup 2>/dev/null)" || code=000
-  case "$code" in
-    200|201|409) echo "  seed done (HTTP $code)"; break ;;
-    *) [ "$i" = 8 ] && { echo "ERROR: crAPI gateway /setup failed (HTTP $code)" >&2; exit 1; }; sleep 10 ;;
-  esac
+  body="$(curl -sk -m 90 -H 'Host: api.mypremiumdealership.com' -X POST https://127.0.0.1:18443/setup 2>/dev/null || true)"
+  if printf '%s' "$body" | grep -q 'crAPI Gateway.'; then
+    echo "ERROR: gateway vhost routing broken (catch-all answer)" >&2
+    exit 1
+  fi
+  if printf '%s' "$body" | grep -qi 'seed\|success\|start'; then
+    echo "  seed done: $(printf '%s' "$body" | head -c 120)"
+    break
+  fi
+  [ "$i" = 8 ] && { echo "ERROR: crAPI gateway /setup failed: ${body:0:200}" >&2; exit 1; }
+  sleep 10
 done
 
 if [ "$SUITE" = "full" ]; then

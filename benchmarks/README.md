@@ -34,6 +34,10 @@ empirically (runner + scoring land in TASK-02 `harness bench`).
 (`POST https://127.0.0.1:18443/setup`, self-signed TLS — crapi-web has no /setup route),
 then runs an `ss` audit and **fails** if any catalog port listens on `0.0.0.0`/`[::]`.
 
+The gateway routes by `Host:` vhost: any API call through `:18443` needs
+`Host: api.mypremiumdealership.com` (or `--resolve api.mypremiumdealership.com:18443:127.0.0.1`);
+without it the gateway returns a 200 catch-all page, not the API.
+
 ## Safety invariants (enforced, not just documented)
 
 1. **Loopback-only.** Every published port is `127.0.0.1:<host>:<container>` — main
