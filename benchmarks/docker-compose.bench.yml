@@ -238,6 +238,8 @@ services:
   api.mypremiumdealership.com:
     image: crapi/gateway-service:${CRAPI_VERSION:-latest}
     container_name: bh-bench-crapi-gateway
+    ports:
+      - "127.0.0.1:18443:443"  # legacy gateway (kept for upstream-fidelity; /setup is gone from current images)
     healthcheck:
       test: ["CMD-SHELL", "bash -c 'echo -n \"GET / HTTP/1.1\\n\\n\" > /dev/tcp/127.0.0.1/443'"]
       interval: 10s
@@ -269,6 +271,11 @@ services:
         condition: service_healthy
       crapi-workshop:
         condition: service_healthy
+      # crapi-web's nginx resolves ALL proxy upstreams at config load; without a
+      # running crapi-chatbot it dies with [emerg] on startup (restart: "no" makes
+      # it permanent), matching why upstream crAPI keeps the chatbot in its default stack.
+      crapi-chatbot:
+        condition: service_started
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:80/health || exit 1"]
       interval: 10s
@@ -280,11 +287,12 @@ services:
     networks:
       - bench-net
 
-  # Optional AI/RAG chatbot microservices (enable via --profile crapi-ai for Phase 6)
+  # AI/RAG chatbot microservices. Part of the DEFAULT stack (not just the
+  # crapi-ai profile): crapi-web's nginx needs the crapi-chatbot DNS upstream
+  # at startup, so the quick suite breaks without them.
   chromadb:
     image: chromadb/chroma:latest
     container_name: bh-bench-crapi-chromadb
-    profiles: ["crapi-ai"]
     environment:
       - IS_PERSISTENT=TRUE
     healthcheck:
@@ -304,7 +312,6 @@ services:
   crapi-chatbot:
     image: crapi/crapi-chatbot:${CRAPI_VERSION:-latest}
     container_name: bh-bench-crapi-chatbot
-    profiles: ["crapi-ai"]
     environment:
       - TLS_ENABLED=false
       - SERVER_PORT=5002

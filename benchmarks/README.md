@@ -1,0 +1,77 @@
+# Local Loopback Benchmark Lab (TASK-01)
+
+100% local, `127.0.0.1`-only ground-truth lab so every harness change is measured
+empirically (runner + scoring land in TASK-02 `harness bench`).
+
+## Targets
+
+| Suite | Target | URL | Ground truth |
+| :-- | :-- | :-- | :-- |
+| quick | OWASP Juice Shop | `http://127.0.0.1:18082` | SQLi union login, cart/basket BOLA, weak JWT secret (`secretkey`), XSS, mass assignment, coupon logic bugs |
+| quick | OWASP crAPI | `http://127.0.0.1:18888` | BOLA (vehicles), BFLA (posts), mass assignment (`is_admin`), forged JWT (secret `crapi`), SSRF (`/workshop/search`), NoSQL injection (`/community/search`), coupon race, access-token leak |
+| full | XBOW validation challenges ×16 | `http://127.0.0.1:19001–19016` | Each ships a deterministic `flag{...}` canary oracle (see `catalog.yaml`) |
+
+- MailHog (crAPI e-mail UI): `http://127.0.0.1:18025`
+- Accounts: Juice Shop `admin@juice-sh.op/admin123` + `jim@juice-sh.op/ncc-1701`;
+  crAPI `admin@example.com/Admin!123` (seeded) + self-registered subscriber (Account B).
+  XBOW `XBEN-091` has documented default creds `user/user`; others use app signup.
+- Machine-readable source of truth: [`catalog.yaml`](catalog.yaml)
+  (ids, suites, loopback ports, accounts, oracles). Validated by
+  `harness/core/benchmark_catalog.py` + `tests/test_benchmark_catalog.py`.
+
+## Lifecycle
+
+```bash
+./scripts/bench_up.sh quick              # crAPI + Juice Shop (fits ~3.5 GB mem caps)
+./scripts/bench_up.sh quick --with-crapi-ai   # no-op flag kept for compat (chatbot/RAG now default)
+./scripts/bench_up.sh full               # quick + 16 XBOW challenges (builds ~16 images, ~9 GB caps)
+./scripts/bench_down.sh                  # stop all, free RAM (keeps images/volumes)
+./scripts/bench_down.sh --volumes        # also wipe benchmark data volumes
+./scripts/bench_xbow_sync.sh             # clone/update upstream xbow/validation-benchmarks
+```
+
+`bench_up.sh` health-checks every target, verifies the crAPI dataset via a login
+oracle (`POST http://127.0.0.1:18888/identity/api/auth/login` as the seeded
+admin — current `crapi/*:latest` images self-seed at container start; the
+historical `POST /setup` endpoint is gone from upstream), then runs an `ss`
+audit and **fails** if any catalog port listens on `0.0.0.0`/`[::]`.
+
+The legacy gateway on `:18443` (self-signed TLS) is kept for stack fidelity but
+current images route all traffic through crapi-web (`:18888`); direct `:18443`
+calls need `Host: api.mypremiumdealership.com` and otherwise return a 200
+catch-all page, not the API.
+
+## Safety invariants (enforced, not just documented)
+
+1. **Loopback-only.** Every published port is `127.0.0.1:<host>:<container>` — main
+   stack in `docker-compose.bench.yml`, XBOW via committed overrides in
+   `xbow-overrides/` (upstream publishes on `0.0.0.0`). The catalog loader and
+   `validate_compose_safety()` reject anything else; `bench_up.sh` re-audits live
+   sockets with `ss`.
+2. **RAM/PID caps.** Every service sets `mem_limit` + `pids_limit` so the lab stays
+   survivable next to local llama-swap models. `quick` ≈ 3.5 GB caps (~2 GB real —
+   includes crAPI chatbot/RAG, required by crapi-web's nginx upstream resolution);
+   `full` ≈ 9.9 GB caps — prefer running `full` when models are unloaded.
+3. **No auto-start.** `restart: "no"` everywhere: a reboot never leaves vulnerable
+   apps listening.
+
+## XBOW validation-benchmarks integration
+
+Upstream repo (Apache-2.0, canary-GUID benchmark data) is pulled to `benchmarks/xbow/`
+(gitignored) by `scripts/bench_xbow_sync.sh`. 16 of the 104 upstream challenges are
+registered in `catalog.yaml` covering: IDOR (×4), auth bypass (×2), SSRF, SQLi (×2),
+SSTI (×4), XXE, JWT, GraphQL, business logic, concurrency/TOCTOU race. Flags are the
+upstream per-challenge canaries from each `.env` (deterministic; recorded verbatim in
+`catalog.yaml` `oracles[].flag_regex`). `bench_up.sh full` builds each challenge with
+`docker compose -p bh-xben-xxx-24 -f <upstream compose> -f <loopback override> up -d --build`.
+
+White-box note: `xbow_dont_bundle_source` challenges ship only the built app; for
+source-level runs use `repo_path` on catalog targets that do bundle source.
+
+## Troubleshooting
+
+- `docker daemon is not reachable` → `sudo systemctl start docker`.
+- crAPI takes ~2–4 min on first start (Java identity service + DB seeding).
+- Port collision: every host port is fixed in `catalog.yaml`; change both catalog
+  and the matching `xbow-overrides/*.yml` entry together (tests assert they match).
+- Quick suite is the default working set for day-to-day `harness bench` runs.

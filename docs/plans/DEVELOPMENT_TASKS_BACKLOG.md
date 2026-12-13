@@ -30,8 +30,8 @@ When assigning a task (e.g., *"Execute `TASK-04` from `docs/plans/DEVELOPMENT_TA
 
 | Done | Task ID | Phase | Title | Depends On | Est. Effort |
 | :---: | :--- | :--- | :--- | :--- | :--- |
-| [ ] | `TASK-00` | Prep | Merge PR #27 & commit roadmap + task backlog to `main` | — | 0.5h |
-| [ ] | `TASK-01` | Phase 0 | Stand up local loopback benchmark targets (`crAPI`, `Juice Shop`, validation lab) | `TASK-00` | 3h |
+| [x] | `TASK-00` | Prep | Merge PR #27 & commit roadmap + task backlog to `main` | — | 0.5h |
+| [x] | `TASK-01` | Phase 0 | Stand up local loopback benchmark targets (`crAPI`, `Juice Shop`, validation lab) | `TASK-00` | 3h |
 | [ ] | `TASK-02` | Phase 0 | Build `harness bench` runner, oracle scoring & `scoreboard.tsv` baseline | `TASK-01` | 4h |
 | [ ] | `TASK-03` | Phase 1 | Harden `HostDoctor` executable health checks (eliminate empty-venv false READY) | `TASK-00` | 2h |
 | [ ] | `TASK-04` | Phase 1 | Repair `Strix` installation & verify local `qwen3.8-2` Docker sandbox integration | `TASK-03` | 4h |
