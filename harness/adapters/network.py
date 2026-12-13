@@ -176,12 +176,15 @@ class TestSSLAdapter(ToolAdapter):
     requires_kali = True
     binary_name = "testssl"
 
+    ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+    SAFE_LINE_RE = re.compile(r"\bnot\s+offered\b|\bnot\s+vulnerable\b|\(ok\)|\bnot\s+affected\b", re.IGNORECASE)
+
     WEAK_PATTERNS = (
-        (re.compile(r"TLS\s*1\.0\s+offered", re.IGNORECASE), "Deprecated TLS 1.0 protocol enabled", "MEDIUM", "CWE-327"),
-        (re.compile(r"TLS\s*1\.1\s+offered", re.IGNORECASE), "Deprecated TLS 1.1 protocol enabled", "MEDIUM", "CWE-327"),
-        (re.compile(r"SSLv3\s+offered|POODLE.*VULNERABLE", re.IGNORECASE), "Insecure SSLv3 / POODLE exposure", "HIGH", "CVE-2014-3566"),
-        (re.compile(r"Heartbleed.*VULNERABLE", re.IGNORECASE), "OpenSSL Heartbleed exposure", "CRITICAL", "CVE-2014-0160"),
-        (re.compile(r"expired\s+\d+\s+days|certificate.*expired", re.IGNORECASE), "Expired TLS certificate", "MEDIUM", "CWE-295"),
+        (re.compile(r"TLS\s*1\.0\s+offered\b", re.IGNORECASE), "Deprecated TLS 1.0 protocol enabled", "MEDIUM", "CWE-327"),
+        (re.compile(r"TLS\s*1\.1\s+offered\b", re.IGNORECASE), "Deprecated TLS 1.1 protocol enabled", "MEDIUM", "CWE-327"),
+        (re.compile(r"(?:SSLv3\s+offered\b|POODLE.*?\bVULNERABLE\b)", re.IGNORECASE), "Insecure SSLv3 / POODLE exposure", "HIGH", "CVE-2014-3566"),
+        (re.compile(r"Heartbleed.*?\bVULNERABLE\b", re.IGNORECASE), "OpenSSL Heartbleed exposure", "CRITICAL", "CVE-2014-0160"),
+        (re.compile(r"(?:expired\s+\d+\s+days|certificate.*?\bexpired\b)", re.IGNORECASE), "Expired TLS certificate", "MEDIUM", "CWE-295"),
     )
 
     def parse_output(
@@ -197,8 +200,16 @@ class TestSSLAdapter(ToolAdapter):
     ) -> StructuredToolResult:
         err_kind = self.classify_error(exit_code, stdout, stderr, timed_out=timed_out)
         candidates: list[dict[str, Any]] = []
+        clean_lines = [self.ANSI_RE.sub("", ln) for ln in stdout.splitlines()]
         for pat, title, sev, cwe in self.WEAK_PATTERNS:
-            if pat.search(stdout):
+            matched_line = ""
+            for ln in clean_lines:
+                if self.SAFE_LINE_RE.search(ln):
+                    continue
+                if pat.search(ln):
+                    matched_line = ln.strip()
+                    break
+            if matched_line:
                 candidates.append(
                     {
                         "verifier_type": "tls_crypto_weakness",
@@ -206,7 +217,7 @@ class TestSSLAdapter(ToolAdapter):
                         "severity": sev,
                         "cve_cwe": cwe,
                         "affected_asset": target,
-                        "proof_summary": f"testssl.sh verified '{title}' on {target}.",
+                        "proof_summary": f"testssl.sh verified '{title}' on {target} ({matched_line[:140]}).",
                     }
                 )
         return StructuredToolResult(

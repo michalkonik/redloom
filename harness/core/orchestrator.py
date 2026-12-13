@@ -767,6 +767,53 @@ class MissionOrchestrator:
                     )
 
         seeded = self.planner.seed_from_coverage(self.mission_id, target=self.target)
+        # Seed high-priority CVE exploitation hypotheses directly from Phase-0 deep_profiler findings!
+        known_cves = list(profile.get("known_cves") or [])
+        for cve in known_cves[:8]:
+            cid = str(cve.get("id") or "").strip()
+            pkg = str(cve.get("package") or "").strip()
+            ver = str(cve.get("version") or "").strip()
+            sev = str(cve.get("severity") or "MEDIUM").upper()
+            rtools = ", ".join(cve.get("recommended_tools") or ["nuclei"])
+            if not cid:
+                continue
+            prio = 100 if sev == "CRITICAL" else (95 if sev == "HIGH" else 82)
+            self.store.add_hypothesis(
+                self.mission_id,
+                component=f"cve-{cid.lower()}",
+                layer="web_cve",
+                title=f"Exploit known {sev} advisory {cid} in {pkg}@{ver} ({rtools})",
+                rationale=(
+                    f"Phase-0 deep_profiler fingerprinted {pkg}=={ver} and matched OSV.dev {cid}: "
+                    f"{str(cve.get('summary') or '')[:180]}. Verify exploitability for bounty PoC."
+                ),
+                priority=prio,
+                max_attempts=self.config.mission.max_hypothesis_attempts,
+                area_key="area-web-cve",
+            )
+            seeded += 1
+
+        # Ensure deep secondary AI pentest harness (strixctl) is scheduled when installed on this host
+        if self.target_kind == "url":
+            strix_adapter = self.adapters.get("strixctl")
+            if strix_adapter.binary_available(self.config.paths.resolve_tools_root()):
+                existing_layers = {str(h.get("layer") or "") for h in self.store.list_hypotheses(self.mission_id)}
+                if "deep_exploit" not in existing_layers:
+                    self.store.add_hypothesis(
+                        self.mission_id,
+                        component="strix-deep-exploit",
+                        layer="deep_exploit",
+                        title=f"Orchestrate Strix multi-agent AI pentest harness on {self.target}",
+                        rationale=(
+                            "Hand deep multi-step browser/API exploitation & chaining to the installed Strix "
+                            "autonomous secondary harness to validate complex bounty-qualifying attack chains."
+                        ),
+                        priority=88,
+                        max_attempts=3,
+                        area_key="area-deep-exploit",
+                    )
+                    seeded += 1
+
         # Apply reward-optimized layer priority boosts from the iteratively refined plan
         prio_overrides = self.assessment_plan.layer_priority_overrides
         if prio_overrides:

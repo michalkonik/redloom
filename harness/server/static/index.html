@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Bounties Hunter — Local Security Assessment Harness</title>
-  <link rel="stylesheet" href="/static/styles.css?v=11" />
+  <link rel="stylesheet" href="/static/styles.css?v=12" />
 </head>
 <body>
   <header class="topbar">
@@ -100,6 +100,7 @@
     <aside class="side-pane">
       <div class="tabs">
         <button class="active" data-tab="architecture" onclick="selectTab('architecture')">Live Architecture <span id="cnt-arch-active" class="tab-count">0</span></button>
+        <button data-tab="attacks" onclick="selectTab('attacks')">Attack Types <span id="cnt-attacks-active" class="tab-count">0</span></button>
         <button data-tab="models" onclick="selectTab('models')">Models</button>
         <button data-tab="hypotheses" onclick="selectTab('hypotheses')">Hypotheses <span id="cnt-hypotheses" class="tab-count">0</span></button>
         <button data-tab="tries" onclick="selectTab('tries')">Try Ledger <span id="cnt-tries" class="tab-count">0</span></button>
@@ -109,9 +110,15 @@
       </div>
       <div class="tab-content">
         <div id="tab-architecture" class="tab-panel active">
-          <div class="row" style="justify-content:space-between; margin-bottom:10px;">
-            <strong>Live Agent Architecture &amp; Tool Map</strong>
-            <button class="small" onclick="loadArchitecture()">Refresh</button>
+          <div class="row" style="justify-content:space-between; margin-bottom:10px; flex-wrap:wrap; gap:6px;">
+            <strong>Live Tools &amp; Complex AI Sub-Harnesses</strong>
+            <div class="row" style="gap:6px; align-items:center;">
+              <span class="legend-chip status-RUNNING">ACTIVE</span>
+              <span class="legend-chip status-PLANNED">PLANNED</span>
+              <span class="legend-chip status-COMPLETED">DONE</span>
+              <span class="legend-chip badge-harness">AI HARNESS</span>
+              <button class="small" onclick="loadArchitecture()">Refresh</button>
+            </div>
           </div>
           <div id="arch-core-diagram" class="arch-core"></div>
           <div id="arch-tools-diagram" class="arch-tools"></div>
@@ -124,6 +131,22 @@
               <div class="msg system">No active plan yet. Ask the agent to discover your LAN or investigate a target in chat.</div>
             </div>
           </div>
+        </div>
+
+        <div id="tab-attacks" class="tab-panel">
+          <div class="dossier-toolbar" style="margin-bottom:10px;">
+            <div class="row" style="justify-content:space-between; width:100%; flex-wrap:wrap; gap:6px;">
+              <strong>Executable Attack &amp; Assessment Types</strong>
+              <div class="row" style="gap:6px; align-items:center;">
+                <span class="legend-chip status-RUNNING">EXECUTING NOW</span>
+                <span class="legend-chip status-PLANNED">PLANNED</span>
+                <span class="legend-chip status-COMPLETED">TESTED</span>
+                <button class="small" onclick="loadArchitecture()">Refresh</button>
+              </div>
+            </div>
+            <input id="attacks-filter" placeholder="Filter by attack type, suitable target (Web, API, LAN, WiFi...), tool, or AI harness..." oninput="renderAttackTypes()" style="width:100%; padding:5px 8px; font-size:12px;" />
+          </div>
+          <div id="attacks-catalog-list" class="attacks-list">Loading attack types catalog...</div>
         </div>
 
         <div id="tab-models" class="tab-panel">
@@ -342,6 +365,6 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=13"></script>
+  <script src="/static/app.js?v=14"></script>
 </body>
 </html>

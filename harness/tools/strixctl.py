@@ -131,8 +131,18 @@ def _docker_available() -> bool:
 
 
 def _strix_binary(bin_path: str) -> str:
-    p = Path(bin_path).expanduser()
-    return str(p) if p.exists() else ""
+    import shutil
+
+    candidates = [
+        Path(bin_path).expanduser(),
+        Path("~/.tools/venvs/strix/bin/strix").expanduser(),
+        Path("~/.venvs/strix/bin/strix").expanduser(),
+    ]
+    for p in candidates:
+        if p.exists():
+            return str(p)
+    found = shutil.which("strix")
+    return found or ""
 
 
 def _read_exit_code(run_dir: Path) -> int | None:

@@ -557,70 +557,53 @@ class OperatorChatAgent:
         return catalog
 
     def _full_architecture_tools(self, installed_set: set[str]) -> list[dict[str, Any]]:
-        """Complete categorized tool inventory for both LLM prompting and the Live Architecture diagram."""
-        specs: list[tuple[str, str, str, list[str], str, bool]] = [
-            # (name, category, description, example_args, risk_level, always_builtin)
-            ("lan_discovery", "Discovery & Network", "Discovers active LAN/WiFi hosts via ARP neighbor table and nmap -sn sweep.", [], "PASSIVE", True),
-            ("device_identity", "Discovery & Network", "Passive host fingerprinting: ARP MAC, reverse DNS PTR, mDNS/avahi, and ICMP TTL.", [], "PASSIVE", True),
-            ("nmap", "Discovery & Network", "TCP/UDP port scanning, service/version detection, and NSE vulnerability scripts.", ["-sV", "-sC", "-Pn", "--top-ports", "200"], "LOW", False),
-            ("testssl", "Discovery & Network", "Audits TLS/SSL protocol versions, cipher suites, and certificate hygiene.", ["--fast", "--protocols"], "PASSIVE", False),
-            ("netexec", "Discovery & Network", "Enumerates SMB/WinRM/SSH/LDAP services, signing posture, and shares.", ["smb", "--shares"], "INTRUSIVE", False),
-            ("smbmap", "Discovery & Network", "Lists SMB shares and read/write permissions on LAN hosts.", ["-H"], "LOW", False),
-            ("http_probe", "Web & API", "Built-in HTTP/HTTPS probe for headers, route recon, auth-diff, and IDOR checks.", ["--mode", "recon"], "LOW", True),
-            ("httpx", "Web & API", "Fast HTTP/HTTPS probing for status codes, titles, server banners, and tech stack.", ["-title", "-tech-detect", "-status-code", "-server", "-silent"], "LOW", False),
-            ("nuclei", "Web & API", "Template-based CVE, misconfiguration, router/IoT, and exposure scanner.", ["-tags", "misconfiguration,exposure,router,iot,cve", "-jsonl", "-silent"], "LOW", False),
-            ("sqlmap", "Web & API", "Automated SQL injection detection and read-only DBMS banner verification.", ["--batch"], "INTRUSIVE", False),
-            ("ffuf", "Web & API", "Fast web directory, endpoint, and parameter fuzzing.", [], "LOW", False),
-            ("arjun", "Web & API", "Discovers hidden HTTP query and body parameters.", [], "LOW", False),
-            ("wafw00f", "Web & API", "Identifies Web Application Firewalls protecting HTTP endpoints.", [], "PASSIVE", False),
-            ("dalfox", "Web & API", "Parameter analysis and reflected/DOM XSS vulnerability scanning.", [], "INTRUSIVE", False),
-            ("trivy", "Host, Code & Firmware", "Scans local filesystems, containers, and SBOMs for OS/package CVEs.", ["fs", "--format", "json"], "PASSIVE", False),
-            ("semgrep", "Host, Code & Firmware", "Static application security testing (SAST) over local source code.", ["--json"], "PASSIVE", False),
-            ("gitleaks", "Host, Code & Firmware", "Detects hardcoded secrets, API keys, and credentials in local repositories.", ["detect", "--no-git"], "PASSIVE", False),
-            ("binwalk", "Host, Code & Firmware", "Inspects and extracts embedded firmware images and filesystems.", [], "PASSIVE", False),
-            ("lynis", "Host, Code & Firmware", "Local Linux host security hardening and configuration audit.", [], "PASSIVE", False),
-            ("wifite2", "Wireless & Sub-Harnesses", "Authorized WiFi WPA2/WPA3/WPS security posture auditing.", ["--passive-audit"], "INTRUSIVE", False),
-            ("strix", "Wireless & Sub-Harnesses", "Autonomous web/API security assessment sub-harness.", [], "INTRUSIVE", False),
-            ("shannon", "Wireless & Sub-Harnesses", "Autonomous dynamic application security testing sub-harness.", [], "INTRUSIVE", False),
-            ("stride_gpt", "Wireless & Sub-Harnesses", "STRIDE threat modeling assistant for target architecture.", [], "PASSIVE", False),
-            ("vulnhuntr", "Wireless & Sub-Harnesses", "Static call-graph vulnerability analysis for local codebases.", [], "PASSIVE", False),
-        ]
-        result: list[dict[str, Any]] = []
-        for name, category, desc, ex_args, risk, builtin in specs:
-            is_installed = bool(
-                builtin
-                or self.custom_executor is not None
-                or name in installed_set
-                or (name == "testssl" and "testssl.sh" in installed_set)
-                or (name == "wifite2" and "wifite" in installed_set)
-            )
-            rt_state = self.tool_runtime_state.get(name, {})
-            status = rt_state.get("status", "READY" if is_installed else "MISSING")
-            if self.active_tool == name:
-                status = "RUNNING"
-            result.append(
-                {
-                    "tool": name,
-                    "category": category,
-                    "description": desc,
-                    "example_args": ex_args,
-                    "risk_level": risk,
-                    "ready": is_installed,
-                    "status": status,
-                    "active_detail": rt_state.get("active_detail", ""),
-                    "last_target": rt_state.get("last_target", ""),
-                    "last_summary": rt_state.get("last_summary", ""),
-                    "last_duration_s": rt_state.get("last_duration_s"),
-                    "run_count": int(rt_state.get("run_count", 0)),
-                }
-            )
-        return result
+        """Complete categorized tool & complex AI sub-harness inventory with live status."""
+        from harness.core.attack_catalog import build_enriched_tool_catalog
+
+        planned_tools = {
+            str(step.get("tool") or "").lower()
+            for step in self.current_plan
+            if str(step.get("status") or "").upper() in ("PLANNED", "ADAPTED")
+        }
+        completed_tools = {
+            str(step.get("tool") or "").lower()
+            for step in self.current_plan
+            if str(step.get("status") or "").upper() in ("DONE", "ERROR")
+        }
+        return build_enriched_tool_catalog(
+            tools_root=self.tools_root,
+            installed_set=installed_set,
+            active_tool=self.active_tool,
+            planned_tools=planned_tools,
+            completed_tools=completed_tools,
+            runtime_state=self.tool_runtime_state,
+            force_ready=self.custom_executor is not None,
+        )
 
     def get_architecture_snapshot(self) -> dict[str, Any]:
-        """Return live architecture graph state (core nodes, all tool blocks, active tool, dynamic plan)."""
+        """Return live architecture graph state (core nodes, all tools/harnesses, attack types, dynamic plan)."""
+        from harness.core.attack_catalog import build_live_attack_catalog
+
         diag = self.doctor.diagnose(extra_llm_endpoints=[self.router.config.base_url])
         installed_set = {t["name"] for t in diag.tools if t["installed"]}
         mem = self.resource_guard.sample_memory()
+        tools = self._full_architecture_tools(installed_set)
+        planned_tools = {
+            str(step.get("tool") or "").lower()
+            for step in self.current_plan
+            if str(step.get("status") or "").upper() in ("PLANNED", "ADAPTED")
+        }
+        completed_tools = {
+            str(step.get("tool") or "").lower()
+            for step in self.current_plan
+            if str(step.get("status") or "").upper() in ("DONE", "ERROR")
+        }
+        attack_types = build_live_attack_catalog(
+            tools_catalog=tools,
+            active_tool=self.active_tool,
+            planned_tools=planned_tools,
+            completed_tools=completed_tools,
+        )
         return {
             "core": {
                 "orchestrator_model": self.router.get_model_for_role("orchestrator"),
@@ -632,7 +615,8 @@ class OperatorChatAgent:
                 "active_tool": self.active_tool,
                 "target": self.last_detected_target,
             },
-            "tools": self._full_architecture_tools(installed_set),
+            "tools": tools,
+            "attack_types": attack_types,
             "plan": list(self.current_plan),
         }
 
@@ -724,7 +708,157 @@ class OperatorChatAgent:
             return False
         if any(v in low for v in INVESTIGATION_VERBS):
             return False
-        return message.strip().endswith("?") or any(h in low for h in INFO_QUESTION_HINTS)
+        question_starters = (
+            "what ", "what's ", "whats ", "why ", "how ", "did ", "does ", "do ", "is ", "are ",
+            "was ", "were ", "can ", "could ", "which ", "where ", "who ", "explain ", "tell me ",
+            "list ", "show ", "summarize ", "summary ",
+        )
+        return (
+            message.strip().endswith("?")
+            or any(h in low for h in INFO_QUESTION_HINTS)
+            or low.startswith(question_starters)
+        )
+
+    @staticmethod
+    def _is_mission_results_question(message: str, *, has_explicit_target: bool = False) -> bool:
+        """Detect operator questions asking about findings, report, bounty reward status, or why a run stopped.
+
+        CRITICAL: These MUST be answered directly from mission data with ZERO tool executions
+        and ZERO mission re-launches.
+        """
+        low = (message or "").strip().lower()
+        if not low or low.startswith("/"):
+            return False
+        # Never hijack explicit execution/re-run commands
+        action_commands = (
+            "start ", "launch ", "execute ", "re-run", "rerun", "run again", "try again",
+            "pen-test ", "pentest ", "scan ", "attack ", "exploit ", "hack ", "test ",
+            "document this", "create bounty",
+        )
+        if any(cmd in low for cmd in action_commands):
+            return False
+        if has_explicit_target:
+            return False
+        results_keywords = (
+            "finding", "findings", "highlighted", "what did you find", "what did it find",
+            "what did he find", "did you earn", "did he earn", "did we earn", "earned the bounty",
+            "earned the reward", "earn the bounty", "earn the reward", "bounty reward",
+            "qualify for", "qualified for", "why did you stop", "why did it stop", "why did he stop",
+            "why it stopped", "why he stopped", "last session", "last run", "last mission",
+            "report summary", "assessment result", "assessment results", "what tools did",
+            "which tools did", "how many checks", "after 60", "60 checks",
+        )
+        is_question_form = (
+            low.endswith("?")
+            or any(
+                low.startswith(p)
+                for p in ("what ", "what's ", "whats ", "which ", "why ", "how ", "did ", "was ", "were ", "is ", "are ", "show ", "list ", "explain ", "tell me ", "summarize ")
+            )
+            or "what are " in low
+            or "if he earned" in low
+            or "if you earned" in low
+            or "whether " in low
+        )
+        return is_question_form and any(k in low for k in results_keywords)
+
+    def _answer_mission_results_question(
+        self,
+        *,
+        message: str,
+        mission_info: dict[str, Any] | None,
+    ) -> ChatTurnResult:
+        """Answer operator Q&A about mission findings and bounty reward status directly from state (zero tool calls)."""
+        if not mission_info:
+            reply = (
+                "There is no recorded mission in this session yet. "
+                "Once a mission runs, ask me about its findings, tools executed, or bounty reward qualification and I will summarize the exact evidence."
+            )
+            self.history.append({"role": "assistant", "content": reply})
+            return ChatTurnResult(reply=reply, intent="question")
+
+        mid = str(mission_info.get("mission_id") or "unknown")
+        target = str(mission_info.get("target") or "unknown")
+        status = str(mission_info.get("status") or "UNKNOWN")
+        bounty_id = str(mission_info.get("bounty_id") or "")
+        findings = list(mission_info.get("findings") or [])
+        tier_a_cnt = int(mission_info.get("tier_a_count", sum(1 for f in findings if str(f.get("tier") or "").upper() == "TIER_A")))
+        tier_b_cnt = int(mission_info.get("tier_b_count", sum(1 for f in findings if str(f.get("tier") or "").upper() == "TIER_B")))
+        tries_cnt = int(mission_info.get("tries_count") or 0)
+        keep_cnt = int(mission_info.get("keep_count") or 0)
+        reports = list(mission_info.get("bounty_reports_created") or [])
+        reward_qualified = bool(mission_info.get("bounty_reward_qualified") or reports or tier_a_cnt > 0)
+        tools_used = mission_info.get("tools_used") or {}
+        report_path = str(mission_info.get("report_md_path") or "")
+
+        lines: list[str] = [
+            f"### Mission `{mid}` Summary — `{target}`" + (f" (Bounty **`{bounty_id}`**)" if bounty_id else ""),
+            f"- **Status:** `{status}` | **Tries:** `{tries_cnt}` (KEEP: `{keep_cnt}`) | **Verified Findings:** `{len(findings)}` (Tier A PoC: `{tier_a_cnt}`, Tier B Exposure: `{tier_b_cnt}`)",
+        ]
+        if reward_qualified:
+            rep_ids = ", ".join(f"`{r.get('report_id') or r.get('title', 'report')}`" for r in reports[:5] if isinstance(r, dict))
+            lines.append(
+                f"- **Bounty Reward Status:** **QUALIFYING CANDIDATE(S) FOUND** — `{tier_a_cnt}` Tier A PoC finding(s) and `{len(reports)}` drafted submission report(s)"
+                + (f" ({rep_ids})" if rep_ids else "")
+                + ". Review & submit them to the bounty program to claim the payout."
+            )
+        else:
+            lines.append(
+                "- **Bounty Reward Status:** **NO — bounty reward NOT earned yet.** "
+                f"There are `0` Tier A demonstrated-impact PoC findings and `0` qualifying bounty submission reports drafted"
+                + (f" (only `{tier_b_cnt}` Tier B structural/exposure signal(s) were logged)." if tier_b_cnt else ".")
+            )
+
+        if findings:
+            lines.append("")
+            lines.append(f"#### Verified Findings Highlighted ({len(findings)})")
+            for idx, f in enumerate(findings, 1):
+                tier = str(f.get("tier") or "TIER_B")
+                sev = str(f.get("severity") or "MEDIUM")
+                title = str(f.get("title") or "Untitled finding")
+                asset = str(f.get("affected_asset") or target)
+                cve = str(f.get("cve_cwe") or "")
+                proof = str(f.get("proof_summary") or "").strip()
+                cve_bit = f" (`{cve}`)" if cve else ""
+                lines.append(f"{idx}. **`[{tier} / {sev}]`** **{title}**{cve_bit}")
+                lines.append(f"   - **Asset:** `{asset}`")
+                if proof:
+                    lines.append(f"   - **Proof:** {proof[:260]}")
+        else:
+            lines.append("")
+            lines.append("No verified findings were recorded in this mission.")
+
+        if isinstance(tools_used, dict) and tools_used:
+            top_tools = ", ".join(
+                f"`{k}` ({v}x)" for k, v in sorted(tools_used.items(), key=lambda kv: (-int(kv[1]), kv[0]))[:12]
+            )
+            lines.append("")
+            lines.append(f"- **Tools Executed:** {top_tools}")
+
+        tp = mission_info.get("target_profile") or {}
+        if isinstance(tp, dict):
+            pkgs = tp.get("packages") or []
+            cves = tp.get("known_cves") or []
+            if pkgs:
+                lines.append(f"- **Detected Packages/Versions:** {len(pkgs)} component(s) fingerprinted")
+            if cves:
+                lines.append(f"- **Known CVEs Matched:** {len(cves)} advisory/CVE(s) mapped")
+
+        if report_path:
+            lines.append(f"- **Full Report:** `{report_path}`")
+        lines.append("")
+        lines.append("_No new scans or actions were triggered — this is a direct read-only summary of the recorded mission. Tell me explicitly if you want to launch a deeper follow-up run._")
+
+        reply = "\n".join(lines)
+        self.history.append({"role": "assistant", "content": reply})
+        return ChatTurnResult(
+            reply=reply,
+            intent="question",
+            detected_target="",
+            should_start_mission=False,
+            should_steer_mission=False,
+            tool_runs=[],
+            metadata={"mission_id": mid, "answered_from_mission_state": True},
+        )
 
     @staticmethod
     def _wants_full_mission(message: str) -> bool:
@@ -2576,6 +2710,15 @@ class OperatorChatAgent:
                 detected_urls=list(pending.get("urls") or []),
                 should_start_mission=True,
                 metadata=p_meta,
+            )
+
+        # 0d. Direct Q&A about mission findings, bounty reward status, or why a run stopped:
+        #     ALWAYS answer directly from mission state with ZERO tool executions and ZERO new mission launches!
+        explicit_url_or_ip, _, _, _ = extract_target_from_text(message)
+        if self._is_mission_results_question(message, has_explicit_target=bool(explicit_url_or_ip)):
+            return self._answer_mission_results_question(
+                message=message,
+                mission_info=active_mission,
             )
 
         # 1a. Live Operator Steering during an actively running mission!

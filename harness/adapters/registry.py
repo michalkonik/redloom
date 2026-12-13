@@ -19,7 +19,7 @@ from harness.adapters.code_and_host import (
 )
 from harness.adapters.network import NetExecAdapter, NmapAdapter, TestSSLAdapter
 from harness.adapters.strix import StrixCtlAdapter
-from harness.adapters.surface import ApiExhaustionAdapter, SideDoorAdapter, SurfaceIntelAdapter
+from harness.adapters.surface import ApiExhaustionAdapter, DeepProfilerAdapter, SideDoorAdapter, SurfaceIntelAdapter
 from harness.adapters.web import HttpProbeAdapter, NucleiAdapter, ReconWebAdapter, SqlmapAdapter
 from harness.adapters.wireless_and_social import (
     SocialPostureAdapter,
@@ -58,6 +58,7 @@ class AdapterRegistry:
             HttpProbeAdapter(),
             AuthFuzzAdapter(),
             StrixCtlAdapter(),
+            DeepProfilerAdapter(),
             SurfaceIntelAdapter(),
             SideDoorAdapter(),
             ApiExhaustionAdapter(),

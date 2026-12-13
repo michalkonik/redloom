@@ -38,6 +38,8 @@ def _recon_actions(target: str, kind: str) -> list[tuple[str, str, list[str], Ri
     host = ScopeGuard._extract_host(target) or target
     if kind == "url":
         actions = [
+            ("deep_profiler", "profile-deep-stack-cve", ["--timeout", "40"], RiskLevel.PASSIVE),
+            ("httpx", "profile-web-fingerprint", ["-title", "-tech-detect", "-status-code", "-server", "-silent", "-json"], RiskLevel.LOW),
             ("http_probe", "profile-web-recon", ["--mode", "recon", "--depth", "2"], RiskLevel.LOW),
             ("http_probe", "profile-web-headers", ["--mode", "headers"], RiskLevel.PASSIVE),
         ]
@@ -119,6 +121,8 @@ class TargetProfiler:
         ports: list[dict[str, Any]] = []
         seen_ports: set[int] = set()
         tech_stack: list[str] = []
+        packages: list[dict[str, Any]] = []
+        known_cves: list[dict[str, Any]] = []
         endpoints: list[str] = []
         services: list[str] = []
         notes: list[str] = []
@@ -197,6 +201,13 @@ class TargetProfiler:
             for ep in result.discovered_endpoints:
                 if ep and ep not in endpoints:
                     endpoints.append(str(ep))
+            sigs = result.signals if isinstance(result.signals, dict) else {}
+            for pkg in sigs.get("packages") or []:
+                if isinstance(pkg, dict) and pkg not in packages:
+                    packages.append(pkg)
+            for cve in sigs.get("known_cves") or []:
+                if isinstance(cve, dict) and not any(c.get("id") == cve.get("id") for c in known_cves):
+                    known_cves.append(cve)
             if result.exit_code != 0 and result.error_kind:
                 notes.append(f"{tool} finished with {result.error_kind}: {result.summary_text[:160]}")
 
@@ -207,6 +218,8 @@ class TargetProfiler:
             tech_stack=tech_stack,
             endpoints=endpoints,
             notes=notes,
+            packages=packages,
+            known_cves=known_cves,
         )
         md_path, json_path = self.profile_paths(Path(mission_dir))
         profile_obj = TargetProfile(target, json_path)
@@ -214,6 +227,8 @@ class TargetProfiler:
         profile_obj.open_ports = ports
         profile_obj.services = sorted(set(services))
         profile_obj.technologies = tech_stack
+        profile_obj.packages = packages
+        profile_obj.known_cves = known_cves
         profile_obj.endpoints = endpoints
         profile_obj.notes = notes
         profile_obj.narrative = narrative
@@ -224,7 +239,8 @@ class TargetProfiler:
         self.store.add_chat_message(
             mission_id,
             "system",
-            f"Phase-0 profiling complete: {len(ports)} port(s), {len(tech_stack)} stack marker(s), "
+            f"Phase-0 deep profiling complete: {len(ports)} port(s), {len(tech_stack)} stack marker(s), "
+            f"{len(packages)} versioned package(s), {len(known_cves)} known CVE(s), "
             f"{len(endpoints)} endpoint(s). Architecture documented in {md_path.name} / {json_path.name}.",
         )
         if self.on_ui_event is not None:
@@ -242,6 +258,8 @@ class TargetProfiler:
         tech_stack: list[str],
         endpoints: list[str],
         notes: list[str],
+        packages: list[dict[str, Any]] | None = None,
+        known_cves: list[dict[str, Any]] | None = None,
     ) -> str:
         digest = json.dumps(
             {
@@ -249,11 +267,13 @@ class TargetProfiler:
                 "kind": kind,
                 "open_ports": ports[:40],
                 "tech_stack": tech_stack[:30],
+                "packages": (packages or [])[:25],
+                "known_cves": (known_cves or [])[:15],
                 "endpoint_samples": endpoints[:30],
                 "notes": notes[:10],
             },
             ensure_ascii=False,
-        )[:3500]
+        )[:4500]
         fallback = (
             f"Target {target} (kind: {kind}). "
             f"Observed listening services on {len(ports)} port(s): "
@@ -323,6 +343,33 @@ class TargetProfiler:
                 )
         else:
             lines.append("_No ports captured during profiling._")
+        pkgs = profile.get("packages") or []
+        lines += ["", "## Detected Packages, Libraries & Versions", ""]
+        if pkgs:
+            lines.append("| Ecosystem | Package / Software | Version | Category | Source |")
+            lines.append("|---|---|---|---|---|")
+            for pk in pkgs[:40]:
+                lines.append(
+                    f"| `{pk.get('ecosystem', '')}` | `{pk.get('name', '')}` | `{pk.get('version', '')}` "
+                    f"| {pk.get('category', '')} | `{str(pk.get('source', ''))[:70]}` |"
+                )
+        else:
+            lines.append("_No versioned packages/libraries extracted during initial profiling._")
+
+        cves = profile.get("known_cves") or []
+        lines += ["", "## Known Vulnerabilities (CVEs / Advisories Matched to Versions)", ""]
+        if cves:
+            lines.append("| Advisory / CVE | Severity | Package @ Version | Fixed In | Recommended Attack Tools | Summary |")
+            lines.append("|---|---|---|---|---|---|")
+            for cv in cves[:30]:
+                fixed = ", ".join(cv.get("fixed_versions") or []) or "check vendor"
+                rtools = ", ".join(cv.get("recommended_tools") or []) or "nuclei"
+                lines.append(
+                    f"| **`{cv.get('id', '')}`** | `{cv.get('severity', '')}` | `{cv.get('package', '')}@{cv.get('version', '')}` "
+                    f"| `{fixed}` | `{rtools}` | {str(cv.get('summary', ''))[:120]} |"
+                )
+        else:
+            lines.append("_No known CVEs matched in OSV.dev for the extracted package versions._")
         lines += ["", "## Endpoint samples", ""]
         eps = profile.get("endpoint_samples") or []
         lines += [f"- `{e}`" for e in eps[:25]] or ["_None._"]

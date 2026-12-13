@@ -225,3 +225,17 @@ class ApiExhaustionAdapter(BuiltinProbeAdapter):
     default_mode = "exhaustion"
     valid_modes = ("exhaustion", "side_door", "ct_logs", "origin_exposure", "subdomain_sweep", "baas_mining")
     mode_aliases = SurfaceIntelAdapter.mode_aliases
+
+
+class DeepProfilerAdapter(BuiltinProbeAdapter):
+    """Specialized Phase-0 Deep Target Profiling & OSV.dev Known-CVE Lookup Harness."""
+
+    module = "harness.tools.deep_profiler"
+    name = "deep_profiler"
+    aliases = ("profiler_harness", "stack_profiler", "cve_profiler")
+    layer = "profiling"
+    default_risk = RiskLevel.PASSIVE
+    default_mode = ""
+    valid_modes = ()
+    allowed_value_flags = ("--timeout",)
+    allowed_bool_flags = ("--no-cve-lookup",)
