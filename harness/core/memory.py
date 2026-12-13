@@ -685,6 +685,210 @@ class MissionStore:
             ).fetchone()
             return int(row["cnt"]) if row else 0
 
+    # --- Captured Traffic (TASK-09) ---
+    def add_captured_traffic(
+        self,
+        mission_id: str,
+        *,
+        method: str,
+        url: str,
+        normalized_path: str = "/",
+        account_label: str = "anonymous",
+        timestamp: str | None = None,
+        protocol: str = "http",
+        request_headers: dict[str, Any] | None = None,
+        request_body: str = "",
+        response_status: int = 0,
+        response_headers: dict[str, Any] | None = None,
+        response_body_excerpt: str = "",
+        content_type: str = "",
+        is_graphql: bool = False,
+        graphql_op_name: str = "",
+    ) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO captured_traffic (
+                    mission_id, account_label, timestamp, protocol, method, url,
+                    normalized_path, request_headers_json, request_body,
+                    response_status, response_headers_json, response_body_excerpt,
+                    content_type, is_graphql, graphql_op_name
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    mission_id,
+                    account_label or "anonymous",
+                    timestamp or utc_now_iso(),
+                    protocol or "http",
+                    method.upper(),
+                    url,
+                    normalized_path or "/",
+                    json.dumps(request_headers or {}, ensure_ascii=False),
+                    request_body or "",
+                    int(response_status or 0),
+                    json.dumps(response_headers or {}, ensure_ascii=False),
+                    response_body_excerpt or "",
+                    content_type or "",
+                    1 if is_graphql else 0,
+                    graphql_op_name or "",
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_captured_traffic(
+        self,
+        mission_id: str,
+        *,
+        account_label: str | None = None,
+        method: str | None = None,
+        normalized_path: str | None = None,
+        is_graphql: bool | None = None,
+        limit: int = 500,
+        offset: int = 0,
+    ) -> list[dict[str, Any]]:
+        clauses = ["mission_id = ?"]
+        params: list[Any] = [mission_id]
+        if account_label is not None:
+            clauses.append("account_label = ?")
+            params.append(account_label)
+        if method is not None:
+            clauses.append("method = ?")
+            params.append(method.upper())
+        if normalized_path is not None:
+            clauses.append("normalized_path = ?")
+            params.append(normalized_path)
+        if is_graphql is not None:
+            clauses.append("is_graphql = ?")
+            params.append(1 if is_graphql else 0)
+        params.extend([max(1, int(limit)), max(0, int(offset))])
+        sql = (
+            "SELECT * FROM captured_traffic WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY id ASC LIMIT ? OFFSET ?"
+        )
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                d["is_graphql"] = bool(d.get("is_graphql"))
+                try:
+                    d["request_headers"] = json.loads(d.get("request_headers_json") or "{}")
+                except json.JSONDecodeError:
+                    d["request_headers"] = {}
+                try:
+                    d["response_headers"] = json.loads(d.get("response_headers_json") or "{}")
+                except json.JSONDecodeError:
+                    d["response_headers"] = {}
+                out.append(d)
+            return out
+
+    def count_captured_traffic(self, mission_id: str, *, account_label: str | None = None) -> int:
+        with self._connect() as conn:
+            if account_label is not None:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM captured_traffic WHERE mission_id = ? AND account_label = ?",
+                    (mission_id, account_label),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM captured_traffic WHERE mission_id = ?",
+                    (mission_id,),
+                ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def delete_captured_traffic(self, mission_id: str) -> int:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM captured_traffic WHERE mission_id = ?", (mission_id,))
+            return int(cur.rowcount or 0)
+
+    # --- Session Vault References (TASK-09; raw secrets live ONLY in 0600 sessions.json) ---
+    def upsert_session_vault_ref(
+        self,
+        mission_id: str,
+        *,
+        account_label: str,
+        vault_path: str,
+        origin: str = "",
+        token_kinds: list[str] | None = None,
+        cookie_names: list[str] | None = None,
+        header_names: list[str] | None = None,
+        captured_at: str | None = None,
+        expires_at: str | None = None,
+    ) -> int:
+        now = captured_at or utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO session_vault_refs (
+                    mission_id, account_label, vault_path, origin,
+                    token_kinds_json, cookie_names_json, header_names_json,
+                    captured_at, expires_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(mission_id, account_label, origin) DO UPDATE SET
+                    vault_path = excluded.vault_path,
+                    token_kinds_json = excluded.token_kinds_json,
+                    cookie_names_json = excluded.cookie_names_json,
+                    header_names_json = excluded.header_names_json,
+                    captured_at = excluded.captured_at,
+                    expires_at = COALESCE(excluded.expires_at, session_vault_refs.expires_at)
+                """,
+                (
+                    mission_id,
+                    account_label,
+                    vault_path,
+                    origin or "",
+                    json.dumps(sorted(set(token_kinds or []))),
+                    json.dumps(sorted(set(cookie_names or []))),
+                    json.dumps(sorted(set(header_names or []))),
+                    now,
+                    expires_at,
+                ),
+            )
+            return int(cur.lastrowid)
+
+    def list_session_vault_refs(
+        self,
+        mission_id: str,
+        *,
+        account_label: str | None = None,
+    ) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            if account_label is not None:
+                rows = conn.execute(
+                    "SELECT * FROM session_vault_refs WHERE mission_id = ? AND account_label = ? ORDER BY id ASC",
+                    (mission_id, account_label),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM session_vault_refs WHERE mission_id = ? ORDER BY id ASC",
+                    (mission_id,),
+                ).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                for src, dst in (
+                    ("token_kinds_json", "token_kinds"),
+                    ("cookie_names_json", "cookie_names"),
+                    ("header_names_json", "header_names"),
+                ):
+                    try:
+                        d[dst] = json.loads(d.get(src) or "[]")
+                    except json.JSONDecodeError:
+                        d[dst] = []
+                out.append(d)
+            return out
+
+    def delete_session_vault_ref(self, mission_id: str, account_label: str) -> int:
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM session_vault_refs WHERE mission_id = ? AND account_label = ?",
+                (mission_id, account_label),
+            )
+            return int(cur.rowcount or 0)
+
 
 class PlaybookMemoryStore:
     """Anonymized cross-mission technique priors (`~/.tools/playbook_memory.db`)."""

@@ -170,3 +170,44 @@ CREATE TABLE IF NOT EXISTS constraints (
 
 CREATE INDEX IF NOT EXISTS idx_coverage_mission_status ON coverage_areas(mission_id, status, priority DESC);
 CREATE INDEX IF NOT EXISTS idx_constraints_mission_scope ON constraints(mission_id, scope_key);
+
+-- Phase 2 (TASK-09): Managed mitmproxy captured HTTP/HTTPS/GraphQL/WebSocket traffic & session vault refs
+CREATE TABLE IF NOT EXISTS captured_traffic (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mission_id TEXT NOT NULL,
+    account_label TEXT NOT NULL DEFAULT 'anonymous',
+    timestamp TEXT NOT NULL,
+    protocol TEXT NOT NULL DEFAULT 'http',
+    method TEXT NOT NULL,
+    url TEXT NOT NULL,
+    normalized_path TEXT NOT NULL DEFAULT '/',
+    request_headers_json TEXT NOT NULL DEFAULT '{}',
+    request_body TEXT NOT NULL DEFAULT '',
+    response_status INTEGER NOT NULL DEFAULT 0,
+    response_headers_json TEXT NOT NULL DEFAULT '{}',
+    response_body_excerpt TEXT NOT NULL DEFAULT '',
+    content_type TEXT NOT NULL DEFAULT '',
+    is_graphql INTEGER NOT NULL DEFAULT 0,
+    graphql_op_name TEXT NOT NULL DEFAULT '',
+    FOREIGN KEY (mission_id) REFERENCES missions(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS session_vault_refs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mission_id TEXT NOT NULL,
+    account_label TEXT NOT NULL,
+    vault_path TEXT NOT NULL,
+    origin TEXT NOT NULL DEFAULT '',
+    token_kinds_json TEXT NOT NULL DEFAULT '[]',
+    cookie_names_json TEXT NOT NULL DEFAULT '[]',
+    header_names_json TEXT NOT NULL DEFAULT '[]',
+    captured_at TEXT NOT NULL,
+    expires_at TEXT DEFAULT NULL,
+    UNIQUE(mission_id, account_label, origin),
+    FOREIGN KEY (mission_id) REFERENCES missions(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_captured_traffic_mission_ts ON captured_traffic(mission_id, timestamp DESC);
+CREATE INDEX IF NOT EXISTS idx_captured_traffic_mission_path ON captured_traffic(mission_id, method, normalized_path);
+CREATE INDEX IF NOT EXISTS idx_captured_traffic_account ON captured_traffic(mission_id, account_label);
+CREATE INDEX IF NOT EXISTS idx_session_vault_refs_mission ON session_vault_refs(mission_id, account_label);

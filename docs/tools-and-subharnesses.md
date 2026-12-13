@@ -130,6 +130,7 @@ Every Phase 1 secondary harness and first-class tool adapter has been verified e
 | **Vulnhuntr + Semgrep** (`whitebox_audit` / `vulnhuntr`) | `harness/adapters/whitebox_audit.py` + `WhiteboxAuditAdapter` | Local `llama-swap` (`OPENAI_BASE_URL` / `OPENAI_MODEL` bridged from `llm.roles.vulnhuntr`) + `semgrep scan --json` | `LOCAL_ONLY_TOOLS` scope enforcement, cross-engine `(file, line_bucket, vuln_class)` deduplication, graceful non-Python skip, `shannon_handoff_targets`. |
 | **jwt_tool** (`jwt_tool`) | `harness/adapters/jwt_adapter.py` + `JwtToolAdapter` | Isolated Python 3.12 venv at `~/.tools/src/jwt_tool/.venv` | Session Vault token extraction, `-np` default, rate caps (`-rt 5` / stealth `-rt 1`), cracked-secret redaction, `signals.modified_tokens`. |
 | **Schemathesis** (`schemathesis`) | `harness/adapters/schemathesis_adapter.py` + `SchemathesisAdapter` | `~/.tools/venvs/schemathesis/bin/schemathesis` (v4.x) | Session Vault auth header/cookie injection, strict RPS caps (`--rate-limit 5/s` / stealth `1/s`), `--max-time 90`, security checks (`ignored_auth`, `object_level_authorization`). |
+| **mitmproxy Capture** (`proxy_capture`) | `harness/tools/proxy_capture.py` + `mitm_capture_addon.py` | Ephemeral loopback (`127.0.0.1:<port>`) `~/.tools/venvs/mitmproxy/bin/mitmdump` | ScopeGuard traffic filtering, SQLite `captured_traffic` + `session_vault_refs`, secret redaction, atomic `0600` Session Vault (`sessions.json`), guaranteed teardown. See [Traffic Capture](traffic-capture.md). |
 
 ### Re-running the Phase 1 Verification Gate
 
