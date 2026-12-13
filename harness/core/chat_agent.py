@@ -1477,7 +1477,10 @@ class OperatorChatAgent:
                     "`/create-bounty-document https://hack.cert.pl/programs/cert-polska/bug-bounty-cert-polska/editions/2`"
                 )
                 return ChatTurnResult(reply=reply, intent="create_bounty_document")
-            pasted = re.sub(r"(?i)/create-bounty-document", "", message).replace(bounty_url, "").strip()
+            pasted = re.sub(r"(?i)/create-bounty-document\b", "", message).strip()
+            # If the operator only sent the command + bare URL, don't treat the bare URL alone as a custom brief
+            if pasted.rstrip("/").lower() == bounty_url.rstrip("/").lower():
+                pasted = ""
             res = await self.bounty_library.create_from_url(
                 bounty_url,
                 pasted_text=pasted,
@@ -1540,14 +1543,22 @@ class OperatorChatAgent:
                 if primary_target
                 else "\n\n**Next step:** Confirm the exact in-scope target URL/host if you would like me to start a pen-test under these bounty rules."
             )
+            obj_line = (
+                f"- **Primary Objective:** {b['operator_objective']}\n"
+                if b.get("operator_objective")
+                else ""
+            )
+            accts_cnt = len(b.get("test_accounts") or [])
             reply = (
                 f"Created bug bounty program document **`bounties/{b.get('file_stem', b['slug'])}.md`** "
                 f"(ID: **`{b.get('bounty_id')}`**) for **{b['program_name']}** ({b['platform']}).\n"
+                f"{obj_line}"
                 f"- **GitHub Vault:** {sync_label}\n"
                 f"- **Reward Summary:** `{b.get('reward_summary', 'See document')}`\n"
                 f"- **In-Scope Targets ({len(in_scope_assets)}):** {', '.join(f'`{a}`' for a in in_scope_assets[:5]) or '_see brief_'}\n"
                 f"- **Qualifying Reward Entries:** {len(b.get('qualifying_findings') or [])} | "
-                f"**Must-Not-Do Guardrails:** {len(b.get('must_not_do') or [])}"
+                f"**Must-Not-Do Guardrails:** {len(b.get('must_not_do') or [])} | "
+                f"**Test Accounts:** {accts_cnt}"
                 f"{ask_line}"
             )
             self.history.append({"role": "assistant", "content": reply})
