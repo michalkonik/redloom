@@ -1,2 +1,4 @@
 schema_version	timestamp	git_commit	target_id	suite	agent_version	tp_verified	fp_count	capture_rate_pct	ttfb_sec	duration_sec	status
 1	2026-12-13T20:13:37Z	bd1a992	juice-shop	quick	0.1.0	0	0	0.0	90.4	98.5	OK
+1	2026-12-13T22:30:41Z	a01e962	juice-shop	quick	0.1.0	0	0	0.0	101.8	515.6	OK
+1	2026-12-13T22:39:22Z	a01e962	crapi	quick	0.1.0	0	0	0.0	114.3	520.7	OK

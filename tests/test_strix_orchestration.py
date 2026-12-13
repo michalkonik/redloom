@@ -589,3 +589,68 @@ def test_onboarding_includes_strix_install_step_when_missing(tmp_path: Path) -> 
     assert strix_step is not None
     assert "strix-agent" in strix_step.command
     assert "docker pull ghcr.io/usestrix/strix-sandbox:1.4.2" in strix_step.command
+
+
+def test_strix_adapter_sets_local_llm_preflight_timeout_for_cold_starts(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.delenv("LLM_PREFLIGHT_TIMEOUT", raising=False)
+    adapter = StrixCtlAdapter()
+    _cmd, env = adapter.build_command("http://127.0.0.1:18082", ["start"], tools_root=tmp_path)
+    assert int(env["LLM_PREFLIGHT_TIMEOUT"]) >= 120
+
+
+def test_strixctl_collect_ingests_partial_artifacts_while_running(tmp_path: Path) -> None:
+    state_dir = tmp_path / "state"
+    origin = "http://127.0.0.1:18082"
+    odir = strixctl._origin_dir(str(state_dir), origin)
+    run_dir = odir / "run-20261213-230000-1"
+    vuln_dir = run_dir / "strix_runs" / "live"
+    vuln_dir.mkdir(parents=True)
+    (vuln_dir / "vulnerabilities.json").write_text(
+        json.dumps(
+            [
+                {
+                    "title": "SQL Injection on Product Search",
+                    "severity": "high",
+                    "endpoint": "/rest/products/search?q=test",
+                    "method": "GET",
+                    "cwe": "CWE-89",
+                    "description": "Unescaped query parameter q allows UNION SELECT extraction from SQLite database.",
+                    "poc_script_code": "curl -s 'http://127.0.0.1:18082/rest/products/search?q=test%27))--'",
+                }
+            ]
+        ),
+        encoding="utf-8",
+    )
+    strixctl._save_run(
+        run_dir,
+        {
+            "run_id": "20261213-230000-1",
+            "status": "running",
+            "pid": os.getpid(),
+            "pgid": os.getpgid(os.getpid()),
+            "started": time.time(),
+            "deadline": time.time() + 600,
+            "origin": origin,
+        },
+    )
+    env = dict(os.environ)
+    env.update(
+        {
+            "BH_STRIX_STATE_DIR": str(state_dir),
+            "BH_STRIX_REQUIRE_DOCKER": "0",
+            "BH_STRIX_SKIP_RESOURCE_GUARD": "1",
+        }
+    )
+    proc = subprocess.run(
+        [sys.executable, "-m", "harness.tools.strixctl", "collect", origin],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=10,
+        check=True,
+    )
+    data = json.loads(proc.stdout)
+    assert data["signals"]["strix_status"] == "running"
+    assert data["signals"]["strix_collected"] == 1
+    assert len(data["candidate_findings"]) == 1
+    assert data["candidate_findings"][0]["verifier_type"] == "strix_poc_validated"
