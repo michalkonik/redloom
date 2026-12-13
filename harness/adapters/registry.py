@@ -17,11 +17,14 @@ from harness.adapters.code_and_host import (
     SemgrepAdapter,
     TrivyAdapter,
 )
+from harness.adapters.jwt_adapter import JwtToolAdapter
 from harness.adapters.network import NetExecAdapter, NmapAdapter, TestSSLAdapter
+from harness.adapters.schemathesis_adapter import SchemathesisAdapter
 from harness.adapters.shannon import ShannonAdapter
 from harness.adapters.strix import StrixCtlAdapter
 from harness.adapters.surface import ApiExhaustionAdapter, DeepProfilerAdapter, SideDoorAdapter, SurfaceIntelAdapter
 from harness.adapters.web import HttpProbeAdapter, NucleiAdapter, ReconWebAdapter, SqlmapAdapter
+from harness.adapters.whitebox_audit import WhiteboxAuditAdapter
 from harness.adapters.wireless_and_social import (
     SocialPostureAdapter,
     SubHarnessAdapter,
@@ -58,12 +61,15 @@ class AdapterRegistry:
             SqlmapAdapter(),
             HttpProbeAdapter(),
             AuthFuzzAdapter(),
+            JwtToolAdapter(),
+            SchemathesisAdapter(),
             StrixCtlAdapter(),
             DeepProfilerAdapter(),
             SurfaceIntelAdapter(),
             SideDoorAdapter(),
             ApiExhaustionAdapter(),
             SemgrepAdapter(),
+            WhiteboxAuditAdapter(),
             GitleaksAdapter(),
             TrivyAdapter(),
             DatabaseClientAdapter(),
@@ -71,7 +77,6 @@ class AdapterRegistry:
             SocialPostureAdapter(),
             ShannonAdapter(),
             SubHarnessAdapter("stride_gpt", "stride_gpt", default_risk=RiskLevel.PASSIVE),
-            SubHarnessAdapter("vulnhuntr", "vulnhuntr", default_risk=RiskLevel.PASSIVE),
             GenericCliAdapter("routersploit", layer="router", default_risk=RiskLevel.INTRUSIVE, requires_kali=True),
             GenericCliAdapter("binwalk", layer="firmware", default_risk=RiskLevel.PASSIVE, requires_kali=True),
             GenericCliAdapter("emba", layer="firmware", default_risk=RiskLevel.PASSIVE, is_heavy=True),

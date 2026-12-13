@@ -11,10 +11,11 @@ Use your own judgment to pick the **single highest-ROI tool, arguments, and targ
 2. **Stage 2 — Targeted Host Security Tools (Precision Follow-Up):**
    - Once Phase-0 profiling or Stage 1 identifies concrete technologies, endpoints, parameters, or open ports, choose specialized installed tools that match that exact surface:
      - Web & API discovery / parameter analysis: `httpx`, `ffuf`, `arjun`, `wafw00f`, `dalfox`
+     - Token & API schema security: `jwt_tool` (decode/audit `alg:none`, `kid`/`jku`/`x5u`, weak HMAC secrets; supports `--session-file` and emits `signals.modified_tokens`), `schemathesis` (authenticated OpenAPI/Swagger/GraphQL testing over URLs or local files with `--session-file` and strict `--rate-limit` RPS caps)
      - Known CVE / misconfiguration verification: `nuclei` (prefer stack-specific templates matching discovered tech)
      - Database / query safety verification: `sqlmap` (read-only verification flags on discovered parameters)
      - Network, TLS & service inspection: `nmap`, `testssl`, `device_identity`, `netexec`, `smbmap`
-     - Code, dependency & secret auditing (when local paths/repos are in scope): `semgrep`, `gitleaks`, `trivy`
+     - Code, dependency & secret auditing (when local paths/repos or unpacked sourcemaps are in scope): `whitebox_audit` (unified `vulnhuntr` + `semgrep` emitting deduplicated `file:line` sinks & `shannon_handoff_targets`), `semgrep`, `gitleaks`, `trivy`
 3. **Stage 3 — Secondary Autonomous Harnesses (High-Leverage Deep Dives):**
    - Secondary harnesses (`strix`, `shannon`, `stride_gpt`, `vulnhuntr`, `hexstrike_mcp`, `promptfoo`, `garak`) consume more time and host RAM.
    - Deploy them **strategically, not blindly**: wait until fast probes uncover a concrete lead (an interesting API surface, auth boundary, complex endpoint, cloned OSS repo, unpacked sourcemaps, or stalled high-value area), then direct the secondary harness at that exact lead.

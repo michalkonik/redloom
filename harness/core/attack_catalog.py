@@ -96,13 +96,16 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
     },
     {
         "tool": "vulnhuntr",
+        "aliases": ["whitebox_audit", "whitebox", "sast_callgraph", "semgrep_vulnhuntr"],
         "kind": "ai_harness",
         "is_ai_harness": True,
-        "specialization": "AI Static Call-Graph & Zero-Day Source Code Vulnerability Hunting",
+        "specialization": "Unified White-Box Call-Graph & SAST Analyzer (Vulnhuntr + Semgrep)",
         "category": "Complex AI Sub-Harnesses",
         "description": (
-            "Autonomous LLM-powered static analyzer that traces multi-file call graphs from user inputs "
-            "to dangerous sinks across local repositories to find deep code-level vulnerabilities."
+            "Unified white-box source analyzer (`whitebox_audit`) combining Vulnhuntr (routed to local "
+            "llama-swap) and Semgrep over local repositories or unpacked sourcemap trees (`<mission_dir>/src/`) "
+            "to emit deduplicated, corroborated `file:line` vulnerability candidates ready for Shannon or "
+            "http_repeater verification."
         ),
         "risk_level": "PASSIVE",
         "always_builtin": False,
@@ -295,15 +298,20 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
     },
     {
         "tool": "schemathesis",
+        "aliases": ["openapi_fuzz", "graphql_fuzz", "schema_fuzz", "st"],
         "kind": "cli_tool",
         "is_ai_harness": False,
-        "specialization": "OpenAPI / GraphQL Property-Based Schema Fuzzing",
+        "specialization": "Authenticated OpenAPI / Swagger / GraphQL Property-Based Schema Fuzzing",
         "category": "Web & API Scanners",
-        "description": "Generates edge-case API requests from OpenAPI/Swagger and GraphQL schemas to uncover server errors and logic flaws.",
+        "description": (
+            "Generates edge-case API requests from discovered OpenAPI/Swagger/GraphQL schema URLs or local "
+            "schema files with live Session Vault auth headers/cookies and strict RPS caps to uncover 5xx "
+            "errors, ignored auth, BOLA/object-level authorization flaws, and schema conformance violations."
+        ),
         "risk_level": "INTRUSIVE",
         "always_builtin": False,
         "venv_bin": "venvs/schemathesis/bin/schemathesis",
-        "attack_types": ["openapi_schema_fuzzing", "param_api_fuzzing"],
+        "attack_types": ["openapi_schema_fuzzing", "param_api_fuzzing", "auth_bola_idor"],
     },
     {
         "tool": "sqlmap",
@@ -343,11 +351,16 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
     },
     {
         "tool": "jwt_tool",
+        "aliases": ["jwt", "jwt_audit", "jwt-tool"],
         "kind": "cli_tool",
         "is_ai_harness": False,
-        "specialization": "JWT Token Forgery, Alg-None & Signature Weakness Testing",
+        "specialization": "JWT Decoding, Header/Algorithm Configuration Audit & Signature Weakness Testing",
         "category": "Web & API Scanners",
-        "description": "Audits JSON Web Tokens for alg:none, weak HMAC secrets, kid injection, and JWKS spoofing.",
+        "description": (
+            "First-class wrapper around jwt_tool.py that decodes JWTs (raw or from Session Vault), audits "
+            "alg:none, asymmetric/symmetric confusion, kid/jku/x5u/jwk header handling, and weak HMAC secrets, "
+            "and emits structured findings plus modified test tokens."
+        ),
         "risk_level": "LOW",
         "always_builtin": False,
         "src_dir": "src/jwt_tool",

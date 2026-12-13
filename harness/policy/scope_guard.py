@@ -99,6 +99,7 @@ LOCAL_ONLY_TOOLS: frozenset[str] = frozenset(
         "semgrep",
         "gitleaks",
         "vulnhuntr",
+        "whitebox_audit",
         "trivy",
         "lynis",
         "osquery",

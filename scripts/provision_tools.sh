@@ -113,10 +113,20 @@ step_python_tools() {
   install_venv_tool netexec      "netexec @ git+https://github.com/Pennyw0rth/NetExec" "nxc"
   install_venv_tool strix        "strix-agent" "strix" "python3.12"
   install_venv_tool vulnhuntr    "vulnhuntr @ git+https://github.com/protectai/vulnhuntr" "vulnhuntr"
+  # Upstream vulnhuntr imports requests in LLMs.py without always declaring it in metadata
+  if [ -x "$TOOLS/venvs/vulnhuntr/bin/python" ]; then
+    uv pip install --python "$TOOLS/venvs/vulnhuntr/bin/python" requests >>"$LOG" 2>&1 || true
+  fi
 }
 
 step_git_and_binary_tools() {
   clone_repo_tool jwt_tool     "https://github.com/ticarpi/jwt_tool.git"
+  if [ -d "$TOOLS/src/jwt_tool" ] && [ ! -x "$TOOLS/src/jwt_tool/.venv/bin/python" ]; then
+    note "building jwt_tool virtualenv in $TOOLS/src/jwt_tool/.venv"
+    uv venv --python 3.12 --clear "$TOOLS/src/jwt_tool/.venv" >>"$LOG" 2>&1 \
+      && uv pip install --python "$TOOLS/src/jwt_tool/.venv/bin/python" -r "$TOOLS/src/jwt_tool/requirements.txt" >>"$LOG" 2>&1 \
+      && note "built jwt_tool virtualenv" || note "WARN: jwt_tool virtualenv build failed"
+  fi
   clone_repo_tool testssl      "https://github.com/drwetter/testssl.sh.git"
   clone_repo_tool routersploit "https://github.com/threat9/routersploit.git"
   clone_repo_tool stride-gpt   "https://github.com/mrwadams/stride-gpt.git"
