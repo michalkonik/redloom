@@ -252,6 +252,33 @@ class OnboardingOrchestrator:
                 )
             )
 
+        strix_entry = next((t for t in diag.tools if t["name"] == "strix"), None)
+        if strix_entry and not strix_entry["installed"]:
+            strix_venv = f"{tools_dir}/venvs/strix"
+            strix_cmd = (
+                f"rm -rf {strix_venv} && "
+                f"(command -v uv >/dev/null 2>&1 && uv venv --python 3.12 {strix_venv} && "
+                f"uv pip install --python {strix_venv}/bin/python strix-agent || "
+                f"(python3.12 -m venv {strix_venv} 2>/dev/null || python3 -m venv {strix_venv}) && "
+                f"{strix_venv}/bin/pip install --upgrade pip strix-agent) && "
+                f"{strix_venv}/bin/strix --help >/dev/null"
+            )
+            if diag.docker_daemon_ready:
+                strix_cmd += " && docker pull ghcr.io/usestrix/strix-sandbox:1.4.2"
+            steps.append(
+                SetupStep(
+                    id="install-strix-subharness",
+                    title="Install Strix multi-agent sub-harness (strix-agent + Docker sandbox)",
+                    category="venv_tools",
+                    command=strix_cmd,
+                    rationale=(
+                        "Install strix-agent in a Python 3.12 virtualenv and pre-pull its Docker sandbox "
+                        "image so Strix can run local multi-agent pentest scans routed to local llama-swap."
+                    ),
+                    optional=True,
+                )
+            )
+
         if diag.docker_daemon_ready and not diag.kali_image_present:
             steps.append(
                 SetupStep(
