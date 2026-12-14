@@ -299,7 +299,7 @@ class ToolRunner:
         """Run the inner 1..3 recovery loop.
 
         Returns (StructuredToolResult, command_hash, special_status)
-        where special_status is None, 'DUPLICATE_TRY', 'SCOPE_BLOCKED', 'TOOL_UNAVAILABLE', or 'DEFERRED_RAM'.
+        where special_status is None, 'DUPLICATE_TRY', 'SCOPE_BLOCKED', 'TOOL_UNAVAILABLE', 'WAF_COOLDOWN', or 'DEFERRED_RAM'.
         """
         adapter = self.adapters.get(action.tool)
         current_args = list(action.args)
@@ -309,6 +309,11 @@ class ToolRunner:
         # short-circuit instead of spawning a fresh (often browser) process just to be 403'd again.
         waf_key = f"{action.tool}|{action.target}"
         cooldown_left = self._waf_cooldown_until.get(waf_key, 0.0) - time.monotonic() if action.tool not in COOLDOWN_EXEMPT_TOOLS else 0.0
+        if self._waf_cooldown_until.get(waf_key, 0.0) and cooldown_left <= 0:
+            # Cooldown expired: drop the gate and the per-target stealth pacing for this host.
+            self._waf_cooldown_until.pop(waf_key, None)
+            self._waf_hits[waf_key] = 0
+            self.scope_guard.clear_stealth_rate(action.target)
         if cooldown_left > 0:
             res = StructuredToolResult(
                 tool_name=action.tool,
@@ -331,7 +336,7 @@ class ToolRunner:
                     mission_id=mission_id,
                     component=action.component,
                 )
-            return res, last_hash, None
+            return res, last_hash, "WAF_COOLDOWN"
 
         known_missing = self._unavailable_tools.get(action.tool)
         if known_missing is not None:
@@ -520,7 +525,7 @@ class ToolRunner:
                         self.event_logger.warning(
                             EventCategory.TOOL,
                             "TOOL_WAF_COOLDOWN",
-                            f"{action.tool} blocked by WAF/rate-limit {hits}x in a row on {action.target}; cooling down {action.tool} for {int(WAF_COOLDOWN_SECONDS)}s",
+                            f"{action.tool} blocked by WAF/rate-limit {hits}x since last clean result on {action.target}; cooling down {action.tool} for {int(WAF_COOLDOWN_SECONDS)}s",
                             mission_id=mission_id,
                             component=action.component,
                             remediation_hint="Pivot to static JS bundle analysis (js_reverse) or import a browser session; repeated headless retries will keep hitting the checkpoint.",

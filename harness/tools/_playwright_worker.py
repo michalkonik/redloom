@@ -734,6 +734,19 @@ def run_crawl(cfg: dict[str, Any]) -> dict[str, Any]:
                 # Capture accessibility snapshot summary
                 a11y = _summarize_a11y_tree(page)
                 a11y["url"] = landed_url
+                # Block/challenge pages (Allegro "You have been blocked.", Cloudflare,
+                # anti-bot interstitials) live in page title/body text, which the role-count
+                # a11y summary drops; capture a bounded text excerpt for WAF detection.
+                try:
+                    a11y["page_title"] = (page.title() or "")[:300]
+                except Exception:
+                    a11y["page_title"] = ""
+                try:
+                    a11y["body_excerpt"] = page.evaluate(
+                        "() => (document.body && document.body.innerText ? document.body.innerText : '').slice(0, 1500)"
+                    )
+                except Exception:
+                    a11y["body_excerpt"] = ""
                 a11y_summaries.append(a11y)
 
                 # Collect links and scripts

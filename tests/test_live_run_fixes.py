@@ -201,11 +201,12 @@ def test_waf_cooldown_short_circuits_repeated_blocks(tmp_path: Path) -> None:
             hypothesis_id=1, component="recon", tool="httpx",
             target="https://www.decathlon.pl", args=["-u", f"-tag{step}"],
         )
-        res, _h, _s = asyncio.run(runner.execute("m-fix", step, action))
-        results.append(res)
+        res, _h, sp = asyncio.run(runner.execute("m-fix", step, action))
+        results.append((res, sp))
     # After WAF_COOLDOWN_AFTER_HITS consecutive verdicts the tool+target pair stops spawning.
-    assert results[-1].error_kind == "RATE_LIMITED"
-    assert "cooldown" in results[-1].summary_text.lower()
+    assert results[-1][0].error_kind == "RATE_LIMITED"
+    assert results[-1][1] == "WAF_COOLDOWN"
+    assert "cooldown" in results[-1][0].summary_text.lower()
     n_calls = len(calls)
     action = PlannedAction(hypothesis_id=1, component="recon", tool="httpx", target="https://www.decathlon.pl", args=["-u", "-tag9"])
     asyncio.run(runner.execute("m-fix", 9, action))
@@ -294,6 +295,40 @@ def test_scope_guard_payload_url_not_a_violation(tmp_path: Path) -> None:
             args=["https://evil.example"],
             apply_rate_limit=False,
         )
+
+
+# --- M1 (review): Allegro block page text detected by browser crawler ------------------
+
+
+def test_browser_crawler_detects_allegro_block_page_from_page_text(tmp_path: Path) -> None:
+    from harness.adapters.browser import BrowserCrawlerAdapter
+
+    payload = {
+        "ok": True,
+        "visited_urls": ["https://allegro.pl.allegrosandbox.pl"],
+        "script_urls": [],
+        "xhr_requests": [],
+        "a11y_summaries": [
+            {
+                "url": "https://allegro.pl.allegrosandbox.pl",
+                "roles": {"heading": 1},
+                "page_title": "You have been blocked.",
+                "body_excerpt": "You have been blocked. Why this blocking? Something about the behaviour of the browser has caught our attention.",
+            }
+        ],
+        "stats": {"pages_visited": 1},
+    }
+    res = BrowserCrawlerAdapter().parse_output(
+        target="https://allegro.pl.allegrosandbox.pl",
+        args=["--max-pages", "1"],
+        exit_code=0,
+        duration_s=2.0,
+        stdout=json.dumps(payload),
+        stderr="",
+    )
+    assert res.error_kind == "RATE_LIMITED"
+    assert res.signals.get("waf_challenge_detected") is True
+    assert "anti-bot" in res.summary_text.lower() or "waf" in res.summary_text.lower()
 
 
 # --- 6. Program-mandated User-Agent via env --------------------------------------------

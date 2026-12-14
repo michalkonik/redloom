@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import time
@@ -1431,6 +1432,17 @@ class MissionOrchestrator:
             if special == "DEFERRED_RAM":
                 self.store.update_hypothesis(hid, status="PENDING")
                 await asyncio.sleep(0.05)
+                continue
+
+            if special in ("TOOL_UNAVAILABLE", "WAF_COOLDOWN"):
+                # Synthetic fast-skip: no process was spawned. Charge the hypothesis attempt
+                # (drives it toward EXHAUSTED so the planner moves on) but do NOT count a
+                # campaign iteration or register coverage for a skip that never touched the wire.
+                skip_attempts = int(hyp["attempts"]) + 1
+                self.store.update_hypothesis(
+                    hid, attempts=skip_attempts,
+                    status="EXHAUSTED" if skip_attempts >= int(hyp["max_attempts"]) else "PENDING",
+                )
                 continue
 
             # 6. DETERMINISTIC VERIFY + EVALUATE, LOG & LEARN (The Ratchet)

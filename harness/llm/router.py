@@ -447,6 +447,7 @@ class LlamaSwapRouter:
                     EventCategory.LLM,
                     "LLM_REFUSAL_FALLBACK",
                     f"Model '{requested_model}' refused role '{role}'; falling back to uncensored '{fallback_model}'",
+                    mission_id=current_mission_id.get(),
                     component="llm_router",
                     details=refusal_info,
                     remediation_hint=f"Assign llm.roles.{role} directly to '{fallback_model}'.",
@@ -480,8 +481,14 @@ class LlamaSwapRouter:
                 disable_thinking=True,
             )
             content, reasoning, finish_reason = self._extract_message_parts(data)
-            usage = data.get("usage") or {}
-            parsed = self.extract_json(content) or (self.extract_json(reasoning) if reasoning else None)
+            retry_usage = data.get("usage") or {}
+            usage = {
+                "prompt_tokens": int(usage.get("prompt_tokens", 0)) + int(retry_usage.get("prompt_tokens", 0)),
+                "completion_tokens": int(usage.get("completion_tokens", 0)) + int(retry_usage.get("completion_tokens", 0)),
+            }
+            parsed = self.extract_json(content)
+            if parsed is None and reasoning:
+                parsed = self.extract_json(reasoning)
             if self._event_logger:
                 self._event_logger.info(
                     EventCategory.LLM,
@@ -496,6 +503,7 @@ class LlamaSwapRouter:
                 EventCategory.LLM,
                 "LLM_MALFORMED_JSON",
                 f"Model '{used_model}' returned non-JSON output for structured role '{role}' (finish_reason={finish_reason}, reasoning_len={len(reasoning)})",
+                mission_id=current_mission_id.get(),
                 component="llm_router",
                 details={
                     "role": role,
