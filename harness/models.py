@@ -172,7 +172,7 @@ class StructuredToolResult(BaseModel):
     discovered_params: list[str] = Field(default_factory=list)
     candidate_findings: list[dict[str, Any]] = Field(default_factory=list)
     signals: dict[str, Any] = Field(default_factory=dict)
-    error_kind: str = ""  # SYNTAX_ERR | RATE_LIMITED | TIMEOUT | AUTH_REQUIRED | TOOL_CRASH | ""
+    error_kind: str = ""  # SYNTAX_ERR | RATE_LIMITED | TIMEOUT | AUTH_REQUIRED | TOOL_CRASH | TOOL_UNAVAILABLE | ""
     summary_text: str = ""
 
 

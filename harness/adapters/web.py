@@ -448,6 +448,7 @@ class HttpProbeAdapter(ToolAdapter):
                         "perimeterx",
                         "ddos-guard",
                         "security checkpoint",
+                        "you have been blocked",  # Allegro anti-bot block page
                     )
                     if data.get("status_code") == 403 and any(m in raw_blob for m in waf_markers):
                         err_kind = "RATE_LIMITED"

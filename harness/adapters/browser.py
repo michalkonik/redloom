@@ -181,6 +181,7 @@ class BrowserCrawlerAdapter(ToolAdapter):
             "website owner? click here to fix",
             "checking your browser",
             "attention required! | cloudflare",
+            "you have been blocked",  # Allegro anti-bot block page
         )
         blob = json.dumps({"scripts": scripts, "xhrs": xhrs, "a11y": a11y}, default=str).lower()
         waf_challenge = any(m in blob for m in waf_markers) or any(

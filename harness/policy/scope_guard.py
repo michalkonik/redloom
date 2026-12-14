@@ -132,11 +132,25 @@ class TokenBucketRateLimiter:
         self._rate = max(0.1, float(rate_per_sec))
         self._burst = max(1, int(burst))
         self._buckets: dict[str, tuple[float, float]] = {}
+        self._key_rates: dict[str, float] = {}  # per-target overrides (stealth mode)
         self._lock = threading.Lock()
 
-    def set_rate(self, rate_per_sec: float) -> None:
+    def set_rate(self, rate_per_sec: float, key: str | None = None) -> None:
+        """Set the default rate, or a per-target override when `key` is given.
+
+        Per-target overrides keep stealth mode from throttling unrelated apps: a WAF on one
+        host must not slow logins/probes against every other target down to stealth speed.
+        """
         with self._lock:
-            self._rate = max(0.1, float(rate_per_sec))
+            rate = max(0.1, float(rate_per_sec))
+            if key is None:
+                self._rate = rate
+            else:
+                self._key_rates[key] = rate
+
+    def clear_key_rate(self, key: str) -> None:
+        with self._lock:
+            self._key_rates.pop(key, None)
 
     @property
     def rate(self) -> float:
@@ -145,14 +159,15 @@ class TokenBucketRateLimiter:
     def acquire(self, key: str, block: bool = True) -> bool:
         while True:
             with self._lock:
+                rate = self._key_rates.get(key, self._rate)
                 now = time.monotonic()
                 tokens, last = self._buckets.get(key, (float(self._burst), now))
                 elapsed = max(0.0, now - last)
-                tokens = min(float(self._burst), tokens + elapsed * self._rate)
+                tokens = min(float(self._burst), tokens + elapsed * rate)
                 if tokens >= 1.0:
                     self._buckets[key] = (tokens - 1.0, now)
                     return True
-                wait_s = (1.0 - tokens) / self._rate
+                wait_s = (1.0 - tokens) / rate
             if not block:
                 return False
             time.sleep(min(wait_s, 1.0))
@@ -370,6 +385,16 @@ class ScopeGuard:
         h = host.strip().lower().rstrip(".")
         return h in self._excluded_hosts
 
+    def apply_stealth_rate(self, target: str, rate_per_sec: float) -> None:
+        """Throttle only this target's host to `rate_per_sec`; other apps keep the default rate."""
+        host = self._extract_host(target) or target
+        self.rate_limiter.set_rate(rate_per_sec, key=host)
+
+    def clear_stealth_rate(self, target: str) -> None:
+        """Restore default pacing for a target once it stops answering WAF/rate-limited."""
+        host = self._extract_host(target) or target
+        self.rate_limiter.clear_key_rate(host)
+
     def _is_ssid_allowed(self, ssid: str) -> tuple[bool, str]:
         clean = ssid.strip()
         if not clean:
@@ -463,9 +488,17 @@ class ScopeGuard:
             else:
                 ok, reason = self._is_host_allowed(host)
 
-            # Also inspect args for embedded out-of-scope URLs or IPs
+            # Also inspect args for embedded out-of-scope URLs or IPs. Values of payload/data
+            # flags are test DATA (e.g. `--payload https://example.com` for an Open-Redirect or
+            # SSRF marker), not destinations this tool will contact, so they don't trip scope.
+            payload_value_flags = ("--payload", "--data", "--body", "--value", "--param", "--input", "--query", "--fuzz")
             if ok:
+                prev_arg = ""
                 for arg in args_list:
+                    is_payload_value = prev_arg.lower().split("=")[0] in payload_value_flags
+                    prev_arg = arg
+                    if is_payload_value:
+                        continue
                     if arg.startswith(("http://", "https://")):
                         arg_host = self._extract_host(arg)
                         if self._is_protected_third_party(arg_host) and tool_low not in PASSIVE_ACCOUNT_TOOLS:

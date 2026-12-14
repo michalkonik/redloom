@@ -34,7 +34,7 @@ from harness.core.reflector import MissionReflector
 from harness.core.resource_guard import MemorySnapshot, ResourceGuard
 from harness.core.runner import ToolExecutorFn, ToolRunner
 from harness.core.verifiers import DeterministicVerifier, EvidenceStore
-from harness.llm.router import LlamaSwapRouter
+from harness.llm.router import LlamaSwapRouter, set_mission_context
 from harness.models import (
     Allowlist,
     ApprovalStatus,
@@ -598,6 +598,7 @@ class MissionOrchestrator:
 
     async def run(self, *, max_steps: int | None = None) -> dict[str, Any]:
         """Run the outer OODA campaign loop until completion, budget exhaustion, or stop."""
+        set_mission_context(self.mission_id)  # bind LLM decision ledger entries to this mission
         self.started_monotonic = time.monotonic()
         self.status = MissionStatus.RUNNING
         self.store.update_mission(self.mission_id, status=self.status.value)
