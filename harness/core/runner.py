@@ -106,6 +106,24 @@ class ToolRunner:
                 enabled=self.config.http_replay_enabled)
         return self._http_replay_service
 
+    def _compliance_env(self) -> dict[str, str]:
+        """Operator-mandated compliance headers (e.g. a bounty User-Agent that must carry the
+        researcher contact email) that EVERY outbound request must carry. Exported to builtin tool
+        subprocesses so both direct clients and the shared egress policy emit them — raw-socket
+        tools such as race_engine build their own packets and would otherwise send a bare UA.
+        Precedence is lowest: an explicit operator override still wins."""
+        try:
+            required = dict(self.config.http_required_headers or {})
+        except (AttributeError, TypeError, ValueError):
+            return {}
+        if not required:
+            return {}
+        env = {"REDLOOM_HTTP_REQUIRED_HEADERS": json.dumps(required)}
+        ua = next((str(v) for k, v in required.items() if str(k).lower() == "user-agent"), "")
+        if ua:
+            env["REDLOOM_USER_AGENT"] = ua
+        return env
+
     def sandbox_manager(self):
         if self._poc_manager is None:
             from harness.tools.poc_sandbox import SandboxManager
@@ -173,6 +191,8 @@ class ToolRunner:
             "KALI_MEM_LIMIT": self.config.heavy_docker_mem_limit if adapter.is_heavy else self.config.docker_mem_limit,
             "KALI_PIDS_LIMIT": str(self.config.docker_pids_limit),
         }
+        # Compliance headers (e.g. bounty UA) as overridable defaults; operator overrides win.
+        env_overrides.update(self._compliance_env())
         if self._extra_env_overrides:
             env_overrides.update(self._extra_env_overrides)
         if adapter.name in ("autorize_engine", "race_engine") and self.config.http_replay_enabled:

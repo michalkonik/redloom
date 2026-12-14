@@ -81,7 +81,38 @@ try:  # optional; only required for the h2 single-packet primitive
 except Exception:  # pragma: no cover - exercised only when h2 missing
     _H2_AVAILABLE = False
 
-USER_AGENT = os.environ.get("REDLOOM_USER_AGENT") or "redloom-race-engine/1.0"
+def _required_headers_from_env() -> dict[str, str]:
+    """Operator-mandated compliance headers exported by the runner as REDLOOM_HTTP_REQUIRED_HEADERS
+    (JSON). Bounty programs routinely require e.g. the researcher contact email in the User-Agent;
+    every outbound race request must carry them, not just the shared egress/replay path."""
+    raw = os.environ.get("REDLOOM_HTTP_REQUIRED_HEADERS", "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return {}
+    return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+
+
+REQUIRED_HEADERS: dict[str, str] = _required_headers_from_env()
+_COMPLIANCE_UA = next((v for k, v in REQUIRED_HEADERS.items() if k.lower() == "user-agent"), "")
+USER_AGENT = os.environ.get("REDLOOM_USER_AGENT") or _COMPLIANCE_UA or "redloom-race-engine/1.0"
+
+
+def _apply_required_headers(headers: list[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Merge REQUIRED_HEADERS into ``headers`` (case-insensitive overwrite, order-preserving)."""
+    out = list(headers)
+    for k, v in REQUIRED_HEADERS.items():
+        out = [(a, b) for a, b in out if a.lower() != k.lower()] + [(k, v)]
+    return out
+
+
+def _pick_header(headers: list[tuple[str, str]], name: str) -> str | None:
+    for k, v in headers:
+        if k.lower() == name.lower():
+            return v
+    return None
 DEFAULT_N = 30
 MIN_N, MAX_N = 1, 100
 DEFAULT_WAVES = 1
@@ -283,13 +314,16 @@ def h2_single_packet(req: Request, n: int, *, tls_ctx: ssl.SSLContext | None = N
     has_body = len(body) > 0
     headers = [(":method", req.method), (":path", req.path), (":scheme", req.scheme), (":authority", req.authority)]
     seen = {":method", ":path", ":scheme", ":authority"}
+    # Honour an explicit/compliance User-Agent if the caller set one; otherwise fall back to the
+    # module default. (Clobbering it here previously stripped the bounty-mandated researcher UA.)
+    _req_ua = _pick_header(req.headers, "user-agent")
     for k, v in req.headers:
         kl = k.lower()
         if kl in ("host", "connection", "content-length", "transfer-encoding", "user-agent") or kl in seen:
             continue
         headers.append((kl, v))
         seen.add(kl)
-    headers.append(("user-agent", USER_AGENT))
+    headers.append(("user-agent", _req_ua or USER_AGENT))
     if has_body and "content-length" not in seen:
         headers.append(("content-length", str(len(body))))
 
@@ -685,7 +719,13 @@ class Egress:
             # without it every state-changing burst would be WRITE_BLOCKED.
             headers = [h for h in headers if h[0].lower() != "x-bh-allow-write"] + [("X-BH-Allow-Write", "1")]
         # Authorise via the shared policy (scope + write gating). Raises ExperimentError.
-        policy.authorize(req.method, req.url, headers, req.body, allow_write=self.allow_write)
+        effective = policy.authorize(req.method, req.url, headers, req.body, allow_write=self.allow_write)
+        # The shared policy returns the effective header set with the required compliance headers
+        # merged in. Adopt it (minus the transport-managed Host) so the raw-socket burst and the
+        # read-back send the compliant headers instead of a bare default User-Agent.
+        if isinstance(effective, list):
+            req.headers = [(k, v) for k, v in effective if k.lower() != "host"]
+        return effective
 
     def pace(self, burst_cost: int = 1) -> None:
         if not self.active:
@@ -719,7 +759,8 @@ def wire_egress(args) -> Egress:
         service = service_from_mission(Path(args.mission_dir).resolve(), args.mission_id, enabled=True,
                                        program_key=os.environ.get("REDLOOM_HTTP_PROGRAM_KEY", "default"),
                                        program_writes=os.environ.get("REDLOOM_HTTP_PROGRAM_WRITES") == "1",
-                                       mission_writes=os.environ.get("REDLOOM_HTTP_MISSION_WRITES") == "1")
+                                       mission_writes=os.environ.get("REDLOOM_HTTP_MISSION_WRITES") == "1",
+                                       required_headers=dict(REQUIRED_HEADERS))
     except Exception as exc:  # noqa: BLE001 - integration boundary
         raise RaceError("INTEGRATION_UNAVAILABLE", str(exc)) from exc
     return Egress(service=service, program_writes=os.environ.get("REDLOOM_HTTP_PROGRAM_WRITES") == "1",
@@ -816,6 +857,9 @@ def build_request(args, target: dict, base_url: str, auth_headers: list[tuple[st
         headers.append(("Content-Type", ctype))
     if args.idempotency_key:
         headers.append(("Idempotency-Key", uuid.uuid4().hex))
+    # Stamp the operator-mandated compliance headers (e.g. the bounty researcher-contact UA) onto
+    # every request so the burst and read-back stay compliant even in raw mode (no egress service).
+    headers = _apply_required_headers(headers)
     return Request(target["method"].upper(), scheme, host, port, path, headers, body)
 
 

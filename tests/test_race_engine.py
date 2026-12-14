@@ -42,6 +42,7 @@ RACE_SLEEP = 0.2  # widens the check-to-use window so the race is deterministic,
 class _H2RaceServer:
     def __init__(self) -> None:
         self.state = {"count": 0, "remaining": 1}
+        self.last_ua: list[str] = []
         self.lock = threading.Lock()
         self.listener = socket.socket()
         self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -103,6 +104,9 @@ class _H2RaceServer:
                     for ev in conn.receive_data(data):
                         if isinstance(ev, h2.events.RequestReceived):
                             d = dict(ev.headers)
+                            ua = d.get("user-agent")
+                            if ua is not None:
+                                self.last_ua.append(ua)
                             meta[ev.stream_id] = (d.get(":method"), d.get(":path"))
                             bodies.setdefault(ev.stream_id, b"")
                         elif isinstance(ev, h2.events.DataReceived):
@@ -454,3 +458,87 @@ def test_status_mode_never_sends(tmp_path, capsys):
     assert code == 0
     assert res["signals"]["mode"] == "status"
     assert res["candidate_findings"] == []
+
+
+# ---------------------------------------------------------------------------
+# Compliance: bounty-mandated headers (e.g. the researcher-contact User-Agent that BP-0002
+# requires on EVERY request) must reach the raw-socket burst, not just the shared egress path.
+# ---------------------------------------------------------------------------
+
+def test_h2_burst_sends_compliance_user_agent(h2_server):
+    """End-to-end: a request carrying a compliance UA must have it preserved through the H2
+    single-packet builder (previously clobbered by the module default)."""
+    ua = "redloom-researcher/1.0 (+operator@example.com)"
+    req = R.Request("POST", "http", "127.0.0.1", h2_server.port, "/coupon/redeem",
+                    [("content-type", "application/json"), ("User-Agent", ua)], b'{"coupon":"WELCOME10"}')
+    res = R.h2_single_packet(req, 4, plaintext=True, deadline_s=15)
+    assert res["statuses"]
+    assert h2_server.last_ua, "fixture observed no User-Agent at all"
+    assert all(v == ua for v in h2_server.last_ua)
+    assert R.USER_AGENT not in h2_server.last_ua  # the bare default must never leak through
+
+
+def test_h1_bytes_preserves_explicit_user_agent():
+    req = R.Request("POST", "http", "127.0.0.1", 9, "/x", [("User-Agent", "COMPLY/1")], b"{}")
+    raw = req.h1_bytes().decode("latin-1")
+    assert raw.count("User-Agent:") == 1
+    assert "User-Agent: COMPLY/1\r\n" in raw
+
+
+def test_h1_bytes_falls_back_to_default_user_agent():
+    req = R.Request("GET", "http", "127.0.0.1", 9, "/x", [], b"")
+    raw = req.h1_bytes().decode("latin-1")
+    assert f"User-Agent: {R.USER_AGENT}\r\n" in raw
+
+
+def test_apply_required_headers_overwrites_case_insensitively(monkeypatch):
+    monkeypatch.setattr(R, "REQUIRED_HEADERS", {"User-Agent": "COMPLY/9", "X-Contact": "op@x"})
+    out = R._apply_required_headers([("user-agent", "old"), ("Accept", "*/*")])
+    seen = {}
+    for k, v in out:
+        assert k.lower() not in seen  # no duplicate keys
+        seen[k.lower()] = v
+    assert seen["user-agent"] == "COMPLY/9"
+    assert seen["x-contact"] == "op@x"
+    assert seen["accept"] == "*/*"
+
+
+def test_build_request_stamps_compliance_headers(monkeypatch):
+    monkeypatch.setattr(R, "REQUIRED_HEADERS", {"User-Agent": "COMPLY/UA"})
+    args = R.build_parser().parse_args(["--endpoints", "/x", "http://h"])
+    req = R.build_request(args, {"method": "POST", "path": "/x"}, "http://h", [("Authorization", "Bearer t")])
+    assert R._pick_header(req.headers, "user-agent") == "COMPLY/UA"  # stamped even with no egress
+    assert R._pick_header(req.headers, "authorization") == "Bearer t"  # auth preserved
+
+
+class _CompliancePolicy:
+    """Mimics harness.policy.http_egress: returns the effective header set with the required
+    compliance headers merged in and the internal write marker stripped."""
+
+    def __init__(self, required):
+        self.required = required
+
+    def authorize(self, method, url, headers, body, allow_write=False):
+        out = [(k, v) for k, v in headers if k.lower() != "x-bh-allow-write"]
+        for k, v in self.required.items():
+            out = [(a, b) for a, b in out if a.lower() != k.lower()] + [(k, v)]
+        return out
+
+
+class _Svc:
+    def __init__(self, policy):
+        self.policy = policy
+
+
+def test_egress_authorize_adopts_compliance_headers():
+    """Egress.authorize must adopt the policy's effective headers back onto the request so the
+    burst + read-back send them (the pre-fix bug discarded that return value)."""
+    svc = _Svc(_CompliancePolicy({"User-Agent": "COMPLY/UA", "X-Program": "BP-0002"}))
+    egress = R.Egress(service=svc, allow_write=True)
+    req = _req(9, "/coupon/redeem")
+    eff = egress.authorize(req, burst_cost=30)
+    assert isinstance(eff, list)
+    assert R._pick_header(req.headers, "user-agent") == "COMPLY/UA"
+    assert R._pick_header(req.headers, "x-program") == "BP-0002"
+    assert R._pick_header(req.headers, "x-bh-allow-write") is None  # internal marker not forwarded
+    assert R._pick_header(req.headers, "host") is None  # transport-managed by the builders

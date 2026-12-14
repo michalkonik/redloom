@@ -370,3 +370,31 @@ def test_http_probe_uses_program_user_agent(tmp_path: Path, monkeypatch) -> None
     seen.clear()
     http_probe.run_probe("https://www.decathlon.pl")
     assert seen["User-Agent"] == "redloom-probe/0.1"
+
+
+# --- Compliance headers propagate to builtin tool subprocesses ---------------------------
+
+
+def test_compliance_env_exports_required_headers(tmp_path: Path) -> None:
+    """BP-0002 requires the researcher contact email in the User-Agent of EVERY request. The runner
+    must export the required-header set (and a derived UA) to builtin tool subprocesses so raw-socket
+    tools like race_engine emit compliant bursts, not a bare default UA."""
+    async def executor(adapter, target, args, timeout_s):
+        return (0, '{"endpoints":[],"params":[],"assets":[],"candidate_findings":[],"signals":{}}', "", False)
+
+    runner, _ = _runner(tmp_path, executor)
+    runner.config.http_required_headers = {
+        "User-Agent": "redloom-researcher/1.0 (+michal.konik.job@gmail.com)", "X-Program": "BP-0002",
+    }
+    env = runner._compliance_env()
+    assert env["REDLOOM_USER_AGENT"] == "redloom-researcher/1.0 (+michal.konik.job@gmail.com)"
+    assert json.loads(env["REDLOOM_HTTP_REQUIRED_HEADERS"]) == runner.config.http_required_headers
+
+
+def test_compliance_env_empty_when_unset(tmp_path: Path) -> None:
+    async def executor(adapter, target, args, timeout_s):
+        return (0, "{}", "", False)
+
+    runner, _ = _runner(tmp_path, executor)
+    runner.config.http_required_headers = {}
+    assert runner._compliance_env() == {}
