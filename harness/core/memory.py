@@ -34,15 +34,20 @@ def estimate_tokens(text: str) -> int:
 class MissionStore:
     """SQLite state store for a single mission (`mission.db`) plus `tries.jsonl`."""
 
-    def __init__(self, mission_dir: str | Path) -> None:
+    def __init__(self, mission_dir: str | Path, *, read_only: bool = False) -> None:
         self.mission_dir = Path(mission_dir)
-        self.mission_dir.mkdir(parents=True, exist_ok=True)
         self.db_path = self.mission_dir / "mission.db"
         self.tries_jsonl_path = self.mission_dir / "tries.jsonl"
-        self._init_db()
+        self.read_only = read_only
+        if not read_only:
+            self.mission_dir.mkdir(parents=True, exist_ok=True)
+            self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        if self.read_only:
+            conn = sqlite3.connect(self.db_path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30.0)
+        else:
+            conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
         conn.execute("PRAGMA foreign_keys = ON;")
         return conn
@@ -193,11 +198,11 @@ class MissionStore:
             )
             return int(cur.lastrowid)
 
-    def list_chat_messages(self, mission_id: str, limit: int = 200) -> list[dict[str, Any]]:
+    def list_chat_messages(self, mission_id: str, limit: int | None = 200) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM chat_messages WHERE mission_id = ? ORDER BY id DESC LIMIT ?",
-                (mission_id, limit),
+                (mission_id, -1 if limit is None else limit),
             ).fetchall()
             return [dict(r) for r in reversed(rows)]
 

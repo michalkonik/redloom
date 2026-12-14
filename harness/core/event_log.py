@@ -1,7 +1,7 @@
 """Structured, professional Event Log for redloom.
 
 Records all significant lifecycle events, warnings, errors, and critical failures
-across runs in append-only JSONL (`events.jsonl`) with run session tracking so each
+across runs in JSONL (`events.jsonl`) with run session tracking so each
 new startup can inspect the previous run for crashes, OOM pressure, or LLM faults.
 
 Log levels (config `logging.level`): INFO for normal runs; DEBUG for development,
@@ -14,11 +14,15 @@ at both levels.
 
 from __future__ import annotations
 
+import fcntl
 import json
 import logging
+import os
 import sys
+import tempfile
 import threading
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -139,6 +143,7 @@ class EventLogger:
     ) -> None:
         self.path = Path(log_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._file_lock_path = self.path.with_suffix(self.path.suffix + ".lock")
         self.run_id = run_id or f"run-{uuid.uuid4().hex[:12]}"
         self.min_level = normalize_log_level(min_level)
         self.console = console
@@ -232,7 +237,7 @@ class EventLogger:
                 remediation_hint=remediation_hint,
             )
             payload = rec.to_dict()
-            with self.path.open("a", encoding="utf-8") as fh:
+            with self._lock_file(), self.path.open("a", encoding="utf-8") as fh:
                 fh.write(json.dumps(payload, sort_keys=True) + "\n")
             subs = list(self._subscribers)
 
@@ -244,6 +249,37 @@ class EventLogger:
         if self.console:
             logging.getLogger("redloom").log(_PY_LOG_LEVELS.get(sev, logging.INFO), "[%s/%s] %s", cat, event_code, message)
         return rec
+
+    @contextmanager
+    def _lock_file(self):
+        # A separate lock file keeps the lock valid when the log is replaced.
+        with self._file_lock_path.open("a") as lock_file:
+            fcntl.flock(lock_file, fcntl.LOCK_EX)
+            yield
+
+    def remove_mission_events(self, mission_id: str) -> None:
+        if not mission_id:
+            raise ValueError("A mission ID is required")
+        with self._lock, self._lock_file():
+            if not self.path.exists():
+                return
+            with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as output:
+                pending = Path(output.name)
+                try:
+                    with self.path.open("rb") as source:
+                        os.fchmod(output.fileno(), self.path.stat().st_mode & 0o777)
+                        for line in source:
+                            try:
+                                record = json.loads(line)
+                            except (ValueError, UnicodeError):
+                                record = None
+                            if not isinstance(record, dict) or record.get("mission_id") != mission_id:
+                                output.write(line)
+                    output.flush()
+                    os.fsync(output.fileno())
+                    os.replace(pending, self.path)
+                finally:
+                    pending.unlink(missing_ok=True)
 
     def debug(self, category: EventCategory | str, code: str, msg: str, **kw: Any) -> EventRecord:
         return self.emit(EventSeverity.DEBUG, category, code, msg, **kw)
