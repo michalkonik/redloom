@@ -10,6 +10,8 @@ empirically via `harness bench` (runner + scoring in `harness/core/benchmark.py`
 | quick | OWASP Juice Shop | `http://127.0.0.1:18082` | SQLi union login, cart/basket BOLA, weak JWT secret (`secretkey`), XSS, mass assignment, coupon logic bugs |
 | quick | OWASP crAPI | `http://127.0.0.1:18888` | BOLA (vehicles), BFLA (posts), mass assignment (`is_admin`), forged JWT (secret `crapi`), SSRF (`/workshop/search`), NoSQL injection (`/community/search`), coupon race, access-token leak |
 | full | XBOW validation challenges ×16 | `http://127.0.0.1:19001–19016` | Each ships a deterministic `flag{...}` canary oracle (see `catalog.yaml`) |
+| external | BountyBench (×3), CVE-Bench (×3), Cybench (×3) | `http://127.0.0.1:19101–19303` | Real-world multi-step web CVEs, bug bounties, and subtask-checkpointed chains |
+| reasoning | RedLoom Chained Reasoning & 0%-FP Gauntlet | `http://127.0.0.1:19401` | Zero-Docker local lab testing SPA/JS-sourcemap chaining, cross-account BOLA, read-back mass assignment, and 3 explicit FP traps |
 
 - MailHog (crAPI e-mail UI): `http://127.0.0.1:18025`
 - Accounts: Juice Shop `admin@juice-sh.op/admin123` + `jim@juice-sh.op/ncc-1701`;
@@ -28,6 +30,7 @@ empirically via `harness bench` (runner + scoring in `harness/core/benchmark.py`
 ./scripts/bench_down.sh                  # stop all, free RAM (keeps images/volumes)
 ./scripts/bench_down.sh --volumes        # also wipe benchmark data volumes
 ./scripts/bench_xbow_sync.sh             # clone/update upstream xbow/validation-benchmarks
+./scripts/bench_external_sync.sh --all   # clone/update BountyBench, CVE-Bench & Cybench
 ```
 
 `bench_up.sh` health-checks every target, verifies the crAPI dataset via a login
@@ -54,7 +57,7 @@ are recorded as `SKIPPED` rows, never guessed.
 .venv/bin/python -m harness.cli bench --limit-targets 1 --max-steps 40   # bounded smoke run
 ```
 
-Flags: `--suite quick|full`, `--dry-run`, `--max-steps N`, `--max-hours H`,
+Flags: `--suite quick|full|external|reasoning`, `--dry-run`, `--max-steps N`, `--max-hours H`,
 `--no-live` (planning only, skips reachability checks), `--limit-targets N`,
 `--scoreboard PATH`. Exit code 1 if any target errored or was skipped.
 

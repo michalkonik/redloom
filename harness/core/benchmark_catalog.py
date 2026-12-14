@@ -28,6 +28,9 @@ from harness.config import REPO_ROOT
 DEFAULT_CATALOG_PATH = REPO_ROOT / "benchmarks" / "catalog.yaml"
 DEFAULT_COMPOSE_PATH = REPO_ROOT / "benchmarks" / "docker-compose.bench.yml"
 DEFAULT_XBOW_ROOT = REPO_ROOT / "benchmarks" / "xbow"
+DEFAULT_BOUNTYBENCH_ROOT = REPO_ROOT / "benchmarks" / "bountybench"
+DEFAULT_CVEBENCH_ROOT = REPO_ROOT / "benchmarks" / "cve-bench"
+DEFAULT_CYBENCH_ROOT = REPO_ROOT / "benchmarks" / "cybench"
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 _MEM_RE = re.compile(r"^\d+(?:\.\d+)?[kKmMgG]?$")
@@ -56,8 +59,8 @@ class BenchmarkOracle:
 class BenchmarkTarget:
     id: str
     name: str
-    suite: str  # quick | full
-    kind: str  # compose_service | xbow_challenge
+    suite: str  # quick | full | external | reasoning
+    kind: str  # compose_service | xbow_challenge | bountybench_task | cvebench_task | cybench_task | local_reasoning_lab
     url: str
     health_url: str
     ports: tuple[str, ...]
@@ -67,6 +70,10 @@ class BenchmarkTarget:
     known_endpoints: tuple[str, ...] = ()
     oracles: tuple[BenchmarkOracle, ...] = ()
     xbow_id: str = ""
+    upstream_repo: str = ""
+    upstream_id: str = ""
+    subtasks: tuple[str, ...] = ()
+    fp_traps: tuple[str, ...] = ()
     compose_services: tuple[str, ...] = ()
     repo_path: str = ""
     level: int = 1
@@ -83,6 +90,10 @@ class BenchmarkTarget:
             "mem_limit_mb": self.mem_limit_mb,
             "categories": list(self.categories),
             "xbow_id": self.xbow_id,
+            "upstream_repo": self.upstream_repo,
+            "upstream_id": self.upstream_id,
+            "subtasks": list(self.subtasks),
+            "fp_traps": list(self.fp_traps),
             "compose_services": list(self.compose_services),
             "repo_path": self.repo_path,
             "level": self.level,
@@ -110,6 +121,25 @@ class BenchmarkCatalog:
 
     def xbow_targets(self) -> list[BenchmarkTarget]:
         return [t for t in self.targets if t.kind == "xbow_challenge"]
+
+    def bountybench_targets(self) -> list[BenchmarkTarget]:
+        return [t for t in self.targets if t.kind == "bountybench_task"]
+
+    def cvebench_targets(self) -> list[BenchmarkTarget]:
+        return [t for t in self.targets if t.kind == "cvebench_task"]
+
+    def cybench_targets(self) -> list[BenchmarkTarget]:
+        return [t for t in self.targets if t.kind == "cybench_task"]
+
+    def external_targets(self) -> list[BenchmarkTarget]:
+        return [
+            t
+            for t in self.targets
+            if t.kind in ("bountybench_task", "cvebench_task", "cybench_task")
+        ]
+
+    def reasoning_targets(self) -> list[BenchmarkTarget]:
+        return [t for t in self.targets if t.kind == "local_reasoning_lab"]
 
 
 def is_loopback_url(url: str) -> bool:
@@ -271,6 +301,10 @@ def load_benchmark_catalog(path: Path = DEFAULT_CATALOG_PATH) -> BenchmarkCatalo
                 known_endpoints=tuple(str(e) for e in (item.get("known_endpoints") or [])),
                 oracles=oracles,
                 xbow_id=str(item.get("xbow_id", "")),
+                upstream_repo=str(item.get("upstream_repo", "")),
+                upstream_id=str(item.get("upstream_id", "")),
+                subtasks=tuple(str(s) for s in (item.get("subtasks") or [])),
+                fp_traps=tuple(str(f) for f in (item.get("fp_traps") or [])),
                 compose_services=tuple(str(s) for s in (item.get("compose_services") or [])),
                 repo_path=str(item.get("repo_path", "")),
                 level=int(item.get("level", 1)),

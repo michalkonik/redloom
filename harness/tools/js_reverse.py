@@ -447,11 +447,12 @@ def _looks_like_route_suffix(val: str) -> bool:
     v = (val or "").strip().lstrip("/")
     if not v or len(v) > 160 or " " in v:
         return False
-    if "/" not in v:
-        return False
     if _is_noisy_route("/" + v):
         return False
-    return bool(re.match(r"^[A-Za-z0-9_.\-:${}<>]+(?:/[A-Za-z0-9_.\-:${}<>]+)+/?$", v))
+    if "/" in v:
+        return bool(re.match(r"^[A-Za-z0-9_.\-:${}<>]+(?:/[A-Za-z0-9_.\-:${}<>]+)+/?$", v))
+    # Also allow clean single-segment route slugs (e.g. "plan-override", "secret", "login")
+    return bool(re.match(r"^[a-z][A-Za-z0-9_\-]{2,48}$", v))
 
 
 def resolve_composed_api_routes(
