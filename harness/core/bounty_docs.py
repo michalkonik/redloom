@@ -142,8 +142,9 @@ def _platform_public_api_url(url: str) -> str | None:
         return f"https://api.yeswehack.com/programs/{parts[1]}"
 
     # Intigriti: https://app.intigriti.com/programs/<company>/<handle>/detail
+    # Public JSON endpoint lives on app.intigriti.com/api/core/public/programs/...
     if "intigriti.com" in host and len(parts) >= 3 and parts[0] == "programs":
-        return f"https://api.intigriti.com/core/public/programs/{parts[1]}/{parts[2]}"
+        return f"https://app.intigriti.com/api/core/public/programs/{parts[1]}/{parts[2]}"
 
     return None
 
@@ -339,6 +340,7 @@ BOUNTY_EXTRACT_SCHEMA: dict[str, Any] = {
     "properties": {
         "program_name": {"type": "string"},
         "organization": {"type": "string"},
+        "program_overview": {"type": "string"},
         "reward_currency": {"type": "string"},
         "reward_summary": {"type": "string"},
         "submission_url": {"type": "string"},
@@ -735,12 +737,45 @@ def _extract_deterministic_from_json(url: str, platform: str, data: dict[str, An
         "w3.org",
         "schema.org",
         "github.com",
+        "datocms-assets.com",
+        "datocms.com",
+        "datocm",
+        "cookieyes.com",
+        "cdn-cookieyes.com",
+        "googletagmanager.com",
+        "google-analytics.com",
+        "fonts.googleapis.com",
+        "fonts.gstatic.com",
+        "cloudflareinsights.com",
+        "sentry.io",
+        "intercom.io",
+        "segment.com",
+        "hotjar.com",
+        "doubleclick.net",
+        "facebook.net",
+        "linkedin.com",
+        "twitter.com",
+        "x.com",
+        "youtube.com",
     }
+
+    def _is_junk_host(h: str) -> bool:
+        hl = (h or "").lower().strip(".")
+        if not hl or "." not in hl:
+            return True
+        if any(hl == sh or hl.endswith("." + sh) for sh in skip_hosts):
+            return True
+        # Reject truncated host fragments (e.g. "www.datocm" where TLD is > 10 chars or matches known truncated CDN)
+        tld = hl.rsplit(".", 1)[-1]
+        if len(tld) < 2 or hl.endswith(".datocm"):
+            return True
+        return False
+
     if not in_scope:
         found_urls = sorted(set(re.findall(r"https?://[a-zA-Z0-9._-]+(?:/[^\s\"'<>)]*)?", raw_text)))
         for u in found_urls:
             h = (urlparse(u).hostname or "").lower()
-            if h and not any(h == sh or h.endswith("." + sh) for sh in skip_hosts):
+            if h and not _is_junk_host(h):
                 in_scope.append({"asset": u.rstrip(".,;)"), "asset_type": "url", "tier": "standard", "notes": "Extracted from policy text"})
             if len(in_scope) >= 15:
                 break
@@ -1439,7 +1474,11 @@ class BountyProgramLibrary:
                 "error": fetched.get("error") or f"Could not fetch readable policy content from {url}.",
             }
 
-        # Deterministic baseline extraction first + operator brief enrichment
+        # Build a clean, high-signal semantic digest for the AI strategist (prioritizing
+        # operator instructions + structured API sections over raw HTML/JS noise).
+        ai_source_text = self._prepare_source_for_ai(fetched, operator_text, combined_text)
+
+        # Deterministic baseline extraction (used only as offline/no-LLM fallback or structure scaffold)
         base_spec = _extract_deterministic_from_json(
             url,
             platform,
@@ -1450,8 +1489,8 @@ class BountyProgramLibrary:
             base_spec["program_name"] = str(fetched["title"])
         base_spec, det_accounts = _enrich_spec_from_operator_text(url, platform, operator_text, base_spec)
 
-        # Enrich with local LLM (orchestrator role) if router is available, then re-verify operator details are preserved
-        spec = await self._llm_extract_spec(url, platform, combined_text, operator_text, base_spec)
+        # AI-first extraction (local orchestrator LLM authors the full structured brief)
+        spec = await self._llm_extract_spec(url, platform, ai_source_text, operator_text, base_spec)
         spec, final_accounts = _enrich_spec_from_operator_text(url, platform, operator_text, spec)
         slug = bounty_url_to_slug(url, spec.get("program_name", ""))
         existing_mp, existing_meta = self._find_meta_file(url)
@@ -1511,6 +1550,92 @@ class BountyProgramLibrary:
 
         return {"ok": True, "bounty": {**meta, "markdown": md_text}}
 
+    @staticmethod
+    def _prepare_source_for_ai(
+        fetched: dict[str, Any],
+        operator_text: str,
+        combined_text: str,
+    ) -> str:
+        """Build a clean, high-signal semantic digest for the AI extractor.
+
+        For structured public API responses (e.g. Intigriti 95KB JSON, YesWeHack JSON),
+        this extracts the meaningful program sections (name, org, description, scope,
+        out-of-scope, bounty tables, rules of engagement, FAQs) and strips HTML/noise
+        so key policy sections are never truncated away.
+        """
+        parts: list[str] = []
+        if operator_text:
+            parts.append(
+                "=== OPERATOR-PROVIDED BOUNTY BRIEF & OBJECTIVES (HIGHEST PRIORITY) ===\n"
+                + operator_text[:10000]
+            )
+
+        data = fetched.get("json_data")
+        if isinstance(data, dict) and data:
+            def _clean_val(val: Any, limit: int = 4500) -> str:
+                if val is None:
+                    return ""
+                if isinstance(val, str):
+                    txt = _strip_html_to_text(val) if "<" in val and ">" in val else val.strip()
+                    return txt[:limit]
+                txt = json.dumps(val, ensure_ascii=False, indent=1)
+                if "<" in txt and ">" in txt:
+                    txt = re.sub(r"<[^>]+>", " ", txt)
+                    txt = re.sub(r"\s{2,}", " ", txt)
+                return txt[:limit]
+
+            sec_map = [
+                ("PROGRAM IDENTITY", {k: data.get(k) for k in ("name", "title", "companyName", "companyHandle", "handle", "industry", "slug", "status", "averagePayout", "minBounty", "maxBounty", "min_bounty", "max_bounty") if data.get(k) is not None}, 1200),
+                ("PROGRAM DESCRIPTION", data.get("description") or data.get("business_unit") or data.get("intro"), 4000),
+                ("IN-SCOPE ASSETS", data.get("inScopes") or data.get("assetsCollection") or data.get("scopes") or data.get("domains"), 7500),
+                ("OUT-OF-SCOPE ASSETS & EXCLUSIONS", data.get("outOfScopes") or data.get("out_of_scope") or data.get("outOfScope"), 4500),
+                ("BOUNTY TABLES & REWARDS", data.get("bountyTables") or data.get("bounties") or data.get("reward_grid_default") or data.get("rewards"), 5500),
+                ("RULES OF ENGAGEMENT & TESTING POLICY", data.get("rulesOfEngagements") or data.get("rules") or data.get("rules_html") or data.get("policy"), 6000),
+                ("FAQS & SEVERITY ASSESSMENTS", data.get("faqs") or data.get("severityAssessments"), 3500),
+            ]
+            digest_chunks: list[str] = []
+            for label, val, lim in sec_map:
+                if val:
+                    cleaned = _clean_val(val, limit=lim)
+                    if cleaned:
+                        digest_chunks.append(f"--- {label} ---\n{cleaned}")
+            if digest_chunks:
+                parts.append("=== STRUCTURED PROGRAM API DATA ===\n" + "\n\n".join(digest_chunks))
+                return "\n\n".join(parts)[:30000]
+
+        if combined_text:
+            parts.append(combined_text[:28000])
+        return "\n\n".join(parts)[:30000]
+
+    @staticmethod
+    def _filter_junk_targets(targets: list[Any]) -> list[Any]:
+        """Remove third-party CDN/analytics/cookie-banner or truncated host artifacts from target lists."""
+        junk_markers = (
+            "datocms-assets.com",
+            "datocms.com",
+            "datocm",
+            "cookieyes.com",
+            "googletagmanager.com",
+            "google-analytics.com",
+            "fonts.googleapis.com",
+            "fonts.gstatic.com",
+            "cloudflareinsights.com",
+            "sentry.io",
+            "intercom.io",
+            "segment.com",
+            "hotjar.com",
+            "doubleclick.net",
+        )
+        cleaned: list[Any] = []
+        for item in targets:
+            asset_str = str(item.get("asset", "") if isinstance(item, dict) else item).strip().lower()
+            if not asset_str:
+                continue
+            if any(jm in asset_str for jm in junk_markers):
+                continue
+            cleaned.append(item)
+        return cleaned
+
     async def _llm_extract_spec(
         self,
         url: str,
@@ -1523,18 +1648,26 @@ class BountyProgramLibrary:
             return fallback
         try:
             prompt = (
-                f"Analyze this bug bounty brief for {platform} ({url}) and extract EVERY detail into JSON.\n"
+                f"You are analyzing the bug bounty program on {platform} ({url}).\n"
+                "Read the ENTIRE source data carefully and author a complete, accurate, high-signal JSON brief "
+                "for an autonomous penetration-testing harness.\n\n"
                 "CRITICAL REQUIREMENTS:\n"
-                "1. HIGHEST PRIORITY: Capture EVERY operator-provided instruction, custom bounty goal (e.g., tier/plan/role upgrade, "
-                "specific endpoints to reach, specific user email/account, and authorization/tool rules) into `operator_objective`, "
+                "1. `program_overview`: Write a crisp, factual 2-4 sentence executive overview of the organization, "
+                "what the product/platform does, its key attack surfaces (web, API, mobile, auth, payments, etc.), "
+                "and any special testing prerequisites.\n"
+                "2. `organization`: Extract the REAL company/organization running the program (e.g. 'Allegro sp. z o.o.'), "
+                "NOT the bug bounty platform name ('Intigriti', 'YesWeHack', 'HackerOne') unless the platform itself is the target.\n"
+                "3. `in_scope_targets`: Extract EVERY real in-scope domain, URL, wildcard, API, or mobile app from the scope data. "
+                "NEVER include CDN, CMS, cookie-banner, analytics, font, or bounty-portal URLs (such as datocms, cookieyes, googleapis, intigriti.com). "
+                "If no real in-scope targets exist in the source text, return an empty list [].\n"
+                "4. `qualifying_findings` & `reward_summary`: Extract ALL severity tiers and exact payout ranges/currencies from the bounty tables.\n"
+                "5. `must_not_do`, `out_of_scope_assets`, `out_of_scope_vulns`, `rate_limits_and_headers`: Capture ALL program-specific "
+                "rules of engagement, required custom User-Agent/researcher headers, test-account requirements, and prohibited actions.\n"
+                "6. HIGHEST PRIORITY FOR OPERATOR INPUT: If operator-provided instructions or custom bounty goals exist "
+                "(e.g., tier/plan upgrade, specific endpoints, specific accounts), capture them into `operator_objective`, "
                 "`qualifying_findings`, `conditions_of_success`, `detected_accounts`, and `must_not_do`.\n"
-                "2. Include ALL in-scope targets. If the URL is the target application itself (not a bounty portal), include that URL in `in_scope_targets`.\n"
-                "3. Include ALL vulnerability classes and severity tiers that qualify for FINANCIAL REWARD.\n"
-                "4. List concrete `conditions_of_success` to win the financial bounty.\n"
-                "5. Accurately reflect program rules in `must_not_do` — if the operator explicitly says the bounty provider sets no tool/technique limitations, "
-                "set `recommended_offensive_mode` to `aggressive` and keep only scope/irreversible-damage guardrails.\n"
-                "6. Do not invent payouts or targets not present in the source text.\n\n"
-                f"SOURCE TEXT:\n{raw_text[:18000]}"
+                "7. Never invent payouts, targets, or rules not supported by the source data.\n\n"
+                f"SOURCE DATA:\n{raw_text[:28000]}"
             )
             resp = await self.router.chat(
                 role="orchestrator",
@@ -1542,16 +1675,16 @@ class BountyProgramLibrary:
                     {
                         "role": "system",
                         "content": (
-                            "You are a senior bug bounty strategist extracting program scope, "
-                            "operator-specified bounty goals, test accounts, financial reward criteria, "
-                            "and rules of engagement into strict JSON."
+                            "You are a senior bug bounty strategist and security architect. "
+                            "You analyze raw bug bounty program policies and API payloads to produce accurate, "
+                            "structured, machine-actionable JSON briefs — never blindly copying HTML/CDN junk."
                         ),
                     },
                     {"role": "user", "content": prompt},
                 ],
                 json_schema=BOUNTY_EXTRACT_SCHEMA,
                 temperature=0.1,
-                max_tokens=1800,
+                max_tokens=3200,
             )
             data = resp.parsed_json
             if not isinstance(data, dict) and resp.content:
@@ -1566,6 +1699,7 @@ class BountyProgramLibrary:
                 for key in (
                     "program_name",
                     "organization",
+                    "program_overview",
                     "reward_currency",
                     "reward_summary",
                     "submission_url",
@@ -1574,6 +1708,8 @@ class BountyProgramLibrary:
                 ):
                     if data.get(key):
                         merged[key] = str(data[key]).strip()
+                # Trust AI-curated lists directly (including explicit [] for in_scope_targets so
+                # regex-scraped HTML/CDN garbage never overrides AI judgment).
                 for list_key in (
                     "in_scope_targets",
                     "out_of_scope_assets",
@@ -1587,11 +1723,18 @@ class BountyProgramLibrary:
                     "recommended_harnesses",
                     "detected_accounts",
                 ):
-                    if isinstance(data.get(list_key), list) and data[list_key]:
-                        merged[list_key] = data[list_key]
+                    if isinstance(data.get(list_key), list):
+                        if list_key == "in_scope_targets":
+                            merged[list_key] = self._filter_junk_targets(data[list_key])
+                        elif data[list_key] or list_key in ("out_of_scope_assets", "qualifying_findings"):
+                            merged[list_key] = data[list_key]
                 return merged
         except Exception:
             pass
+        # Even on fallback, strip any junk CDN/truncated host artifacts
+        fallback = dict(fallback)
+        if isinstance(fallback.get("in_scope_targets"), list):
+            fallback["in_scope_targets"] = self._filter_junk_targets(fallback["in_scope_targets"])
         return fallback
 
     @staticmethod
@@ -1613,6 +1756,7 @@ class BountyProgramLibrary:
         accounts = meta.get("test_accounts") or []
         op_objective = str(meta.get("operator_objective") or "").strip()
         op_brief = str(meta.get("operator_brief") or "").strip()
+        overview = str(meta.get("program_overview") or "").strip()
         rec_off_mode = str(meta.get("recommended_offensive_mode") or "posture").strip()
         lines: list[str] = [
             f"# {title_prefix}Bug Bounty Program Brief — {meta.get('program_name') or meta.get('slug')}",
@@ -1628,6 +1772,13 @@ class BountyProgramLibrary:
             "---",
             "",
         ]
+        if overview:
+            lines += [
+                "## Program Overview",
+                "",
+                overview,
+                "",
+            ]
         if op_objective or op_brief:
             lines += [
                 "## 0. Operator-Specified Bounty Objective & Custom Brief",
