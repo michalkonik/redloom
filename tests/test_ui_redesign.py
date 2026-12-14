@@ -75,3 +75,35 @@ def test_context_window_api_endpoint(tmp_path: Path) -> None:
 
         bad = client.post("/api/models/context", json={"context_window_tokens": 512})
         assert bad.status_code == 422
+
+
+def test_ui_chat_activity_findings_separation_of_concerns() -> None:
+    """Chat window stays clean (LLM conversation + critical events + settings);
+    routine tries/tool runs live exclusively in Activity; Findings focuses on actionable findings."""
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    js = (STATIC_DIR / "app.js").read_text(encoding="utf-8")
+
+    # Findings toolbar has Low/Info toggle and drops redundant Tools Run counter
+    assert 'id="btn-toggle-low-info"' in html
+    assert 'id="stat-low-info"' in html
+    assert 'id="stat-tools"' not in html
+
+    # renderTryCard and renderChatToolStart/Result push to Activity Feed only, never chat-stream
+    try_fn = js.split("function renderTryCard(t)", 1)[1].split("async function openArtifact", 1)[0]
+    assert "pushActivityFeedItem" in try_fn
+    assert "chat-stream" not in try_fn
+
+    tool_start_fn = js.split("function renderChatToolStart(p)", 1)[1].split("function renderApprovalCard", 1)[0]
+    assert "pushActivityFeedItem" in tool_start_fn
+    assert "chat-stream" not in tool_start_fn
+
+    # Findings tab no longer renders redundant "Tools Used" log and filters Low/Info by default
+    findings_fn = js.split("function renderFindingsDossier()", 1)[1].split("async function loadArchitecture", 1)[0]
+    assert "Tools Used (" not in findings_fn
+    assert "isActionableSeverity" in findings_fn
+
+    # Chat settings changes (model, context, autonomy mode) and self_reflection questions surface in Chat
+    assert "Chat setting updated:" in js
+    assert 'msg.type === "self_reflection"' in js
+    assert "p.operator_question" in js
+

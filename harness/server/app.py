@@ -106,6 +106,11 @@ class CreateBountyDocumentRequest(BaseModel):
     attachments: list[AttachmentPayload] = Field(default_factory=list)
 
 
+class UpdateBountyDocumentRequest(BaseModel):
+    instructions: str
+    attachments: list[AttachmentPayload] = Field(default_factory=list)
+
+
 class AddBountyAccountRequest(BaseModel):
     email: str = ""
     username: str = ""
@@ -944,6 +949,30 @@ def create_app(
                 "program_name": b["program_name"],
                 "source_url": b["source_url"],
                 "last_updated": b["last_updated"],
+            },
+        )
+        return res
+
+    @app.post("/api/bounties/{identifier}/update")
+    async def update_bounty_document(identifier: str, req: UpdateBountyDocumentRequest):
+        res = await rt.bounty_library.update_bounty(
+            identifier,
+            req.instructions,
+            attachments=[a.model_dump() for a in req.attachments[:5]],
+            sync_remote=True,
+        )
+        if not res.get("ok"):
+            err = str(res.get("error") or "Failed to update bounty document")
+            raise HTTPException(status_code=404 if "not found" in err.lower() else 400, detail=err)
+        b = res["bounty"]
+        await rt.hub.broadcast(
+            "bounty_document_created",
+            {
+                "bounty_id": b.get("bounty_id", ""),
+                "slug": b["slug"],
+                "program_name": b["program_name"],
+                "last_updated": b["last_updated"],
+                "updated": True,
             },
         )
         return res

@@ -391,6 +391,85 @@ BOUNTY_EXTRACT_SCHEMA: dict[str, Any] = {
                 },
             },
         },
+        "testing_notes": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+
+BOUNTY_UPDATE_SCHEMA: dict[str, Any] = {
+    "title": "BountyProgramUpdatePatch",
+    "type": "object",
+    "required": ["change_summary"],
+    "properties": {
+        "change_summary": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "1-6 concise bullet points explaining every concrete change applied to the bounty brief.",
+        },
+        "assistant_notes": {
+            "type": "string",
+            "description": "Optional practical observation or capability caveat for the operator (e.g., if a workflow mentions reading Gmail/OTP, note whether manual login or Sessions UI import is needed).",
+        },
+        "program_name": {"type": "string"},
+        "organization": {"type": "string"},
+        "program_overview": {"type": "string"},
+        "reward_summary": {"type": "string"},
+        "operator_objective": {"type": "string"},
+        "operator_brief": {"type": "string"},
+        "recommended_offensive_mode": {"type": "string"},
+        "in_scope_targets": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "asset": {"type": "string"},
+                    "asset_type": {"type": "string"},
+                    "tier": {"type": "string"},
+                    "notes": {"type": "string"},
+                },
+            },
+        },
+        "out_of_scope_assets": {"type": "array", "items": {"type": "string"}},
+        "qualifying_findings": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "severity_or_category": {"type": "string"},
+                    "reward_amount": {"type": "string"},
+                    "qualifying_vulns": {"type": "string"},
+                    "notes": {"type": "string"},
+                },
+            },
+        },
+        "conditions_of_success": {"type": "array", "items": {"type": "string"}},
+        "must_not_do": {"type": "array", "items": {"type": "string"}},
+        "out_of_scope_vulns": {"type": "array", "items": {"type": "string"}},
+        "rate_limits_and_headers": {"type": "array", "items": {"type": "string"}},
+        "submission_requirements": {"type": "array", "items": {"type": "string"}},
+        "recommended_tools": {"type": "array", "items": {"type": "string"}},
+        "recommended_harnesses": {"type": "array", "items": {"type": "string"}},
+        "testing_notes": {
+            "type": "array",
+            "items": {"type": "string"},
+            "description": "Complete updated list of operational, authentication, login/OTP, and testing guidance notes.",
+        },
+        "account_updates": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "email": {"type": "string"},
+                    "username": {"type": "string"},
+                    "role": {"type": "string"},
+                    "target_asset": {"type": "string"},
+                    "login_url": {"type": "string"},
+                    "password": {"type": "string"},
+                    "token": {"type": "string"},
+                    "notes": {"type": "string"},
+                },
+            },
+        },
     },
 }
 
@@ -1391,6 +1470,313 @@ class BountyProgramLibrary:
             "git_sync": sync_info,
         }
 
+    async def update_bounty(
+        self,
+        identifier: str,
+        update_instructions: str,
+        *,
+        attachments: list[dict[str, Any]] | None = None,
+        sync_remote: bool = True,
+    ) -> dict[str, Any]:
+        """Intelligently update an existing bounty program brief (`BP-XXXX-*.md`) using AI merge + deterministic fallback.
+
+        Preserves all unrelated existing fields, credentials, and scope rules while integrating
+        the operator's new instructions (authentication flows, testing notes, scope/rule changes,
+        account details, objective updates, etc.).
+        """
+        meta_path, existing_meta = self._find_meta_file(identifier)
+        if existing_meta is None or meta_path is None:
+            return {"ok": False, "error": f"Bounty program '{identifier}' not found."}
+
+        extra_parts = [update_instructions.strip()] if (update_instructions or "").strip() else []
+        for att in attachments or []:
+            content = str(att.get("content") or "").strip()
+            if content:
+                extra_parts.append(f"[Attached: {att.get('filename', 'update.txt')}]\n{content[:15000]}")
+        full_instructions = "\n\n".join(p for p in extra_parts if p).strip()
+        if not full_instructions:
+            return {"ok": False, "error": "No update instructions provided."}
+
+        meta = json.loads(json.dumps(existing_meta))
+        now = _utc_now()
+        changes: list[str] = []
+        assistant_notes = ""
+
+        # Snapshot existing brief without huge redundant fields for the LLM prompt
+        existing_snapshot = {
+            k: v
+            for k, v in meta.items()
+            if k not in ("markdown", "understanding_audit", "md_path")
+        }
+        # Never expose raw secrets unnecessarily, but show presence so LLM preserves them
+        redacted_accounts = []
+        for acc in meta.get("test_accounts") or []:
+            if isinstance(acc, dict):
+                redacted_accounts.append(
+                    {
+                        "email": acc.get("email", ""),
+                        "username": acc.get("username", ""),
+                        "role": acc.get("role", ""),
+                        "target_asset": acc.get("target_asset", ""),
+                        "login_url": acc.get("login_url", ""),
+                        "has_password": bool(acc.get("password")),
+                        "has_token": bool(acc.get("token")),
+                        "notes": acc.get("notes", ""),
+                    }
+                )
+        existing_snapshot["test_accounts"] = redacted_accounts
+
+        llm_patch: dict[str, Any] | None = None
+        if self.router is not None:
+            try:
+                sys_prompt = (
+                    "You are a senior bug bounty strategist maintaining a structured RedLoom bounty program brief.\n"
+                    "The operator wants to UPDATE an existing bounty brief with new information or corrections.\n\n"
+                    "RULES:\n"
+                    "1. Merge the operator's update instructions cleanly into the right structured fields while "
+                    "PRESERVING all unrelated existing information (scope, payouts, objectives, rules, accounts).\n"
+                    "2. Put operational instructions, authentication/login workflows (e.g., email OTP / magic link / "
+                    "tier-specific endpoint discovery notes), and special testing hints into `testing_notes` (return "
+                    "the complete updated list of strings, preserving any existing `testing_notes`).\n"
+                    "3. If the update mentions a test account (existing or new) — e.g., how to log in, what tier it "
+                    "uses, login URL, or credentials — include an entry in `account_updates` with updated `notes` "
+                    "(and leave `password`/`token` empty unless the operator explicitly provided a new secret).\n"
+                    "4. Only include fields in your JSON patch that actually need to be added or updated. Never wipe "
+                    "existing fields by passing empty lists unless the operator explicitly asked to remove them.\n"
+                    "5. Always populate `change_summary` with 1-5 clear bullet points summarizing what changed.\n"
+                    "6. Optionally set `assistant_notes` with a brief, honest operational note if relevant (for example, "
+                    "if the update describes reading an email inbox for an OTP/temp code, note that RedLoom's autonomous "
+                    "scanner does not automatically access external Gmail inboxes unless an email integration/session is "
+                    "provided, so the operator can also import an authenticated session via the Sessions menu).\n"
+                    "Return STRICT JSON matching the BountyProgramUpdatePatch schema."
+                )
+                user_prompt = (
+                    f"EXISTING BOUNTY BRIEF ({meta.get('bounty_id', identifier)}):\n"
+                    f"{json.dumps(existing_snapshot, indent=2, ensure_ascii=False)[:14000]}\n\n"
+                    f"OPERATOR UPDATE INSTRUCTIONS:\n{full_instructions[:8000]}"
+                )
+                resp = await self.router.chat(
+                    role="orchestrator",
+                    messages=[
+                        {"role": "system", "content": sys_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
+                    json_schema=BOUNTY_UPDATE_SCHEMA,
+                    temperature=0.1,
+                    max_tokens=2200,
+                )
+                parsed = resp.parsed_json
+                if not isinstance(parsed, dict) and resp.content:
+                    m = re.search(r"\{.*\}", resp.content, re.DOTALL)
+                    if m:
+                        try:
+                            parsed = json.loads(m.group(0))
+                        except Exception:
+                            parsed = None
+                if isinstance(parsed, dict):
+                    llm_patch = parsed
+            except Exception:
+                llm_patch = None
+
+        if isinstance(llm_patch, dict):
+            scalar_fields = (
+                "program_name",
+                "organization",
+                "program_overview",
+                "reward_summary",
+                "operator_objective",
+                "operator_brief",
+                "recommended_offensive_mode",
+            )
+            for key in scalar_fields:
+                val = llm_patch.get(key)
+                if isinstance(val, str) and val.strip():
+                    meta[key] = val.strip()
+
+            list_fields = (
+                "in_scope_targets",
+                "out_of_scope_assets",
+                "qualifying_findings",
+                "conditions_of_success",
+                "must_not_do",
+                "out_of_scope_vulns",
+                "rate_limits_and_headers",
+                "submission_requirements",
+                "recommended_tools",
+                "recommended_harnesses",
+                "testing_notes",
+            )
+            for key in list_fields:
+                val = llm_patch.get(key)
+                if isinstance(val, list) and len(val) > 0:
+                    if key == "in_scope_targets":
+                        cleaned = self._filter_junk_targets(val)
+                        if cleaned:
+                            meta[key] = cleaned
+                    else:
+                        meta[key] = val
+
+            # Merge account updates without wiping existing passwords/tokens
+            acct_updates = llm_patch.get("account_updates")
+            if isinstance(acct_updates, list) and acct_updates:
+                accounts: list[dict[str, Any]] = list(meta.get("test_accounts") or [])
+                default_asset = ""
+                if meta.get("in_scope_targets") and isinstance(meta["in_scope_targets"][0], dict):
+                    default_asset = str(meta["in_scope_targets"][0].get("asset") or "")
+                for upd in acct_updates:
+                    if not isinstance(upd, dict):
+                        continue
+                    email = str(upd.get("email") or "").strip()
+                    uname = str(upd.get("username") or email).strip()
+                    if not uname and not str(upd.get("token") or "").strip():
+                        continue
+                    matched_idx = -1
+                    for idx, prev in enumerate(accounts):
+                        if not isinstance(prev, dict):
+                            continue
+                        prev_u = str(prev.get("username") or prev.get("email") or "").strip().lower()
+                        if prev_u and prev_u == uname.lower():
+                            matched_idx = idx
+                            break
+                    if matched_idx >= 0:
+                        prev = dict(accounts[matched_idx])
+                        if email:
+                            prev["email"] = email
+                        if uname:
+                            prev["username"] = uname
+                        if str(upd.get("role") or "").strip():
+                            prev["role"] = str(upd["role"]).strip()
+                        if str(upd.get("target_asset") or "").strip():
+                            prev["target_asset"] = str(upd["target_asset"]).strip()
+                        if str(upd.get("login_url") or "").strip():
+                            prev["login_url"] = str(upd["login_url"]).strip()
+                        if str(upd.get("password") or "").strip():
+                            prev["password"] = str(upd["password"]).strip()
+                        if str(upd.get("token") or "").strip():
+                            prev["token"] = str(upd["token"]).strip()
+                        if str(upd.get("notes") or "").strip():
+                            prev["notes"] = str(upd["notes"]).strip()[:800]
+                        accounts[matched_idx] = prev
+                    else:
+                        accounts.append(
+                            {
+                                "role": str(upd.get("role") or "standard").strip(),
+                                "target_asset": str(upd.get("target_asset") or default_asset).strip(),
+                                "email": email or uname,
+                                "username": uname,
+                                "password": str(upd.get("password") or "").strip(),
+                                "token": str(upd.get("token") or "").strip(),
+                                "login_url": str(upd.get("login_url") or "").strip(),
+                                "notes": str(upd.get("notes") or "").strip()[:800],
+                                "added_at": now,
+                            }
+                        )
+                meta["test_accounts"] = accounts
+
+            raw_changes = llm_patch.get("change_summary") or []
+            if isinstance(raw_changes, list):
+                changes = [str(c).strip() for c in raw_changes if str(c).strip()][:8]
+            assistant_notes = str(llm_patch.get("assistant_notes") or "").strip()
+
+        # Deterministic safety net: ensure the operator's new instructions are always captured even offline
+        # or if the LLM returned an empty/minimal patch.
+        existing_notes: list[str] = [str(n).strip() for n in (meta.get("testing_notes") or []) if str(n).strip()]
+        if llm_patch is None or not changes:
+            if full_instructions not in existing_notes:
+                existing_notes.append(full_instructions)
+                meta["testing_notes"] = existing_notes
+                changes.append("Recorded operator operational/authentication note in `testing_notes`.")
+            # Enrich matching test account notes if an email from the update matches an account
+            parsed_acc = parse_account_details_from_text(full_instructions)
+            em = parsed_acc.get("email", "").strip().lower()
+            if em:
+                accounts = list(meta.get("test_accounts") or [])
+                matched = False
+                for idx, prev in enumerate(accounts):
+                    if not isinstance(prev, dict):
+                        continue
+                    prev_em = str(prev.get("email") or prev.get("username") or "").strip().lower()
+                    if prev_em == em:
+                        prev_copy = dict(prev)
+                        old_n = str(prev_copy.get("notes") or "").strip()
+                        if full_instructions[:240] not in old_n:
+                            prev_copy["notes"] = (f"{old_n} | {full_instructions[:500]}" if old_n else full_instructions[:500])[:800]
+                        if parsed_acc.get("password"):
+                            prev_copy["password"] = parsed_acc["password"]
+                        if parsed_acc.get("token"):
+                            prev_copy["token"] = parsed_acc["token"]
+                        if parsed_acc.get("login_url"):
+                            prev_copy["login_url"] = parsed_acc["login_url"]
+                        accounts[idx] = prev_copy
+                        matched = True
+                        changes.append(f"Updated test account notes for `{em}`.")
+                        break
+                if not matched:
+                    default_asset = ""
+                    if meta.get("in_scope_targets") and isinstance(meta["in_scope_targets"][0], dict):
+                        default_asset = str(meta["in_scope_targets"][0].get("asset") or "")
+                    accounts.append(
+                        {
+                            "role": parsed_acc.get("role") or "standard",
+                            "target_asset": parsed_acc.get("target_asset") or default_asset,
+                            "email": em,
+                            "username": em,
+                            "password": parsed_acc.get("password", ""),
+                            "token": parsed_acc.get("token", ""),
+                            "login_url": parsed_acc.get("login_url", ""),
+                            "notes": full_instructions[:600],
+                            "added_at": now,
+                        }
+                    )
+                    changes.append(f"Added mentioned test account `{em}` with authentication notes.")
+                meta["test_accounts"] = accounts
+            if not changes:
+                changes.append("Updated bounty brief metadata with operator instructions.")
+
+        # Persist updated meta + rendered markdown
+        if not meta.get("bounty_id"):
+            meta["bounty_id"] = self._next_bounty_id()
+        bid = str(meta["bounty_id"]).upper()
+        slug = str(meta.get("slug") or meta_path.stem.replace(".meta", ""))
+        stem = self._file_stem_for(bid, slug)
+        md_path, new_meta_path = self._paths(stem)
+        meta["file_stem"] = stem
+        meta["md_path"] = str(md_path)
+        meta["last_updated"] = now
+        audit_corpus = "\n".join(
+            [
+                str(meta.get("operator_brief") or ""),
+                str(meta.get("program_overview") or ""),
+                "\n".join(str(x) for x in (meta.get("testing_notes") or [])),
+                full_instructions,
+            ]
+        )
+        meta["understanding_audit"] = audit_bounty_understanding(meta, audit_corpus)
+        md_text = self.render_markdown(meta)
+        md_path.write_text(md_text, encoding="utf-8")
+        new_meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
+
+        sync_info: dict[str, Any] = {"ok": False, "last_sync_status": "local_only"}
+        if (
+            sync_remote
+            and self.profile_library is not None
+            and self.profile_library.auto_sync
+            and self.profile_library.repo_dir is not None
+            and (self.profile_library.repo_dir / ".git").exists()
+        ):
+            sync_info = self.profile_library.sync_to_remote(
+                bid,
+                f"update bounty program {meta.get('program_name', bid)}",
+            )
+
+        return {
+            "ok": True,
+            "bounty": {**meta, "markdown": md_text},
+            "changes": changes,
+            "assistant_notes": assistant_notes,
+            "git_sync": sync_info,
+        }
+
     def migrate_legacy_ids(self) -> list[str]:
         """Assign BP-XXXX IDs and prefixed filenames to any legacy bounty docs missing an ID."""
         migrated: list[str] = []
@@ -1756,6 +2142,7 @@ class BountyProgramLibrary:
         accounts = meta.get("test_accounts") or []
         op_objective = str(meta.get("operator_objective") or "").strip()
         op_brief = str(meta.get("operator_brief") or "").strip()
+        testing_notes = [str(n).strip() for n in (meta.get("testing_notes") or []) if str(n).strip()]
         overview = str(meta.get("program_overview") or "").strip()
         rec_off_mode = str(meta.get("recommended_offensive_mode") or "posture").strip()
         lines: list[str] = [
@@ -1779,7 +2166,7 @@ class BountyProgramLibrary:
                 overview,
                 "",
             ]
-        if op_objective or op_brief:
+        if op_objective or op_brief or testing_notes:
             lines += [
                 "## 0. Operator-Specified Bounty Objective & Custom Brief",
                 "",
@@ -1790,6 +2177,12 @@ class BountyProgramLibrary:
             if op_brief:
                 lines.append("**Verbatim Operator Instructions:**")
                 lines.append(f"> {op_brief}")
+                lines.append("")
+            if testing_notes:
+                lines.append("### Operational, Authentication & Testing Notes")
+                lines.append("")
+                for note in testing_notes:
+                    lines.append(f"- {note}")
                 lines.append("")
         lines += [
             "## 1. Target & In-Scope Assets",
@@ -1896,6 +2289,16 @@ class BountyProgramLibrary:
                 added = str(acc.get("added_at", ""))
                 lines.append(f"| `{role}` | `{asset}` | `{user}` | {lurl or '—'} | {cred_str} | `{added}` |")
             lines.append("")
+            noted_accts = [a for a in accounts if isinstance(a, dict) and str(a.get("notes") or "").strip()]
+            if noted_accts:
+                lines.append("### Account Notes & Login Details")
+                lines.append("")
+                for acc in noted_accts:
+                    user = str(acc.get("username") or acc.get("email") or "account")
+                    role = str(acc.get("role") or "standard")
+                    note_txt = str(acc.get("notes") or "").strip().replace("\n", " ")
+                    lines.append(f"- **`{user}`** (`{role}`): {note_txt}")
+                lines.append("")
         else:
             lines.append("_No test accounts recorded yet. Use `/add-bounty-account " + (bid or "<BP-ID>") + " email=... password=... role=...` to add one._")
             lines.append("")
