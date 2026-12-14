@@ -898,6 +898,324 @@ class MissionStore:
             )
             return int(cur.rowcount or 0)
 
+    # --- Directed API Graph Endpoints (TASK-10) ---
+    @staticmethod
+    def _decode_api_endpoint_row(row: sqlite3.Row) -> dict[str, Any]:
+        d = dict(row)
+        d["is_graphql"] = bool(d.get("is_graphql"))
+        for src, dst, default in (
+            ("auth_schemes_json", "auth_schemes", []),
+            ("observed_accounts_json", "observed_accounts", []),
+            ("path_params_json", "path_params", {}),
+            ("query_params_json", "query_params", {}),
+            ("request_schema_json", "request_schema", {}),
+            ("response_schema_json", "response_schema", {}),
+            ("response_statuses_json", "response_statuses", []),
+            ("content_types_json", "content_types", []),
+            ("graphql_variables_schema_json", "graphql_variables_schema", {}),
+            ("sample_traffic_ids_json", "sample_traffic_ids", []),
+        ):
+            try:
+                parsed = json.loads(d.get(src) or json.dumps(default))
+                d[dst] = parsed if isinstance(parsed, type(default)) else default
+            except json.JSONDecodeError:
+                d[dst] = default
+        return d
+
+    def get_api_endpoint(
+        self,
+        mission_id: str,
+        *,
+        origin: str,
+        method: str,
+        path_template: str,
+        graphql_op_name: str = "",
+    ) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM api_endpoints
+                WHERE mission_id = ? AND origin = ? AND method = ? AND path_template = ? AND graphql_op_name = ?
+                """,
+                (mission_id, origin or "", method.upper(), path_template or "/", graphql_op_name or ""),
+            ).fetchone()
+            return self._decode_api_endpoint_row(row) if row else None
+
+    def upsert_api_endpoint(
+        self,
+        mission_id: str,
+        *,
+        origin: str,
+        method: str,
+        path_template: str,
+        graphql_op_name: str = "",
+        graphql_op_type: str = "",
+        is_graphql: bool = False,
+        auth_requirement: str = "unknown",
+        auth_schemes: list[str] | None = None,
+        observed_accounts: list[str] | None = None,
+        path_params: dict[str, Any] | None = None,
+        query_params: dict[str, Any] | None = None,
+        request_schema: dict[str, Any] | None = None,
+        response_schema: dict[str, Any] | None = None,
+        response_statuses: list[int] | None = None,
+        content_types: list[str] | None = None,
+        graphql_variables_schema: dict[str, Any] | None = None,
+        source: str = "proxy_capture",
+        hit_count: int = 1,
+        sample_traffic_ids: list[int] | None = None,
+        first_seen_at: str | None = None,
+        last_seen_at: str | None = None,
+    ) -> int:
+        now = utc_now_iso()
+        first_ts = first_seen_at or now
+        last_ts = last_seen_at or now
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO api_endpoints (
+                    mission_id, origin, method, path_template,
+                    graphql_op_name, graphql_op_type, is_graphql,
+                    auth_requirement, auth_schemes_json, observed_accounts_json,
+                    path_params_json, query_params_json,
+                    request_schema_json, response_schema_json,
+                    response_statuses_json, content_types_json,
+                    graphql_variables_schema_json, source, hit_count,
+                    sample_traffic_ids_json, first_seen_at, last_seen_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(mission_id, origin, method, path_template, graphql_op_name) DO UPDATE SET
+                    graphql_op_type = CASE
+                        WHEN excluded.graphql_op_type != '' THEN excluded.graphql_op_type
+                        ELSE api_endpoints.graphql_op_type
+                    END,
+                    is_graphql = MAX(api_endpoints.is_graphql, excluded.is_graphql),
+                    auth_requirement = excluded.auth_requirement,
+                    auth_schemes_json = excluded.auth_schemes_json,
+                    observed_accounts_json = excluded.observed_accounts_json,
+                    path_params_json = excluded.path_params_json,
+                    query_params_json = excluded.query_params_json,
+                    request_schema_json = excluded.request_schema_json,
+                    response_schema_json = excluded.response_schema_json,
+                    response_statuses_json = excluded.response_statuses_json,
+                    content_types_json = excluded.content_types_json,
+                    graphql_variables_schema_json = excluded.graphql_variables_schema_json,
+                    source = CASE
+                        WHEN api_endpoints.source = 'proxy_capture' THEN api_endpoints.source
+                        ELSE excluded.source
+                    END,
+                    hit_count = excluded.hit_count,
+                    sample_traffic_ids_json = excluded.sample_traffic_ids_json,
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (
+                    mission_id,
+                    origin or "",
+                    method.upper(),
+                    path_template or "/",
+                    graphql_op_name or "",
+                    graphql_op_type or "",
+                    1 if is_graphql else 0,
+                    auth_requirement or "unknown",
+                    json.dumps(sorted(set(auth_schemes or [])), ensure_ascii=False),
+                    json.dumps(sorted(set(observed_accounts or [])), ensure_ascii=False),
+                    json.dumps(path_params or {}, ensure_ascii=False),
+                    json.dumps(query_params or {}, ensure_ascii=False),
+                    json.dumps(request_schema or {}, ensure_ascii=False),
+                    json.dumps(response_schema or {}, ensure_ascii=False),
+                    json.dumps(sorted(set(int(s) for s in (response_statuses or []) if int(s) > 0))),
+                    json.dumps(sorted(set(content_types or [])), ensure_ascii=False),
+                    json.dumps(graphql_variables_schema or {}, ensure_ascii=False),
+                    source or "proxy_capture",
+                    max(1, int(hit_count)),
+                    json.dumps(list(dict.fromkeys(int(t) for t in (sample_traffic_ids or []) if int(t) > 0))[:20]),
+                    first_ts,
+                    last_ts,
+                ),
+            )
+            row = conn.execute(
+                """
+                SELECT id FROM api_endpoints
+                WHERE mission_id = ? AND origin = ? AND method = ? AND path_template = ? AND graphql_op_name = ?
+                """,
+                (mission_id, origin or "", method.upper(), path_template or "/", graphql_op_name or ""),
+            ).fetchone()
+            return int(row["id"]) if row else int(cur.lastrowid)
+
+    def list_api_endpoints(
+        self,
+        mission_id: str,
+        *,
+        method: str | None = None,
+        auth_requirement: str | None = None,
+        is_graphql: bool | None = None,
+        source: str | None = None,
+        origin: str | None = None,
+        limit: int = 1000,
+    ) -> list[dict[str, Any]]:
+        clauses = ["mission_id = ?"]
+        params: list[Any] = [mission_id]
+        if method is not None:
+            clauses.append("method = ?")
+            params.append(method.upper())
+        if auth_requirement is not None:
+            clauses.append("auth_requirement = ?")
+            params.append(auth_requirement)
+        if is_graphql is not None:
+            clauses.append("is_graphql = ?")
+            params.append(1 if is_graphql else 0)
+        if source is not None:
+            clauses.append("source = ?")
+            params.append(source)
+        if origin is not None:
+            clauses.append("origin = ?")
+            params.append(origin)
+        params.append(max(1, int(limit)))
+        sql = (
+            "SELECT * FROM api_endpoints WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY path_template ASC, method ASC, graphql_op_name ASC LIMIT ?"
+        )
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [self._decode_api_endpoint_row(r) for r in rows]
+
+    def count_api_endpoints(self, mission_id: str) -> int:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS cnt FROM api_endpoints WHERE mission_id = ?",
+                (mission_id,),
+            ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def delete_api_endpoints(self, mission_id: str) -> int:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM api_endpoints WHERE mission_id = ?", (mission_id,))
+            return int(cur.rowcount or 0)
+
+    # --- Harvested Object Identifiers (TASK-10) ---
+    def upsert_harvested_identifier(
+        self,
+        mission_id: str,
+        *,
+        account_label: str,
+        identifier_name: str,
+        identifier_value: str,
+        id_type: str = "string_id",
+        source_endpoint: str = "",
+        location: str = "response_body",
+        source_traffic_id: int | None = None,
+        observed_at: str | None = None,
+    ) -> int:
+        now = observed_at or utc_now_iso()
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO harvested_identifiers (
+                    mission_id, account_label, identifier_name, identifier_value,
+                    id_type, source_endpoint, location, source_traffic_id,
+                    seen_count, first_seen_at, last_seen_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                ON CONFLICT(mission_id, account_label, identifier_name, identifier_value, source_endpoint, location)
+                DO UPDATE SET
+                    id_type = excluded.id_type,
+                    source_traffic_id = COALESCE(excluded.source_traffic_id, harvested_identifiers.source_traffic_id),
+                    seen_count = harvested_identifiers.seen_count + 1,
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (
+                    mission_id,
+                    account_label or "anonymous",
+                    identifier_name,
+                    str(identifier_value),
+                    id_type or "string_id",
+                    source_endpoint or "",
+                    location or "response_body",
+                    source_traffic_id,
+                    now,
+                    now,
+                ),
+            )
+            row = conn.execute(
+                """
+                SELECT id FROM harvested_identifiers
+                WHERE mission_id = ? AND account_label = ? AND identifier_name = ?
+                  AND identifier_value = ? AND source_endpoint = ? AND location = ?
+                """,
+                (
+                    mission_id,
+                    account_label or "anonymous",
+                    identifier_name,
+                    str(identifier_value),
+                    source_endpoint or "",
+                    location or "response_body",
+                ),
+            ).fetchone()
+            return int(row["id"]) if row else int(cur.lastrowid)
+
+    def list_harvested_identifiers(
+        self,
+        mission_id: str,
+        *,
+        account_label: str | None = None,
+        identifier_name: str | None = None,
+        id_type: str | None = None,
+        source_endpoint: str | None = None,
+        location: str | None = None,
+        limit: int = 2000,
+    ) -> list[dict[str, Any]]:
+        clauses = ["mission_id = ?"]
+        params: list[Any] = [mission_id]
+        if account_label is not None:
+            clauses.append("account_label = ?")
+            params.append(account_label)
+        if identifier_name is not None:
+            clauses.append("identifier_name = ?")
+            params.append(identifier_name)
+        if id_type is not None:
+            clauses.append("id_type = ?")
+            params.append(id_type)
+        if source_endpoint is not None:
+            clauses.append("source_endpoint = ?")
+            params.append(source_endpoint)
+        if location is not None:
+            clauses.append("location = ?")
+            params.append(location)
+        params.append(max(1, int(limit)))
+        sql = (
+            "SELECT * FROM harvested_identifiers WHERE "
+            + " AND ".join(clauses)
+            + " ORDER BY account_label ASC, identifier_name ASC, id ASC LIMIT ?"
+        )
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            return [dict(r) for r in rows]
+
+    def count_harvested_identifiers(
+        self,
+        mission_id: str,
+        *,
+        account_label: str | None = None,
+    ) -> int:
+        with self._connect() as conn:
+            if account_label is not None:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM harvested_identifiers WHERE mission_id = ? AND account_label = ?",
+                    (mission_id, account_label),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM harvested_identifiers WHERE mission_id = ?",
+                    (mission_id,),
+                ).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def delete_harvested_identifiers(self, mission_id: str) -> int:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM harvested_identifiers WHERE mission_id = ?", (mission_id,))
+            return int(cur.rowcount or 0)
+
 
 class PlaybookMemoryStore:
     """Anonymized cross-mission technique priors (`~/.tools/playbook_memory.db`)."""

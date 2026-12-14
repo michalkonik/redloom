@@ -211,3 +211,57 @@ CREATE INDEX IF NOT EXISTS idx_captured_traffic_mission_ts ON captured_traffic(m
 CREATE INDEX IF NOT EXISTS idx_captured_traffic_mission_path ON captured_traffic(mission_id, method, normalized_path);
 CREATE INDEX IF NOT EXISTS idx_captured_traffic_account ON captured_traffic(mission_id, account_label);
 CREATE INDEX IF NOT EXISTS idx_session_vault_refs_mission ON session_vault_refs(mission_id, account_label);
+
+-- Phase 2 (TASK-10): Directed API Graph & Object-ID Harvester
+CREATE TABLE IF NOT EXISTS api_endpoints (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mission_id TEXT NOT NULL,
+    origin TEXT NOT NULL DEFAULT '',
+    method TEXT NOT NULL,
+    path_template TEXT NOT NULL,
+    graphql_op_name TEXT NOT NULL DEFAULT '',
+    graphql_op_type TEXT NOT NULL DEFAULT '',
+    is_graphql INTEGER NOT NULL DEFAULT 0,
+    auth_requirement TEXT NOT NULL DEFAULT 'unknown',
+    auth_schemes_json TEXT NOT NULL DEFAULT '[]',
+    observed_accounts_json TEXT NOT NULL DEFAULT '[]',
+    path_params_json TEXT NOT NULL DEFAULT '{}',
+    query_params_json TEXT NOT NULL DEFAULT '{}',
+    request_schema_json TEXT NOT NULL DEFAULT '{}',
+    response_schema_json TEXT NOT NULL DEFAULT '{}',
+    response_statuses_json TEXT NOT NULL DEFAULT '[]',
+    content_types_json TEXT NOT NULL DEFAULT '[]',
+    graphql_variables_schema_json TEXT NOT NULL DEFAULT '{}',
+    source TEXT NOT NULL DEFAULT 'proxy_capture',
+    hit_count INTEGER NOT NULL DEFAULT 1,
+    sample_traffic_ids_json TEXT NOT NULL DEFAULT '[]',
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    UNIQUE(mission_id, origin, method, path_template, graphql_op_name),
+    FOREIGN KEY (mission_id) REFERENCES missions(id) ON DELETE CASCADE
+);
+
+CREATE TABLE IF NOT EXISTS harvested_identifiers (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mission_id TEXT NOT NULL,
+    account_label TEXT NOT NULL DEFAULT 'anonymous',
+    identifier_name TEXT NOT NULL,
+    identifier_value TEXT NOT NULL,
+    id_type TEXT NOT NULL DEFAULT 'string_id',
+    source_endpoint TEXT NOT NULL DEFAULT '',
+    location TEXT NOT NULL DEFAULT 'response_body',
+    source_traffic_id INTEGER DEFAULT NULL,
+    seen_count INTEGER NOT NULL DEFAULT 1,
+    first_seen_at TEXT NOT NULL,
+    last_seen_at TEXT NOT NULL,
+    UNIQUE(mission_id, account_label, identifier_name, identifier_value, source_endpoint, location),
+    FOREIGN KEY (mission_id) REFERENCES missions(id) ON DELETE CASCADE,
+    FOREIGN KEY (source_traffic_id) REFERENCES captured_traffic(id) ON DELETE SET NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_api_endpoints_mission ON api_endpoints(mission_id, method, path_template);
+CREATE INDEX IF NOT EXISTS idx_api_endpoints_auth ON api_endpoints(mission_id, auth_requirement);
+CREATE INDEX IF NOT EXISTS idx_api_endpoints_graphql ON api_endpoints(mission_id, is_graphql);
+CREATE INDEX IF NOT EXISTS idx_harvested_ids_mission_account ON harvested_identifiers(mission_id, account_label);
+CREATE INDEX IF NOT EXISTS idx_harvested_ids_mission_name ON harvested_identifiers(mission_id, identifier_name);
+CREATE INDEX IF NOT EXISTS idx_harvested_ids_mission_value ON harvested_identifiers(mission_id, identifier_value);
