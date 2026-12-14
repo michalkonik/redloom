@@ -42,7 +42,7 @@ When assigning a task (e.g., *"Execute `TASK-04` from `docs/plans/DEVELOPMENT_TA
 | [x] | `TASK-09` | Phase 2 | Build managed `mitmproxy` capture daemon & SQLite Captured Traffic Store | `TASK-00` | 5h |
 | [x] | `TASK-10` | Phase 2 | Build Directed API Graph & Object-ID harvester from captured traffic | `TASK-09` | 4h |
 | [x] | `TASK-11` | Phase 2 | Build Playwright SPA crawler & UI "Login Once" assisted dual-account session broker | `TASK-09`, `TASK-10` | 6h |
-| [ ] | `TASK-12` | Phase 2 | Build JS Bundle & SourceMap Reverse Engineer (`js_reverse.py`) | `TASK-11` | 5h |
+| [x] | `TASK-12` | Phase 2 | Build JS Bundle & SourceMap Reverse Engineer (`js_reverse.py`) | `TASK-11` | 5h |
 | [ ] | `TASK-13` | Phase 2 | Phase 2 Exit Gate: Verify ≥85% SPA API & Object-ID discovery on `crAPI` & `Juice Shop` | `TASK-02`, `TASK-12` | 2h |
 | [ ] | `TASK-14` | Phase 3 | Build Autorize-style dual-account differential authorization engine (`autorize_engine.py`) | `TASK-10`, `TASK-11` | 6h |
 | [ ] | `TASK-15` | Phase 3 | Build interactive HTTP Repeater (`http_replay`) & scope-guarded Python PoC sandbox | `TASK-09` | 5h |

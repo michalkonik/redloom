@@ -148,3 +148,34 @@ python -m harness.core.api_graph export-openapi --mission-id m-01 --mission-dir 
 python -m harness.tools.browser_crawler crawl https://app.example.com \
   --mission-id m-01 --mission-dir /tmp/m-01 --account account_a --max-pages 15
 ```
+
+---
+
+## JS Bundle & SourceMap Reverse Engineer (`TASK-12`)
+
+`harness/tools/js_reverse.py` and `harness/adapters/js_reverse.py` (`JsReverseAdapter`, registered in `AdapterRegistry` under `js_reverse`, `sourcemap_reverse`, `js_re`) download and statically analyze frontend JavaScript chunks and `.js.map` sourcemaps discovered during SPA crawling.
+
+### Capabilities
+
+- **Bundle & Chunk Discovery (`ScopeGuard` + Size Caps):**
+  - Seeds from `<mission_dir>/browser_crawl_*.json` (`script_urls`), `captured_traffic` JS rows, target HTML `<script>` / `<link rel="modulepreload">` tags, and explicit `--script-url` arguments.
+  - Probes common Vite (`/.vite/manifest.json`, `/manifest.json`) and Create React App / Webpack (`/asset-manifest.json`) manifests, and recursively follows dynamic `import(...)` and Webpack runtime chunk maps up to bounded depth/count (`max_bundles=80`, `max_bundle_bytes=5 MiB`, `max_sourcemap_bytes=15 MiB`, `max_total_bytes=60 MiB`).
+  - Every request (including HTTP redirects) is checked against `ScopeGuard`; out-of-scope third-party CDNs and oversized files are skipped and logged in the report.
+- **SourceMap Probing & Safe Unpacking (`<mission_dir>/src/frontend/`):**
+  - Locates `.js.map` via `SourceMap` / `X-SourceMap` headers, `//# sourceMappingURL=` directives (including inline `data:application/json;base64,...` URIs), and optional `.map` suffix probing.
+  - Unpacks `sources` / `sourcesContent` into `<mission_dir>/src/frontend/` with strict path-traversal containment (`resolved.is_relative_to(frontend_root)`), skipping `node_modules` by default so white-box analyzers (`Semgrep`, `Vulnhuntr`, `Shannon`) can inspect first-party frontend source directly.
+- **Structured Static Extractors:**
+  - **Hidden / Unvisited API Routes & GraphQL Operations:** REST endpoints (`/api/...`, `/v1/...`, `/admin/...`, `/internal/...`, etc.) with HTTP method inference and `${param}` / `:param` template normalization, plus GraphQL `query`/`mutation`/`subscription` names.
+  - **Client-Side Tier / Role / Feature Gates:** expressions such as `user.tier === "pro"`, `role === "admin"`, `isPro`, `hasPermission(...)`, and `featureFlags.*`.
+  - **Exposed Configs & Candidate Secrets:** Firebase/Supabase URLs, S3/GCS/Azure Blob buckets, OAuth client IDs, staging/internal hostnames, and known/high-entropy keys (masked with `prefix...suffix` + SHA-256 fingerprint so raw secrets are never written to logs).
+  - **Client-Side DOM Sink Inventory:** `dangerouslySetInnerHTML`, `innerHTML`/`outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, `new Function`, and `postMessage` listeners missing origin validation.
+- **`DirectedApiGraph` Merge (`source="js_bundle"`):**
+  - Registers discovered routes and GraphQL operations into `api_endpoints` tagged `source="js_bundle"` (preserving `source="proxy_capture"` for routes already observed live) and refreshes `<mission_dir>/captured_openapi.json`.
+
+### CLI
+
+```bash
+python -m harness.tools.js_reverse analyze https://app.example.com \
+  --mission-id m-01 --mission-dir /tmp/m-01 --account account_a
+```
+

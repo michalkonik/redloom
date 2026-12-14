@@ -1118,9 +1118,19 @@ class DirectedApiGraph:
         merged_path_params = dict((existing or {}).get("path_params") or {})
         for p in extracted_params:
             merged_path_params.setdefault(p.param_name, dict(p.schema))
+        # Ensure any pre-templated `{param}` segments (e.g. from JS bundles) have OpenAPI schemas
+        for placeholder in re.findall(r"\{([A-Za-z_][A-Za-z0-9_]*)\}", path_template):
+            merged_path_params.setdefault(placeholder, {"type": "string"})
         merged_query = dict((existing or {}).get("query_params") or {})
         for k, v in (query_params or {}).items():
             merged_query[k] = merge_json_schemas(merged_query.get(k), v)
+
+        # Preserve live proxy_capture provenance if already observed in real traffic
+        effective_source = (
+            str(existing["source"])
+            if (existing and existing.get("source") == "proxy_capture")
+            else source
+        )
 
         return self.store.upsert_api_endpoint(
             self.mission_id,
@@ -1140,7 +1150,7 @@ class DirectedApiGraph:
             response_statuses=(existing or {}).get("response_statuses") or [],
             content_types=(existing or {}).get("content_types") or [],
             graphql_variables_schema=(existing or {}).get("graphql_variables_schema") or {},
-            source=source,
+            source=effective_source,
             hit_count=int((existing or {}).get("hit_count") or 1),
             sample_traffic_ids=(existing or {}).get("sample_traffic_ids") or [],
         )
