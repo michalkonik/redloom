@@ -316,23 +316,24 @@
           </div>
         </div>
 
-        <!-- TAB 2: FINDINGS DOSSIER & SUBMISSION REPORTS -->
+        <!-- TAB 2: FINDINGS DOSSIER & SUBMISSION REPORTS (Actionable Security Findings Only) -->
         <div id="tab-findings" class="tab-panel">
           <div class="dossier-toolbar">
             <div class="dossier-stats" id="dossier-stats">
-              <span class="stat-chip">Targets: <strong id="stat-targets">0</strong></span>
               <span class="stat-chip">Verified: <strong id="stat-verified">0</strong></span>
-              <span class="stat-chip">Signals: <strong id="stat-signals">0</strong></span>
-              <span class="stat-chip">Tools Run: <strong id="stat-tools">0</strong></span>
+              <span class="stat-chip">Actionable Signals: <strong id="stat-signals">0</strong></span>
+              <span class="stat-chip">Low/Info: <strong id="stat-low-info">0</strong></span>
+              <span class="stat-chip">Targets: <strong id="stat-targets">0</strong></span>
             </div>
             <div class="row" style="gap:6px;">
-              <input id="findings-filter" placeholder="Filter target, port, tool, CVE..." oninput="renderFindingsDossier()" style="flex:1; min-width:140px;" />
+              <input id="findings-filter" placeholder="Filter finding, target, CVE..." oninput="renderFindingsDossier()" style="flex:1; min-width:140px;" />
+              <button id="btn-toggle-low-info" class="small" onclick="toggleLowInfoFindings()" title="Toggle Low/Info signals and raw attack-surface details">Show Low/Info</button>
               <button class="small" onclick="loadFindingsDossier()">Refresh</button>
               <button class="small" onclick="exportFindingsMarkdown()">Export MD</button>
               <button class="small danger" onclick="clearFindingsDossier()">Clear</button>
             </div>
           </div>
-          <div id="findings-list" class="dossier-list">No targets or findings documented yet. Run a LAN discovery, target investigation, or mission to populate this dossier incrementally.</div>
+          <div id="findings-list" class="dossier-list">No actionable findings yet. Verified vulnerabilities (Tier A/B) and Medium+ security signals appear here; routine tool runs and execution events are logged in the Activity tab.</div>
 
           <div id="reports-section" class="overview-card" style="margin-top:14px;">
             <div class="overview-card-head">

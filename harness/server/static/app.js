@@ -26,7 +26,20 @@ let pausedNewCount = 0;
 let expandedFeedIds = new Set();
 let strategySubView = "both"; // both | plan | hypotheses
 let showExhaustedHyps = false;
+let showLowInfoFindings = false;
 let workspaceSubView = "tools"; // tools | attacks | vault
+
+function isActionableSeverity(sev) {
+  const s = String(sev || "").toUpperCase();
+  return s.includes("CRIT") || s.includes("HIGH") || s.includes("MED");
+}
+
+function toggleLowInfoFindings() {
+  showLowInfoFindings = !showLowInfoFindings;
+  const btn = document.getElementById("btn-toggle-low-info");
+  if (btn) btn.textContent = showLowInfoFindings ? "Hide Low/Info" : "Show Low/Info";
+  renderFindingsDossier();
+}
 let lastMissionSig = "";
 let lastOverviewSig = "";
 
@@ -423,12 +436,13 @@ function renderOverview() {
   const approvals = (latestMissionData.approvals || []).filter((a) => a.status === "PENDING");
   const attacks = Array.isArray(archState.attack_types) ? archState.attack_types : [];
 
-  // Aggregate findings & severities
+  // Aggregate findings & severities (focus Overview preview on Verified + Medium+ actionable findings)
   let totalVerified = dossierState.total_verified_findings ?? 0;
   if (missionFindings.length > totalVerified) totalVerified = missionFindings.length;
-  const totalSignals = dossierState.total_candidate_findings ?? 0;
 
   let sevC = 0, sevH = 0, sevM = 0, sevL = 0;
+  let actionableSignalCount = 0;
+  let lowInfoSignalCount = 0;
   const allPreviewFindings = [];
   for (const t of targets) {
     for (const f of t.verified_findings || []) {
@@ -445,9 +459,15 @@ function renderOverview() {
       else if (s.includes("HIGH")) sevH++;
       else if (s.includes("MED")) sevM++;
       else sevL++;
-      allPreviewFindings.push({ verified: false, severity: s, title: c.title, asset: t.target, summary: c.evidence || c.tool || "" });
+      if (isActionableSeverity(s)) {
+        actionableSignalCount++;
+        allPreviewFindings.push({ verified: false, severity: s, title: c.title, asset: t.target, summary: c.evidence || c.tool || "" });
+      } else {
+        lowInfoSignalCount++;
+      }
     }
   }
+  const totalSignals = actionableSignalCount;
 
   let totalPorts = 0;
   let totalEndpoints = 0;
@@ -590,11 +610,15 @@ function renderOverview() {
     }
   }
 
-  // Top Findings Preview
+  // Top Findings Preview (Verified & Medium+ actionable findings only)
   const previewEl = document.getElementById("overview-findings-preview");
   if (previewEl) {
     if (!allPreviewFindings.length) {
-      previewEl.innerHTML = `<div class="empty-hint">No verified findings or signals yet.</div>`;
+      previewEl.innerHTML = `<div class="empty-hint">${
+        lowInfoSignalCount > 0
+          ? `No verified or Medium+ findings yet (${lowInfoSignalCount} low/info signal(s) hidden — open Findings -> Show Low/Info to inspect).`
+          : "No verified or Medium+ findings yet."
+      }</div>`;
     } else {
       previewEl.innerHTML = allPreviewFindings
         .slice(0, 6)
@@ -670,33 +694,57 @@ function renderFindingsDossier() {
   const targets = dossierState.targets || [];
   const totalTargets = dossierState.total_targets ?? targets.length;
   const totalVerified = dossierState.total_verified_findings ?? 0;
-  const totalSignals = dossierState.total_candidate_findings ?? 0;
-  const totalTools = dossierState.total_tools_run ?? 0;
+
+  let actionableSignals = 0;
+  let lowInfoSignals = 0;
+  for (const t of targets) {
+    for (const c of t.candidate_findings || []) {
+      if (isActionableSeverity(c.severity)) actionableSignals++;
+      else lowInfoSignals++;
+    }
+  }
 
   const setText = (id, val) => { const el = document.getElementById(id); if (el) el.textContent = String(val); };
   setText("stat-targets", totalTargets);
   setText("stat-verified", totalVerified);
-  setText("stat-signals", totalSignals);
-  setText("stat-tools", totalTools);
+  setText("stat-signals", actionableSignals);
+  setText("stat-low-info", lowInfoSignals);
 
   const fCnt = document.getElementById("cnt-findings");
   if (fCnt) {
-    const badgeVal = totalVerified + totalSignals > 0 ? totalVerified + totalSignals : totalTargets;
+    // Badge reflects ONLY relevant security findings (verified + Medium/High/Critical signals)
+    const badgeVal = totalVerified + actionableSignals;
     fCnt.textContent = String(badgeVal);
     fCnt.classList.toggle("alert", totalVerified > 0);
   }
 
   const filterEl = document.getElementById("findings-filter");
   const q = filterEl ? filterEl.value.trim().toLowerCase() : "";
+
+  // Only display targets that have verified findings or actionable (Medium+) signals,
+  // unless the operator explicitly toggles "Show Low/Info".
+  const relevantTargets = targets.filter((t) => {
+    const hasVerified = (t.verified_findings || []).length > 0;
+    const hasActionable = (t.candidate_findings || []).some((c) => isActionableSeverity(c.severity));
+    if (hasVerified || hasActionable) return true;
+    if (showLowInfoFindings) {
+      return (t.candidate_findings || []).length > 0 || (t.ports || []).length > 0 || (t.endpoints || []).length > 0;
+    }
+    return false;
+  });
+
   const filtered = q
-    ? targets.filter((t) => JSON.stringify(t).toLowerCase().includes(q))
-    : targets;
+    ? relevantTargets.filter((t) => JSON.stringify(t).toLowerCase().includes(q))
+    : relevantTargets;
 
   if (!filtered.length) {
+    const lowNote = !showLowInfoFindings && lowInfoSignals > 0
+      ? ` (${lowInfoSignals} low/info signal(s) hidden — click "Show Low/Info" above to inspect.)`
+      : "";
     listEl.innerHTML = `<div class="empty-hint">${
-      targets.length
-        ? "No documented targets match the current filter."
-        : "No targets or findings documented yet. Run a LAN discovery, target investigation, or mission to populate this dossier incrementally."
+      q
+        ? "No findings match the current filter."
+        : `No actionable findings yet.${lowNote} Verified Tier A/B vulnerabilities and Medium+ security signals will appear here; routine tool runs and events stay in the Activity tab.`
     }</div>`;
     return;
   }
@@ -708,16 +756,17 @@ function renderFindingsDossier() {
     return "HOST";
   };
 
-  listEl.innerHTML = filtered.map((t, idx) => {
+  listEl.innerHTML = filtered.map((t) => {
     const tKey = String(t.target || "unknown");
     const isCollapsed = collapsedDossiers.has(tKey);
     const verified = t.verified_findings || [];
-    const candidates = t.candidate_findings || [];
+    const allCandidates = t.candidate_findings || [];
+    const visibleCandidates = showLowInfoFindings
+      ? allCandidates
+      : allCandidates.filter((c) => isActionableSeverity(c.severity));
+    const hiddenLowCount = allCandidates.length - visibleCandidates.length;
     const ports = t.ports || [];
     const endpoints = t.endpoints || [];
-    const tools = t.tools_used || [];
-    const ident = t.identity || {};
-    const identEntries = Object.entries(ident).filter(([, v]) => v !== null && v !== undefined && String(v).trim() !== "");
     const updatedShort = String(t.last_updated || "").slice(11, 19);
 
     return `
@@ -729,24 +778,14 @@ function renderFindingsDossier() {
           </div>
           <div class="row" style="flex-shrink:0; gap:5px;">
             ${verified.length ? `<span class="badge badge-RED">${verified.length} VERIFIED</span>` : ""}
-            ${candidates.length ? `<span class="badge badge-ORANGE">${candidates.length} SIGNALS</span>` : ""}
-            ${ports.length ? `<span class="badge badge-GREEN">${ports.length} PORTS</span>` : ""}
-            <span class="badge badge-muted">${tools.length} TOOLS</span>
+            ${visibleCandidates.length ? `<span class="badge badge-ORANGE">${visibleCandidates.length} SIGNAL${visibleCandidates.length === 1 ? "" : "S"}</span>` : ""}
+            ${hiddenLowCount > 0 ? `<span class="badge badge-muted">+${hiddenLowCount} low/info</span>` : ""}
             ${updatedShort ? `<span class="mono" style="font-size:10px;color:var(--muted);">${escapeHtml(updatedShort)}</span>` : ""}
             <span class="mono" style="color:var(--muted);">${isCollapsed ? "+" : "&minus;"}</span>
           </div>
         </div>
         ${isCollapsed ? "" : `
           <div class="dossier-card-body">
-            ${identEntries.length ? `
-              <div>
-                <div class="dossier-section-title">Target Identity &amp; Metadata</div>
-                <div class="dossier-kv-grid">
-                  ${identEntries.map(([k, v]) => `<div class="dossier-kv"><span>${escapeHtml(k)}:</span><strong>${escapeHtml(v)}</strong></div>`).join("")}
-                </div>
-              </div>
-            ` : ""}
-
             ${verified.length ? `
               <div>
                 <div class="dossier-section-title">Verified Tier A/B Findings (${verified.length})</div>
@@ -763,13 +802,13 @@ function renderFindingsDossier() {
               </div>
             ` : ""}
 
-            ${candidates.length ? `
+            ${visibleCandidates.length ? `
               <div>
-                <div class="dossier-section-title">Observed Signals &amp; Candidate Findings (${candidates.length})</div>
-                ${candidates.map((c) => `
+                <div class="dossier-section-title">${showLowInfoFindings ? "Candidate Findings &amp; Signals" : "Actionable Security Signals (Medium+)"} (${visibleCandidates.length})</div>
+                ${visibleCandidates.map((c) => `
                   <div class="dossier-finding-item">
                     <div class="row" style="justify-content:space-between;">
-                      <div><span class="badge badge-ORANGE">${escapeHtml(c.severity || "INFO")}</span> <strong>${escapeHtml(c.title || "")}</strong></div>
+                      <div><span class="badge ${isActionableSeverity(c.severity) ? "badge-ORANGE" : "badge-muted"}">${escapeHtml(c.severity || "INFO")}</span> <strong>${escapeHtml(c.title || "")}</strong></div>
                       <span class="badge badge-muted">${escapeHtml(c.tool || "")}</span>
                     </div>
                     ${c.evidence ? `<div class="mono" style="font-size:11px;color:var(--muted);">${escapeHtml(c.evidence)}</div>` : ""}
@@ -778,7 +817,7 @@ function renderFindingsDossier() {
               </div>
             ` : ""}
 
-            ${ports.length ? `
+            ${showLowInfoFindings && ports.length ? `
               <div>
                 <div class="dossier-section-title">Open Ports &amp; Services (${ports.length})</div>
                 <div class="port-pill-list">
@@ -787,7 +826,7 @@ function renderFindingsDossier() {
               </div>
             ` : ""}
 
-            ${endpoints.length ? `
+            ${showLowInfoFindings && endpoints.length ? `
               <div>
                 <div class="dossier-section-title">Discovered Endpoints (${endpoints.length})</div>
                 <div class="mono" style="font-size:11px;display:flex;flex-direction:column;gap:2px;">
@@ -796,31 +835,6 @@ function renderFindingsDossier() {
                 </div>
               </div>
             ` : ""}
-
-            <div>
-              <div class="dossier-section-title">Tools Used (${tools.length})</div>
-              ${tools.length ? tools.slice().reverse().map((tr, tIdx) => {
-                const argsStr = Array.isArray(tr.args) && tr.args.length ? tr.args.join(" ") : "";
-                const preId = `dos-pre-${idx}-${tIdx}`;
-                const isErr = tr.status === "ERROR";
-                return `
-                  <div class="dossier-tool-row">
-                    <div class="row" style="justify-content:space-between;">
-                      <div class="row" style="gap:6px;">
-                        <strong class="mono">${escapeHtml(tr.tool)}</strong>
-                        <span class="badge ${isErr ? "badge-RED" : "badge-GREEN"}">${escapeHtml(tr.status || "DONE")}</span>
-                        <span class="mono" style="color:var(--muted);">${Number(tr.duration_s || 0).toFixed(1)}s</span>
-                        ${tr.timestamp ? `<span class="mono" style="font-size:10px;color:var(--muted);">${escapeHtml(String(tr.timestamp).slice(11, 19))}</span>` : ""}
-                      </div>
-                      ${tr.stdout_excerpt ? `<button class="small" onclick="const el=document.getElementById('${preId}'); el.style.display=el.style.display==='none'?'block':'none';">Output</button>` : ""}
-                    </div>
-                    ${argsStr ? `<div class="mono" style="font-size:11px;color:var(--muted);">Args: ${escapeHtml(argsStr)}</div>` : ""}
-                    ${tr.summary ? `<div style="font-size:12px;">${escapeHtml(tr.summary)}</div>` : ""}
-                    ${tr.stdout_excerpt ? `<pre id="${preId}" class="dossier-tool-pre mono" style="display:none;">${escapeHtml(tr.stdout_excerpt)}</pre>` : ""}
-                  </div>
-                `;
-              }).join("") : `<div style="color:var(--muted);">Discovered passively (no active tools run against this target yet).</div>`}
-            </div>
           </div>
         `}
       </div>
@@ -1260,6 +1274,7 @@ function applyTemplate(prefix) {
 }
 
 async function setMode(mode, notifyBackend = true) {
+  const prevMode = currentMode;
   currentMode = mode;
   const am = document.getElementById("active-mode");
   if (am) am.textContent = mode;
@@ -1274,9 +1289,11 @@ async function setMode(mode, notifyBackend = true) {
     const autoCount = (data.auto_resolved_approvals || []).length;
     appendChat(
       "system",
-      `Autonomy mode switched live to ${mode}` +
+      `Autonomy mode switched live to \`${mode}\`` +
         (autoCount > 0 ? ` (auto-approved ${autoCount} pending approval(s) and resumed).` : ".")
     );
+  } else if (notifyBackend && prevMode !== mode) {
+    appendChat("system", `Chat setting updated: autonomy mode set to \`${mode}\`.`);
   }
 }
 
@@ -1410,7 +1427,7 @@ function renderTryCard(t) {
   const artFile = t.artifact_filename || (t.artifact_path ? String(t.artifact_path).split("/").pop() : "");
   const dur = t.duration_s != null ? `${Number(t.duration_s).toFixed(1)}s` : "";
 
-  // Record in persistent Activity Feed
+  // Record in persistent Activity Feed ONLY (keeps Chat clean for operator <-> LLM conversation)
   pushActivityFeedItem({
     kind: "try",
     title: `Try #${tid} — ${toolName}${dur ? ` (${dur})` : ""}`,
@@ -1422,25 +1439,6 @@ function renderTryCard(t) {
     artifact: artFile,
     dedupeKey: `try-${tid}`,
   });
-
-  const stream = document.getElementById("chat-stream");
-  const div = document.createElement("div");
-  div.className = `try-card ${cls}`;
-  div.innerHTML = `
-    <div class="row" style="justify-content:space-between;">
-      <div class="row">
-        <strong class="mono">Try #${escapeHtml(tid)} — ${escapeHtml(toolName)}</strong>
-        <span class="badge ${isErr ? "badge-RED" : isKeep ? "badge-GREEN" : "badge-ORANGE"}">${escapeHtml(t.outcome_class)}</span>
-        <span class="badge ${isKeep ? "badge-GREEN" : "badge-muted"}">${escapeHtml(t.ratchet_decision)}</span>
-        ${dur ? `<span class="mono muted-hint">${escapeHtml(dur)}</span>` : ""}
-      </div>
-      ${artFile && currentMissionId ? `<button class="small" onclick="openArtifact('${escapeHtml(artFile)}')">View Raw Log</button>` : ""}
-    </div>
-    ${t.summary_text ? `<div class="mono muted-hint">${escapeHtml(t.summary_text)}</div>` : ""}
-    <div><strong>Lesson:</strong> ${escapeHtml(t.lesson_learned || "")}</div>
-  `;
-  stream.appendChild(div);
-  scrollChatIfNearBottom();
 }
 
 async function openArtifact(filename) {
@@ -1570,25 +1568,8 @@ async function controlMission(action) {
 }
 
 function renderChatToolStart(p) {
-  const stream = document.getElementById("chat-stream");
-  const div = document.createElement("div");
-  div.className = "try-card";
-  div.id = `chat-tool-${p.step}-${p.tool}`;
+  // Route routine per-tool execution telemetry exclusively to Activity Feed (never clutter Chat)
   const argsStr = Array.isArray(p.args) ? p.args.join(" ") : "";
-  div.innerHTML = `
-    <div class="row" style="justify-content:space-between;">
-      <div class="row">
-        <strong class="mono">Step ${escapeHtml(p.step)} — ${escapeHtml(p.tool)}</strong>
-        <span class="badge badge-info">RUNNING</span>
-      </div>
-      <span class="mono muted-hint">${escapeHtml(p.target || "")}</span>
-    </div>
-    ${argsStr ? `<div class="mono muted-hint">Args: ${escapeHtml(argsStr)}</div>` : ""}
-    ${p.rationale ? `<div>${escapeHtml(p.rationale)}</div>` : ""}
-  `;
-  stream.appendChild(div);
-  scrollChatIfNearBottom();
-
   pushActivityFeedItem({
     kind: "try",
     title: `Step ${p.step} — ${p.tool} (running)`,
@@ -1601,34 +1582,14 @@ function renderChatToolStart(p) {
 }
 
 function renderChatToolResult(r) {
-  const stream = document.getElementById("chat-stream");
-  const existing = document.getElementById(`chat-tool-${r.step}-${r.tool}`);
+  // Route routine per-tool execution results exclusively to Activity Feed (never clutter Chat)
   const isErr = r.exit_code !== 0 && r.error_kind;
   const hasFindings = (r.candidate_findings || []).length > 0;
   const hasPorts = (r.discovered_ports || []).length > 0;
   const cls = isErr ? "err" : (hasFindings || hasPorts ? "keep" : "");
-  const div = existing || document.createElement("div");
-  div.className = `try-card ${cls}`;
   const portsText = hasPorts
     ? `Open ports: ${r.discovered_ports.map((p) => `${p.port}/${p.proto || "tcp"} (${p.service || "?"})`).join(", ")}`
     : "";
-  const rawId = `raw-out-${Date.now()}-${Math.floor(Math.random() * 10000)}`;
-  div.innerHTML = `
-    <div class="row" style="justify-content:space-between;">
-      <div class="row">
-        <strong class="mono">Step ${escapeHtml(r.step)} — ${escapeHtml(r.tool)}</strong>
-        <span class="badge ${isErr ? "badge-RED" : "badge-GREEN"}">${isErr ? escapeHtml(r.error_kind || "ERROR") : "DONE"}</span>
-        <span class="mono muted-hint">${Number(r.duration_s || 0).toFixed(1)}s</span>
-      </div>
-      ${r.stdout_excerpt ? `<button class="small" onclick="const el=document.getElementById('${rawId}'); el.style.display=el.style.display==='none'?'block':'none';">Toggle Output</button>` : ""}
-    </div>
-    <div class="mono muted-hint">${escapeHtml(r.summary || "")}</div>
-    ${portsText ? `<div><strong>${escapeHtml(portsText)}</strong></div>` : ""}
-    ${hasFindings ? `<div style="color:var(--orange);"><strong>Findings flagged:</strong> ${r.candidate_findings.length}</div>` : ""}
-    ${r.stdout_excerpt ? `<pre id="${rawId}" class="mono" style="display:none;margin:6px 0 0;padding:6px;background:rgba(0,0,0,0.3);border-radius:4px;max-height:240px;overflow:auto;white-space:pre-wrap;">${escapeHtml(r.stdout_excerpt)}</pre>` : ""}
-  `;
-  if (!existing) stream.appendChild(div);
-  scrollChatIfNearBottom();
 
   pushActivityFeedItem({
     kind: "try",
@@ -1782,11 +1743,14 @@ async function loadModels(refresh = false) {
 
 async function assignRoleModel(role, modelId) {
   if (!modelId) return;
-  await fetch("/api/models/assign", {
+  const resp = await fetch("/api/models/assign", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify({ role, model_id: modelId }),
   });
+  if (resp.ok) {
+    appendChat("system", `Chat setting updated: \`${role}\` model set to \`${modelId}\`.`);
+  }
   loadModels(false);
 }
 
@@ -1800,9 +1764,11 @@ async function updateContextWindow(tokensStr) {
       body: JSON.stringify({ context_window_tokens: tokens }),
     });
     if (resp.ok) {
+      const kLabel = `${Math.round(tokens / 1024)}K`;
+      appendChat("system", `Chat setting updated: context window set to \`${kLabel}\` tokens.`);
       pushActivityFeedItem({
         kind: "thought",
-        title: `Context window updated to ${Math.round(tokens / 1024)}K tokens`,
+        title: `Context window updated to ${kLabel} tokens`,
         badge: "CONFIG",
         badgeCls: "badge-info",
       });
@@ -2208,7 +2174,31 @@ function connectWS() {
       loadFindingsDossier();
     }
     if (msg.type === "resource_alert") {
-      appendChat(p.level === "RED" || p.level === "ORANGE" ? "error" : "system", `[RAM ${p.level}] ${p.message}`);
+      pushActivityFeedItem({
+        kind: "event",
+        title: `[RAM ${p.level}] ${p.message}`,
+        badge: `RAM ${p.level}`,
+        badgeCls: p.level === "RED" || p.level === "ORANGE" ? "badge-RED" : "badge-YELLOW",
+      });
+      if (p.level === "RED" || p.level === "ORANGE") {
+        appendChat("error", `[RAM ${p.level}] ${p.message}`);
+      }
+    }
+    if (msg.type === "self_reflection") {
+      const issues = Array.isArray(p.issues_detected) ? p.issues_detected : [];
+      const refTitle = `Self-Reflection (${p.reason || "periodic"})${p.is_productive === false ? " — course correction" : ""}`;
+      const refSub = p.summary || (issues.length ? issues.join("; ") : "Strategy reviewed.");
+      pushActivityFeedItem({
+        kind: "thought",
+        title: refTitle,
+        subtitle: refSub,
+        badge: p.is_productive === false ? "COURSE FIX" : "REFLECT",
+        badgeCls: p.is_productive === false ? "badge-ORANGE" : "badge-info",
+        details: [refSub, p.operator_question ? `Operator Question: ${p.operator_question}` : ""].filter(Boolean).join("\n\n"),
+      });
+      if (p.operator_question) {
+        appendChat("agent", `**Mission Self-Reflection — Input Needed:**\n\n${p.operator_question}`);
+      }
     }
     if (msg.type === "target_profiled" && p.profile) {
       const prof = p.profile;
@@ -2217,12 +2207,9 @@ function connectWS() {
       if (prof.endpoints && prof.endpoints.length) bits.push(`${prof.endpoints.length} endpoint(s)`);
       if (prof.auth_surfaces && prof.auth_surfaces.length) bits.push(`auth: ${prof.auth_surfaces.slice(0, 4).join(", ")}`);
       const summary = `Phase 0 profiling complete — ${bits.join("; ") || "baseline profile built"}. Hypotheses now target this profile.`;
-      appendChat("system", summary);
       pushActivityFeedItem({ kind: "thought", title: "Phase 0 Profiling Complete", subtitle: summary, badge: "PROFILE", badgeCls: "badge-GREEN" });
     }
     if (msg.type === "profile_updated" && p.new_discoveries && p.new_discoveries.length) {
-      const txt = `Profile enriched (iter ${p.iteration}, wave ${p.wave}): ${p.new_discoveries.join(", ")}`;
-      appendChat("system", txt);
       pushActivityFeedItem({ kind: "thought", title: `Profile Enriched (Iter ${p.iteration})`, subtitle: p.new_discoveries.join(", "), badge: "ENRICHED", badgeCls: "badge-info" });
     }
     if (msg.type === "profile_library_updated") {
@@ -2240,22 +2227,21 @@ function connectWS() {
     if (msg.type === "bounty_report_created") loadReports();
     if (msg.type === "wave_synthesized") {
       const txt = `Wave ${p.wave} synthesized: ${p.hypothesis_ids.length} new hypothesis(es) — ${p.reason}`;
-      appendChat("system", txt);
       pushActivityFeedItem({ kind: "thought", title: `Wave ${p.wave} Synthesized`, subtitle: txt, badge: "WAVE", badgeCls: "badge-info" });
     }
     if (msg.type === "constraint_added") {
-      const txt = `Negative constraint learned [${p.constraint_type}] ${p.pattern}: ${p.remediation}`;
-      appendChat("system", txt);
       pushActivityFeedItem({ kind: "thought", title: `Constraint Learned: ${p.constraint_type}`, subtitle: `${p.pattern} — ${p.remediation}`, badge: "CONSTRAINT", badgeCls: "badge-YELLOW" });
     }
     if (msg.type === "layer_pivot") {
       const why = p.streak ? `after ${p.streak} straight discards` : (p.reason || "stagnation");
-      const txt = `LAYER PIVOT: ${p.layer} marked DEAD_VECTOR ${why} — loop moves to next coverage area.`;
-      appendChat("system", txt);
       pushActivityFeedItem({ kind: "thought", title: `Layer Pivot: ${p.layer}`, subtitle: why, badge: "PIVOT", badgeCls: "badge-ORANGE" });
     }
     if (msg.type === "status_change") {
-      appendChat("system", `Mission status: ${p.status || p.from || "?"}${p.to ? " \u2192 " + p.to : ""}${p.reason ? " (" + p.reason + ")" : ""}`);
+      const stLabel = `${p.status || p.from || "?"}${p.to ? " \u2192 " + p.to : ""}${p.reason ? " (" + p.reason + ")" : ""}`;
+      pushActivityFeedItem({ kind: "event", title: `Mission status: ${stLabel}`, badge: String(p.to || p.status || "STATUS"), badgeCls: "badge-info" });
+      if (["PAUSED_LOW_RAM", "FAILED", "STOPPED"].includes(String(p.to || p.status || "").toUpperCase())) {
+        appendChat("system", `Mission status: ${stLabel}`);
+      }
     }
     if (msg.type === "coverage_update") {
       if (p.iterations) {
@@ -2283,8 +2269,8 @@ function connectWS() {
       refreshMission();
     }
     if (msg.type === "event_log" && (p.severity === "ERROR" || p.severity === "CRITICAL")) {
-      if (!String(p.event_code || "").startsWith("RAM_")) {
-        appendChat("error", `[${p.severity} ${p.event_code}] ${p.message}`);
+      if (p.severity === "CRITICAL" && !String(p.event_code || "").startsWith("RAM_")) {
+        appendChat("error", `[CRITICAL ${p.event_code}] ${p.message}`);
       }
       loadEvents();
     }
