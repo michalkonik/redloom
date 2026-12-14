@@ -247,6 +247,104 @@ function jumpChatToBottom() {
   scrollChatIfNearBottom(true);
 }
 
+// Archived chat uses its own dialog so it can be read while live chat continues.
+let sessionHistoryBusy = false;
+let sessionHistoryItems = [];
+
+async function sessionHistoryRequest(path = "", options) {
+  const response = await fetch("/api/session-history" + path, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.detail || "Could not load session history.");
+  return data;
+}
+
+function sessionDateTime(timestamp) {
+  return new Date(timestamp).toLocaleString(undefined, {
+    year: "numeric", month: "2-digit", day: "2-digit",
+    hour: "2-digit", minute: "2-digit", second: "2-digit", timeZoneName: "short",
+  });
+}
+
+async function withSessionHistoryControls(action) {
+  if (sessionHistoryBusy) return;
+  const select = document.getElementById("past-session-select");
+  const remove = document.getElementById("past-session-delete");
+  const status = document.getElementById("past-session-status");
+  const transcript = document.getElementById("past-session-transcript");
+  sessionHistoryBusy = true;
+  select.disabled = remove.disabled = true;
+  transcript.replaceChildren();
+  status.textContent = "Loading…";
+  try {
+    await action(select, status, transcript);
+  } catch (error) {
+    status.textContent = error.message;
+  } finally {
+    sessionHistoryBusy = false;
+    select.disabled = sessionHistoryItems.length === 0;
+    remove.disabled = !select.value;
+  }
+}
+
+async function refreshSessionHistory(select, status) {
+  sessionHistoryItems = [];
+  select.replaceChildren(new Option("Select a session", ""));
+  const data = await sessionHistoryRequest();
+  sessionHistoryItems = data.sessions;
+  for (const session of sessionHistoryItems) {
+    const label = session.removal_pending
+      ? `${session.mission_id} · Removal pending`
+      : `${session.bounty_id || session.mission_id} · ${sessionDateTime(session.started_at)}`;
+    select.add(new Option(label, session.mission_id));
+  }
+  status.textContent = sessionHistoryItems.length ? "Select a session to review its chat." : "No past sessions.";
+}
+
+function openSessionHistory() {
+  document.getElementById("session-history").showModal();
+  return withSessionHistoryControls(refreshSessionHistory);
+}
+
+function loadSessionTranscript() {
+  return withSessionHistoryControls(async (select, status, transcript) => {
+    if (!select.value) {
+      status.textContent = "Select a session to review its chat.";
+      return;
+    }
+    if (sessionHistoryItems.find(session => session.mission_id === select.value)?.removal_pending) {
+      status.textContent = "Removal did not finish. Choose Remove session to retry.";
+      return;
+    }
+    const session = await sessionHistoryRequest("/" + encodeURIComponent(select.value));
+    for (const message of session.chat_messages) {
+      const card = document.createElement("article");
+      card.className = "msg";
+      const meta = document.createElement("div");
+      meta.className = "msg-meta";
+      meta.textContent = `${message.role.toUpperCase()} · ${sessionDateTime(message.created_at)}`;
+      const body = document.createElement("div");
+      body.textContent = message.content;
+      card.append(meta, body);
+      transcript.append(card);
+    }
+    status.textContent = session.chat_messages.length
+      ? `${session.mission_id} · Last recorded status ${session.status}`
+      : "This session has no saved chat messages.";
+  });
+}
+
+function removePastSession() {
+  const select = document.getElementById("past-session-select");
+  if (!select.value || !window.confirm(`Permanently remove ${select.selectedOptions[0].textContent} and its local files and logs?`)) return;
+  return withSessionHistoryControls(async (select, status) => {
+    await sessionHistoryRequest("/" + encodeURIComponent(select.value), {
+      method: "DELETE", headers: { "Content-Type": "application/json" },
+    });
+    await refreshSessionHistory(select, status);
+    status.textContent = "Session and its local logs removed.";
+  });
+}
+
 function initChatScrollWatcher() {
   const stream = document.getElementById("chat-stream");
   const btn = document.getElementById("btn-jump-latest");

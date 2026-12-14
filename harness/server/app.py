@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -28,6 +29,7 @@ from harness.core.orchestrator import MissionOrchestrator
 from harness.core.profile_library import ProfileLibrary
 from harness.core.profiler import TargetProfiler
 from harness.core.resource_guard import ResourceGuard
+from harness.core.session_history import REMOVAL_PREFIX, SessionHistory
 from harness.models import OFFENSIVE_MODE_POLICY, OffensiveMode
 from harness.core.runner import ToolExecutorFn
 from harness.core.startup_diagnostics import (
@@ -37,6 +39,7 @@ from harness.core.startup_diagnostics import (
 )
 from harness.llm.router import LlamaSwapRouter, VALID_ROLES
 from harness.models import Allowlist, ApprovalStatus, AutonomyMode
+from harness.server.http_tools import local_mutation, local_request
 from harness.tools.browser_crawler import AssistedSessionBroker
 
 
@@ -270,6 +273,7 @@ class HarnessRuntime:
             console=config.logging.console,
             detail_max_chars=config.logging.debug_detail_max_chars,
         )
+        self.session_history = SessionHistory(self.missions_dir, self.event_logger)
         if config.logging.console:
             configure_console_logging(config.logging.level)
         self.router = router or LlamaSwapRouter(config.llm, event_logger=self.event_logger)
@@ -414,6 +418,7 @@ def create_app(
 
     app = FastAPI(title="RedLoom — Local Security Assessment Harness", lifespan=lifespan)
     app.state.runtime = rt
+    history_lock = asyncio.Lock()
 
     if STATIC_DIR.exists():
         app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
@@ -672,7 +677,10 @@ def create_app(
         if not rt.missions_dir.exists():
             return None
         dirs = sorted(
-            (d for d in rt.missions_dir.iterdir() if d.is_dir() and (d / "mission.db").exists()),
+            (
+                d for d in rt.missions_dir.iterdir()
+                if not d.name.startswith(REMOVAL_PREFIX) and d.is_dir() and (d / "mission.db").exists()
+            ),
             key=lambda d: d.stat().st_mtime,
             reverse=True,
         )
@@ -1214,6 +1222,38 @@ def create_app(
         }
 
     # --- Missions & Live Orchestrator Controls ---
+    @app.get("/api/session-history")
+    async def list_session_history(request: Request):
+        local_request(request)
+        async with history_lock:
+            sessions = await asyncio.to_thread(rt.session_history.list, set(rt.missions))
+        return {"sessions": sessions}
+
+    @app.get("/api/session-history/{mission_id}")
+    async def get_session_history(mission_id: str, request: Request):
+        local_request(request)
+        async with history_lock:
+            if mission_id in rt.missions:
+                raise HTTPException(409, "This session is still managed by the running harness")
+            try:
+                return await asyncio.to_thread(rt.session_history.transcript, mission_id)
+            except FileNotFoundError as exc:
+                raise HTTPException(404, "Archived session not found") from exc
+
+    @app.delete("/api/session-history/{mission_id}")
+    async def remove_session_history(mission_id: str, request: Request):
+        local_mutation(request)
+        async with history_lock:
+            if mission_id in rt.missions:
+                raise HTTPException(409, "This session is still managed by the running harness")
+            try:
+                await asyncio.to_thread(rt.session_history.remove, mission_id)
+            except FileNotFoundError as exc:
+                raise HTTPException(404, "Archived session not found") from exc
+            except (OSError, sqlite3.Error) as exc:
+                raise HTTPException(500, "Could not finish removing the archived session. Try again.") from exc
+        return {"removed": mission_id}
+
     @app.get("/api/missions")
     async def list_missions():
         items = []
@@ -1317,7 +1357,6 @@ def create_app(
     # TASK-15 routes retain mission ownership and use the runner's persistent service.
     from harness.core.http_experiments import ReplayManifest, ExperimentError, sanitized
     from harness.tools.poc_sandbox import SandboxSpec
-    from harness.server.http_tools import local_mutation
 
     @app.get("/repeater")
     async def repeater_workspace():

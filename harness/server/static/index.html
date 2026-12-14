@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>RedLoom — Local Security Assessment Harness</title>
-  <link rel="stylesheet" href="/static/styles.css?v=17" />
+  <link rel="stylesheet" href="/static/styles.css?v=18" />
 </head>
 <body>
   <header class="topbar">
@@ -19,6 +19,7 @@
       <span class="health-metric">RAM Free <strong id="ram-free">-- GB</strong></span>
       <span class="health-metric">Mode <strong id="active-mode">autonomous</strong></span>
       <a class="btn-ghost" href="/repeater">HTTP Repeater</a>
+      <button class="icon-info-btn" aria-label="About HTTP Repeater" onclick="document.getElementById('repeater-help').showModal()">i</button>
       <button class="btn-ghost" onclick="resetForNewMission()">New Mission</button>
       <button class="btn-ghost" onclick="openOnboardingModal()">Setup Wizard</button>
     </div>
@@ -48,6 +49,7 @@
               <span id="detected-target-pill" class="badge badge-info"></span>
             </span>
             <span id="no-target-hint" class="muted-hint">No active target</span>
+            <button class="small" onclick="openSessionHistory()">Past sessions</button>
           </div>
           <div class="mission-controls-right">
             <span id="session-badge-a" class="badge badge-muted session-badge" title="Account A session not captured">Account A: NONE</span>
@@ -617,6 +619,30 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=17"></script>
+  <dialog id="session-history" class="workspace-dialog" aria-labelledby="session-history-title">
+    <div class="workspace-dialog-header">
+      <h2 id="session-history-title">Past sessions</h2>
+      <form method="dialog"><button class="small">Close</button></form>
+    </div>
+    <p>Review saved chat from previous harness runs.</p>
+    <div class="row">
+      <label for="past-session-select">Session</label>
+      <select id="past-session-select" disabled onchange="loadSessionTranscript()"></select>
+      <button id="past-session-delete" class="small danger" disabled onclick="removePastSession()">Remove session</button>
+    </div>
+    <p id="past-session-status" role="status"></p>
+    <div id="past-session-transcript" class="session-transcript" role="region" aria-label="Saved chat transcript" tabindex="0"></div>
+  </dialog>
+
+  <dialog id="repeater-help" class="workspace-dialog" aria-labelledby="repeater-help-title">
+    <div class="workspace-dialog-header">
+      <h2 id="repeater-help-title">HTTP Repeater</h2>
+      <form method="dialog"><button class="small">Close</button></form>
+    </div>
+    <p>HTTP Repeater sends a previously captured HTTP request again and displays the response. Use it when debugging a request from a service you operate and you need to inspect or compare responses.</p>
+    <p>Open the workspace, choose the mission, and load its captures. Select the request, review the replay details, and use <strong>Replay once</strong> to send it.</p>
+  </dialog>
+
+  <script src="/static/app.js?v=18"></script>
 </body>
 </html>

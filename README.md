@@ -86,6 +86,28 @@ python3 -m venv .venv
 .venv/bin/harness diagnostics
 ```
 
+## Harness logs
+
+The default runtime directory is `~/.tools`, set by `paths.tools_root` in `config.yaml`. The server falls back to `.runtime/` inside the repository if the configured directory is unwritable.
+
+| Default path | What to look for |
+|---|---|
+| `~/.tools/logs/events.jsonl` | Structured events across harness runs. Use `run_id` for startup and shutdown diagnostics and `mission_id` for a specific session. |
+| `~/.tools/missions/<mission_id>/audit.jsonl` | Mission policy and audit decisions. |
+| `~/.tools/missions/<mission_id>/tries.jsonl` | Recorded tool attempts and outcomes. |
+| `~/.tools/missions/<mission_id>/proxy_capture.log` | Proxy process output, when capture was used. |
+| `~/.tools/missions/<mission_id>/artifacts/` | Per-attempt tool output, including `step*_att*_*.log` files. |
+| `~/.tools/missions/<mission_id>/mission.db` | SQLite state, including saved mission chat. |
+
+For troubleshooting, give the development agent the actual runtime path, the approximate timestamp, and the relevant `run_id` or `mission_id`. On the default configuration, these commands locate the latest harness run and filter events for a session.
+
+```bash
+jq -r 'select(.event_code == "RUN_STARTED") | [.timestamp, .run_id] | @tsv' ~/.tools/logs/events.jsonl | tail -1
+jq --arg mission 'm-01234567' 'select(.mission_id == $mission)' ~/.tools/logs/events.jsonl
+```
+
+In chat, **Past sessions** opens saved transcripts from previous harness runs. Session labels include the program ID and local start time when the program ID was recorded. Removing an archive deletes its local mission directory and its mission-tagged records from `events.jsonl`.
+
 ## Local Benchmark Lab & Verification
 
 Run the test suite and verify against isolated `127.0.0.1`-only benchmark targets:

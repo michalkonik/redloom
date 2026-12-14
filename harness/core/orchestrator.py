@@ -229,6 +229,7 @@ class MissionOrchestrator:
                 max_hours=self.max_hours or 0.0,
                 config={
                     "allowlist": allowlist.model_dump(),
+                    "bounty_id": self.bounty_id,
                     "limits": {
                         "max_hours": self.max_hours,
                         "max_iterations": self.max_iterations,
@@ -258,6 +259,10 @@ class MissionOrchestrator:
         self.command_type = str(mission_row.get("command_type") or detect_command_type(prompt))
         self.target_kind = classify_target_kind(target, self.command_type)
         self._intake_bounty_knowledge()
+        if self.bounty_id and self.bounty_id != bounty_id:
+            stored_config = json.loads(mission_row.get("config_json") or "{}")
+            if stored_config.get("bounty_id") != self.bounty_id:
+                self.store.update_mission(mission_id, config={**stored_config, "bounty_id": self.bounty_id})
 
     def _intake_bounty_knowledge(self) -> BountyBriefContext:
         """Phase 0a: Consolidate bounty brief, attached .md files, and vault rules before probing."""

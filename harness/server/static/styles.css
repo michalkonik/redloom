@@ -1704,3 +1704,33 @@ th { color: var(--muted); font-weight: 600; }
   padding: 10px 12px;
 }
 .mode-info-card p { margin: 6px 0 0 0; font-size: 12px; line-height: 1.45; color: var(--muted); }
+.workspace-dialog {
+  width: min(42rem, calc(100vw - 2rem));
+  max-height: 85vh;
+  margin: auto;
+  padding: 1.25rem;
+  color: var(--text);
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+}
+.workspace-dialog::backdrop {
+  background: rgb(0 0 0 / 65%);
+}
+.workspace-dialog-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+.session-transcript {
+  display: grid;
+  gap: 0.5rem;
+  max-height: 50vh;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#past-session-select {
+  max-width: 100%;
+}
