@@ -90,6 +90,10 @@ class ModeRequest(BaseModel):
     autonomy_mode: AutonomyMode
 
 
+class ContextWindowRequest(BaseModel):
+    context_window_tokens: int = Field(..., ge=4096, le=524288)
+
+
 class ApprovalResolutionRequest(BaseModel):
     decision: ApprovalStatus
     edited_args: list[str] | None = None
@@ -435,6 +439,7 @@ def create_app(
             "valid_roles": list(VALID_ROLES),
             "single_model_mode": rt.router.single_model_mode,
             "parallel_capacity": rt.router.get_parallel_capacity(),
+            "context_window_tokens": rt.config.llm.context_window_tokens,
             "refusal_events": rt.router.refusal_events[-10:],
         }
 
@@ -472,6 +477,25 @@ def create_app(
         )
         await rt.hub.broadcast("models_updated", {"roles": rt.router.role_assignments})
         return {"roles": rt.router.role_assignments}
+
+    @app.post("/api/models/context")
+    async def update_context_window(req: ContextWindowRequest):
+        rt.config.llm.context_window_tokens = int(req.context_window_tokens)
+        for orch in rt.missions.values():
+            if hasattr(orch, "memory") and orch.memory is not None:
+                orch.memory.context_window_tokens = int(req.context_window_tokens)
+        rt.event_logger.info(
+            EventCategory.CONFIG,
+            "LLM_CONTEXT_WINDOW_UPDATED",
+            f"Updated context window to {req.context_window_tokens} tokens",
+            component="server",
+            details={"context_window_tokens": req.context_window_tokens},
+        )
+        await rt.hub.broadcast(
+            "context_updated",
+            {"context_window_tokens": rt.config.llm.context_window_tokens},
+        )
+        return {"context_window_tokens": rt.config.llm.context_window_tokens}
 
     # --- Event Log & Startup Diagnostics ---
     @app.get("/api/events")
