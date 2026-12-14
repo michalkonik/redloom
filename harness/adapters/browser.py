@@ -195,6 +195,7 @@ class BrowserCrawlerAdapter(ToolAdapter):
             "captcha-delivery.com",
             "wdctx",
             "no-js-code",
+            "you have been blocked",  # Allegro anti-bot block page
         )
         blob = json.dumps({"scripts": scripts, "xhrs": xhrs, "a11y": a11y}, default=str).lower()
         waf_challenge = any(m in blob for m in waf_markers) or any(

@@ -64,6 +64,8 @@ class LearningRatchet:
             return OutcomeClass.AUTH_REQUIRED
         if result.error_kind == "TOOL_CRASH":
             return OutcomeClass.SYNTAX_OR_ENV_ERR
+        if result.error_kind == "TOOL_UNAVAILABLE":
+            return OutcomeClass.SYNTAX_OR_ENV_ERR
         if new_signals_count > 0:
             return OutcomeClass.SIGNAL_GAIN
         return OutcomeClass.NO_SIGNAL

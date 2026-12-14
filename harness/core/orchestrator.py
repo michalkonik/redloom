@@ -36,7 +36,7 @@ from harness.core.reflector import MissionReflector
 from harness.core.resource_guard import MemorySnapshot, ResourceGuard
 from harness.core.runner import ToolExecutorFn, ToolRunner
 from harness.core.verifiers import DeterministicVerifier, EvidenceStore
-from harness.llm.router import LlamaSwapRouter
+from harness.llm.router import LlamaSwapRouter, set_mission_context
 from harness.models import (
     Allowlist,
     ApprovalStatus,
@@ -600,6 +600,7 @@ class MissionOrchestrator:
 
     async def run(self, *, max_steps: int | None = None) -> dict[str, Any]:
         """Run the outer OODA campaign loop until completion, budget exhaustion, or stop."""
+        set_mission_context(self.mission_id)  # bind LLM decision ledger entries to this mission
         self.started_monotonic = time.monotonic()
         self.status = MissionStatus.RUNNING
         self.store.update_mission(self.mission_id, status=self.status.value)
@@ -1434,6 +1435,17 @@ class MissionOrchestrator:
             if special == "DEFERRED_RAM":
                 self.store.update_hypothesis(hid, status="PENDING")
                 await asyncio.sleep(0.05)
+                continue
+
+            if special in ("TOOL_UNAVAILABLE", "WAF_COOLDOWN"):
+                # Synthetic fast-skip: no process was spawned. Charge the hypothesis attempt
+                # (drives it toward EXHAUSTED so the planner moves on) but do NOT count a
+                # campaign iteration or register coverage for a skip that never touched the wire.
+                skip_attempts = int(hyp["attempts"]) + 1
+                self.store.update_hypothesis(
+                    hid, attempts=skip_attempts,
+                    status="EXHAUSTED" if skip_attempts >= int(hyp["max_attempts"]) else "PENDING",
+                )
                 continue
 
             # 6. DETERMINISTIC VERIFY + EVALUATE, LOG & LEARN (The Ratchet)

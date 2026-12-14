@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from urllib.parse import urljoin, urlparse
@@ -46,9 +47,12 @@ def run_probe(
     req_method = (method or "GET").strip().upper()
     if req_method not in ("GET", "HEAD", "OPTIONS", "POST"):
         req_method = "GET"
+    # Programs can mandate a signature UA (e.g. "decathlon-bug-bounty"): set REDLOOM_USER_AGENT
+    # in the harness environment and every built-in probe request carries it.
+    env_ua = os.environ.get("REDLOOM_USER_AGENT") or ""
     if stealth:
         req_headers: dict[str, str] = {
-            "User-Agent": (
+            "User-Agent": env_ua or (
                 "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
                 "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
             ),
@@ -56,7 +60,7 @@ def run_probe(
             "Accept-Language": "en-US,en;q=0.9",
         }
     else:
-        req_headers = {"User-Agent": "redloom-probe/0.1"}
+        req_headers = {"User-Agent": env_ua or "redloom-probe/0.1"}
     for raw_hdr in headers or []:
         if ":" in raw_hdr:
             k, v = raw_hdr.split(":", 1)
