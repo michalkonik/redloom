@@ -394,12 +394,15 @@ class MissionOrchestrator:
             user = str(acc.get("email") or acc.get("username") or "").strip()
             pw = str(acc.get("password") or "").strip()
             tok = str(acc.get("token") or "").strip()
+            rtok = str(acc.get("refresh_token") or acc.get("refreshToken") or "").strip()
             if user:
                 env_map[f"BH_AUTH_USER_{suf}"] = user
             if pw:
                 env_map[f"BH_AUTH_PASS_{suf}"] = pw
             if tok:
                 env_map[f"BH_AUTH_TOKEN_{suf}"] = tok
+            if rtok:
+                env_map[f"BH_AUTH_REFRESH_TOKEN_{suf}"] = rtok
             # Program-wide auth hints (same for both identities): a non-default login endpoint
             # or a Firebase Identity Toolkit web API key. tier2_auth also mines JS for the
             # key as a fallback, but an operator-supplied value is authoritative.

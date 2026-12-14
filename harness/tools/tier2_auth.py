@@ -201,8 +201,8 @@ def _request_kwargs(ident: dict | None) -> dict:
     return {"headers": headers}
 
 
-def _env_identity(prefix: str) -> dict | None:
-    token = os.environ.get(f"BH_AUTH_TOKEN_{prefix}", "").strip()
+def _env_identity(prefix: str, override_token: str = "") -> dict | None:
+    token = os.environ.get(f"BH_AUTH_TOKEN_{prefix}", "").strip() or (override_token or "").strip()
     user = os.environ.get(f"BH_AUTH_USER_{prefix}", "").strip()
     pw = os.environ.get(f"BH_AUTH_PASS_{prefix}", "").strip()
     if token:
@@ -419,6 +419,45 @@ def _try_firebase_signin(target: str, client, email: str, password: str, firebas
     return None, "firebase_signin_rejected", 1
 
 
+def _refresh_firebase_idtoken(client, refresh_token: str, firebase_key: str,
+                              deadline: float, pause_s: float) -> tuple[dict | None, str, int]:
+    """Exchange a Firebase refreshToken for a fresh idToken (securetoken.googleapis.com/v1/token).
+
+    Firebase idTokens expire after ~1h; a multi-hour autonomous run would otherwise lose its
+    session at the auth wall. An operator-forwarded refreshToken lets the tool self-heal.
+    Returns ``(identity|None, reason, requests_used)``.
+    """
+    if not firebase_key or not refresh_token:
+        return None, "no_refresh_input", 0
+    if _expired(deadline):
+        return None, "deadline", 0
+    url = "https://securetoken.googleapis.com/v1/token?key=" + firebase_key
+    try:
+        r = _bounded(client, "POST", url,
+                     headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+                     json={"grant_type": "refresh_token", "refresh_token": refresh_token})
+    except httpx.HTTPError:
+        return None, "firebase_unreachable", 1
+    time.sleep(pause_s)
+    if r.status_code in (200, 201):
+        got = _extract_credential(r)
+        if got:
+            # Keep the rotated refreshToken so later re-runs can refresh again.
+            try:
+                nb = r.json()
+                if isinstance(nb, dict):
+                    rt = nb.get("refresh_token") or nb.get("refreshToken")
+                    if isinstance(rt, str) and len(rt) >= 16:
+                        got["refresh_token"] = rt
+            except (json.JSONDecodeError, UnicodeDecodeError, AttributeError):
+                pass
+            got["obtained_via"] = "firebase:refreshToken"
+            got["auth_provider"] = "firebase"
+            return got, "", 1
+        return None, "no_credential", 1
+    return None, "firebase_refresh_rejected", 1
+
+
 def _try_auth_post(target: str, client, path: str, ident: dict, deadline: float, pause_s: float, firebase_key: str = "") -> tuple[dict | None, str, int]:
     """Attempt one auth flow for one identity at one path. Returns (identity|None, reason, requests_used)."""
     origin = _origin(target)
@@ -495,10 +534,39 @@ def mode_bootstrap(target: str, client, *, timeout_s: float, deadline: float, st
     assets: list[dict] = []
     state = _load_state(origin, state_file)
 
+    # 0) Firebase refreshToken self-heal: an operator-forwarded long-lived refreshToken mints a
+    #    live idToken here so a multi-hour run never loses its session at the ~1h idToken expiry.
+    #    This EXCHANGES a supplied credential (not network discovery), so the operator path below
+    #    still "never touches the network to discover" identities. The rotated refreshToken is
+    #    attached to the identity so it persists to the 0600 state file for the NEXT run.
+    fb_key_env = os.environ.get("BH_AUTH_FIREBASE_KEY", "").strip()
+    minted: dict[str, str] = {}
+    minted_rt: dict[str, str] = {}
+    if fb_key_env:
+        for prefix in ("A", "B"):
+            if os.environ.get(f"BH_AUTH_TOKEN_{prefix}", "").strip():
+                continue
+            rt = os.environ.get(f"BH_AUTH_REFRESH_TOKEN_{prefix}", "").strip() or str(
+                (state.get(f"identity_{prefix.lower()}") or {}).get("refresh_token", "") if isinstance(state, dict) else "")
+            if not rt:
+                continue
+            fresh, _rr, _ru = _refresh_firebase_idtoken(client, rt, fb_key_env, deadline, pause)
+            signals["requests"] = int(signals["requests"]) + int(_ru)
+            if fresh and fresh.get("token"):
+                minted[prefix] = fresh["token"]
+                if fresh.get("refresh_token"):
+                    minted_rt[prefix] = fresh["refresh_token"]
+                signals["auth_token_source"] = "firebase_refresh_token"
+
     # 1) operator-supplied credentials always win (never touch network to discover them).
-    ident_a = _env_identity("A")
-    ident_b = _env_identity("B")
+    ident_a = _env_identity("A", override_token=minted.get("A", ""))
+    ident_b = _env_identity("B", override_token=minted.get("B", ""))
+    if ident_a and minted_rt.get("A"):
+        ident_a["refresh_token"] = minted_rt["A"]
+    if ident_b and minted_rt.get("B"):
+        ident_b["refresh_token"] = minted_rt["B"]
     if ident_a:
+
         ident_a["obtained_via"] = ident_a.get("obtained_via") or "operator_env"
         # Password-kind operator creds still need one login to mint a usable token/cookie.
         login_url = os.environ.get("BH_AUTH_LOGIN_URL", "").strip()

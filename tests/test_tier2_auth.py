@@ -222,6 +222,44 @@ def test_bootstrap_operator_password_firebase_signin_succeeds(monkeypatch, tmp_p
     assert (tmp_path / "s.json").stat().st_mode & 0o777 == 0o600
 
 
+def test_bootstrap_operator_refresh_token_self_heals_session(monkeypatch, tmp_path: Path) -> None:
+    """Firebase Email-Link SPA (Into The Cryptoverse): the operator has NO password; the session
+    is an idToken that expires in ~1h. A forwarded refreshToken must be exchanged at
+    securetoken.googleapis.com so a multi-hour run keeps its session past the auth wall, and the
+    minted idToken must reach the env_credentials path WITHOUT leaking into tool output."""
+    for v in ("BH_AUTH_TOKEN_A", "BH_AUTH_TOKEN_B", "BH_AUTH_USER_A", "BH_AUTH_PASS_A",
+              "BH_AUTH_USER_B", "BH_AUTH_PASS_B", "BH_AUTH_REFRESH_TOKEN_B",
+              "BH_AUTH_LOGIN_URL", "BH_AUTH_FIREBASE_KEY"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("BH_AUTH_REFRESH_TOKEN_A", "rt-operator-refresh-0123456789abcdef")
+    monkeypatch.setenv("BH_AUTH_FIREBASE_KEY", "AIzaTest-ITC-key-0123456789")
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    st_url = "https://securetoken.googleapis.com/v1/token?key=AIzaTest-ITC-key-0123456789"
+    client = FakeClient({
+        ("POST", st_url): FakeResp(200, {
+            "access_token": "eyJhbGciOi-refreshed-idtoken-abcdef0123456789",
+            "id_token": "eyJhbGciOi-refreshed-idtoken-abcdef0123456789",
+            "refresh_token": "rt-rotated-refresh-9876543210fedcba",
+            "expires_in": "3600", "token_type": "Bearer",
+        }, st_url),
+    })
+    out = mod.mode_bootstrap(
+        ORIGIN, client, timeout_s=5, deadline=_deadline(),
+        state_file=str(tmp_path / "s.json"), allow_write=True)
+    sig = out["signals"]
+    assert sig["auth_mode"] == "env_credentials", sig
+    assert sig["identity_a"]["token_fingerprint"], sig
+    assert sig.get("auth_token_source") == "firebase_refresh_token", sig
+    urls = [u for (_m, u, _k) in client.calls]
+    assert any("securetoken.googleapis.com" in u for u in urls), urls
+    assert not any("signInWithPassword" in u or "signUp" in u for u in urls), urls
+    blob = json.dumps(out)
+    assert "rt-operator-refresh" not in blob and "eyJhbGciOi-refreshed" not in blob  # no secret leak
+    state = json.loads((tmp_path / "s.json").read_text())
+    assert state["auth_mode"] == "env_credentials"
+    assert (tmp_path / "s.json").stat().st_mode & 0o777 == 0o600
+
+
 def test_try_firebase_signin_rejects_bad_credentials(tmp_path: Path) -> None:
     """Helper unit test: a signInWithPassword rejection must not fabricate a credential and
     must never fall through to accounts:signUp."""
