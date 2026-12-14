@@ -4,23 +4,22 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>RedLoom — Local Security Assessment Harness</title>
-  <link rel="stylesheet" href="/static/styles.css?v=14" />
+  <link rel="stylesheet" href="/static/styles.css?v=16" />
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <span>RedLoom</span>
-      <span class="badge badge-info">127.0.0.1 LOCAL ONLY</span>
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-name">RedLoom</span>
+      <span class="badge badge-info">127.0.0.1 LOCAL</span>
       <span id="rg-badge" class="badge badge-GREEN">RAM: GREEN</span>
       <span id="ws-badge" class="badge badge-muted">WS: CONNECTING</span>
     </div>
     <div class="health-strip">
-      <span>Host RAM Free: <strong id="ram-free">-- GB</strong></span>
-      <span>Context RAM: <strong id="ctx-ram">0%</strong> (compacts: <strong id="compacts">0</strong>)</span>
-      <span>Mode: <strong id="active-mode">autonomous</strong></span>
-      <button onclick="resetForNewMission()">New Mission</button>
-      <button onclick="openOnboardingModal()">Setup Wizard</button>
-      <button onclick="selectTab('events')">Event Log</button>
+      <span class="health-metric">RAM Free <strong id="ram-free">-- GB</strong></span>
+      <span class="health-metric">Mode <strong id="active-mode">autonomous</strong></span>
+      <button class="btn-ghost" onclick="resetForNewMission()">New Mission</button>
+      <button class="btn-ghost" onclick="openOnboardingModal()">Setup Wizard</button>
     </div>
   </header>
 
@@ -31,43 +30,37 @@
         <strong>Startup Diagnostics Alert:</strong>
         <span id="diag-summary"></span>
       </div>
-      <button onclick="document.getElementById('diag-banner').classList.remove('visible')">Dismiss</button>
+      <button class="small" onclick="document.getElementById('diag-banner').classList.remove('visible')">Dismiss</button>
     </div>
     <div id="diag-proposals"></div>
   </section>
 
   <main class="workspace">
-    <!-- Left: Main Chat & Autonomy Workspace -->
+    <!-- Left: Mission Chat & Modern Composer -->
     <section class="chat-pane">
+      <!-- Compact Mission Header & Session Broker Strip -->
       <div class="mission-controls">
-        <div class="row" style="justify-content:space-between; flex-wrap:wrap; gap:8px;">
-          <div class="row" style="gap:6px; align-items:center;">
-            <div class="mode-slider" id="mode-slider">
-              <button data-mode="interactive" onclick="setMode('interactive')">interactive</button>
-              <button data-mode="semi-autonomous" onclick="setMode('semi-autonomous')">semi-autonomous</button>
-              <button data-mode="autonomous" class="active" onclick="setMode('autonomous')">autonomous</button>
-            </div>
-            <button id="btn-mode-info" class="icon-info-btn" title="Explain autonomy modes" onclick="openModesInfoModal()" aria-label="Explain autonomy modes">i</button>
+        <div class="mission-controls-row">
+          <div class="mission-controls-left">
             <span id="active-target-wrap" class="active-target-wrap" style="display:none;">
-              <span style="font-size:11px; color:var(--muted);">Active Target:</span>
+              <span class="field-label">Target</span>
               <span id="detected-target-pill" class="badge badge-info"></span>
             </span>
+            <span id="no-target-hint" class="muted-hint">No active target</span>
           </div>
-          <div class="row" style="gap:6px; align-items:center;">
-            <label style="font-size:11px; color:var(--muted); display:inline-flex; align-items:center; gap:4px;" title="Optional time limit in hours. Leave blank to keep testing until a bounty is earned.">
-              Max h:
-              <input id="limit-max-hours" type="number" min="0.1" step="0.5" placeholder="∞" style="width:52px; padding:2px 5px; font-size:11px;" />
-            </label>
-            <label style="font-size:11px; color:var(--muted); display:inline-flex; align-items:center; gap:4px;" title="Optional iteration limit. Leave blank to keep testing until a bounty is earned.">
-              Max iters:
-              <input id="limit-max-iters" type="number" min="1" step="10" placeholder="∞" style="width:58px; padding:2px 5px; font-size:11px;" />
-            </label>
-            <button id="btn-pause" disabled onclick="controlMission('pause')">Pause</button>
-            <button id="btn-resume" disabled onclick="controlMission('resume')">Resume</button>
-            <button id="btn-stop" class="danger" disabled onclick="controlMission('stop')">Stop</button>
+          <div class="mission-controls-right">
+            <span id="session-badge-a" class="badge badge-muted session-badge" title="Account A session not captured">Account A: NONE</span>
+            <span id="session-badge-b" class="badge badge-muted session-badge" title="Account B session not captured">Account B: NONE</span>
+            <button id="btn-toggle-sessions" class="small" onclick="toggleSessionDrawer()" title="Open Assisted Session Broker (Login Once)">Sessions &#9662;</button>
+            <span class="ctrl-divider"></span>
+            <button id="btn-pause" class="small" disabled onclick="controlMission('pause')">Pause</button>
+            <button id="btn-resume" class="small" disabled onclick="controlMission('resume')">Resume</button>
+            <button id="btn-stop" class="small danger" disabled onclick="controlMission('stop')">Stop</button>
           </div>
         </div>
-        <div class="session-broker-bar" id="session-broker-bar">
+
+        <!-- Collapsible Assisted Session Broker Drawer -->
+        <div class="session-broker-bar" id="session-broker-bar" style="display:none;">
           <div class="row" style="gap:6px; align-items:center; flex-wrap:wrap;">
             <span class="session-broker-label">Assisted Session Broker:</span>
             <select id="session-account-select" class="session-select" title="Select Account A or Account B slot">
@@ -78,10 +71,7 @@
             <button id="btn-capture-session" class="small primary" disabled onclick="captureAssistedSession()" title="Capture Playwright storage_state (cookies + localStorage + sessionStorage) and Authorization headers into the 0600 Session Vault">Capture Session</button>
             <button id="btn-cancel-login" class="small" style="display:none;" onclick="cancelAssistedLogin()">Cancel</button>
           </div>
-          <div class="row" style="gap:6px; align-items:center; flex-wrap:wrap;">
-            <span id="session-badge-a" class="badge badge-muted session-badge" title="Account A session not captured">Account A: NONE</span>
-            <span id="session-badge-b" class="badge badge-muted session-badge" title="Account B session not captured">Account B: NONE</span>
-          </div>
+          <span class="muted-hint">Captured credentials are saved to 0600 Session Vault.</span>
         </div>
       </div>
 
@@ -97,125 +87,235 @@
           <span id="activity-step">Step 0</span>
           <span id="activity-phase-timer">Phase: 00:00</span>
           <span id="activity-mission-timer">Total: 00:00</span>
+          <button id="btn-toggle-ticker" class="small btn-ghost" onclick="toggleThoughtTicker()" title="Show/hide persistent recent activity ticker">History &#9662;</button>
         </div>
       </div>
 
+      <!-- Persistent Recent Thought / Status Ticker (prevents 1-second disappearing text) -->
+      <div id="thought-ticker" class="thought-ticker" style="display:none;">
+        <div class="thought-ticker-head">
+          <span>Recent Agent Thoughts &amp; Transitions (persisted in Activity tab)</span>
+          <div class="row" style="gap:6px;">
+            <button id="btn-freeze-chat" class="small" onclick="toggleChatAutoScroll()">Auto-scroll: ON</button>
+            <button class="small" onclick="selectTab('activity')">Open Full Feed &rarr;</button>
+          </div>
+        </div>
+        <div id="thought-ticker-list" class="thought-ticker-list">
+          <div class="ticker-empty">No live transitions recorded yet.</div>
+        </div>
+      </div>
+
+      <!-- Main Chat Stream -->
       <div id="chat-stream-wrap" class="chat-stream-wrap">
         <div id="chat-stream" class="chat-stream">
-          <div class="msg system"><div class="msg-meta"><span>SYSTEM</span></div><div>Ask anything about this host, installed tools, configuration, local network, or limitations — or describe a target directly in chat to start an assessment. The session target will be highlighted automatically.</div></div>
+          <div class="msg system">
+            <div class="msg-meta"><span>SYSTEM</span></div>
+            <div class="chat-md md-body"><p>Ask anything about this host, installed tools, configuration, or local network — or describe a target or bounty program below to start an assessment.</p></div>
+          </div>
         </div>
         <button id="btn-jump-latest" class="jump-latest" onclick="jumpChatToBottom()">&darr; Jump to latest</button>
       </div>
 
-      <div id="chat-attachments-bar" class="chat-attachments-bar"></div>
-      <div class="chat-input-wrap">
+      <!-- Modern Chat Composer (Settings below the text input stripe) -->
+      <div class="chat-composer-outer">
         <div id="slash-menu" class="slash-menu" role="listbox" aria-label="Available skills"></div>
-        <div class="chat-input-bar">
-          <input type="file" id="chat-file-input" multiple accept=".md,.txt,.json,.yaml,.yml,.csv,.log,.xml,.conf,.ini,.py,.sh" style="display:none;" onchange="handleChatFilesSelected(this)" />
-          <button id="btn-attach-file" title="Attach instruction or target context file (.md, .txt, .json, .yaml)" onclick="document.getElementById('chat-file-input').click()">Attach File</button>
-          <input id="prompt-input" style="flex:1;" autocomplete="off" placeholder="Type / for skills, attach a bounty .md file, or describe your target and goal..." oninput="handlePromptInput()" onkeydown="handlePromptKeydown(event)" />
-          <button id="btn-send" class="primary" onclick="sendPromptOrSteer()">Send</button>
+        <div class="chat-composer" id="chat-composer">
+          <div id="chat-attachments-bar" class="chat-attachments-bar"></div>
+          <div class="composer-input-row">
+            <textarea
+              id="prompt-input"
+              rows="2"
+              autocomplete="off"
+              placeholder="Type / for skills, attach a bounty .md file, or describe your target and goal... (Enter to send, Shift+Enter for newline)"
+              oninput="handlePromptInput(); autoResizePrompt(this);"
+              onkeydown="handlePromptKeydown(event)"
+            ></textarea>
+          </div>
+
+          <!-- Settings Stripe directly below text input -->
+          <div class="composer-settings-bar">
+            <div class="composer-settings-left">
+              <input type="file" id="chat-file-input" multiple accept=".md,.txt,.json,.yaml,.yml,.csv,.log,.xml,.conf,.ini,.py,.sh" style="display:none;" onchange="handleChatFilesSelected(this)" />
+              <button id="btn-attach-file" class="composer-pill-btn" title="Attach instruction or target context file (.md, .txt, .json, .yaml)" onclick="document.getElementById('chat-file-input').click()">&#128206; Attach</button>
+
+              <!-- Model Selector -->
+              <div class="composer-control-group" title="Primary orchestrator LLM model (llama-swap)">
+                <select id="composer-model-select" class="composer-select" onchange="assignRoleModel('orchestrator', this.value)" aria-label="Primary LLM model">
+                  <option value="">Loading models...</option>
+                </select>
+                <button id="btn-models-modal" class="composer-icon-btn" title="Configure all LLM roles & parallel capacity" onclick="openModelsModal()">&#9881;</button>
+              </div>
+
+              <!-- Context Window Selector + Live Usage -->
+              <div class="composer-control-group" title="LLM Context Window & current utilization">
+                <span class="composer-mini-label">Ctx</span>
+                <select id="composer-context-select" class="composer-select composer-select-sm" onchange="updateContextWindow(this.value)" aria-label="Context window size">
+                  <option value="16384">16K</option>
+                  <option value="32768">32K</option>
+                  <option value="65536" selected>64K</option>
+                  <option value="131072">128K</option>
+                  <option value="262144">256K</option>
+                </select>
+                <span class="ctx-meter" title="Context window usage (compactions)">
+                  <span class="ctx-bar"><span id="ctx-bar-fill" class="ctx-bar-fill" style="width:0%;"></span></span>
+                  <strong id="ctx-ram">0%</strong>
+                  <span class="ctx-compacts">(c:<strong id="compacts">0</strong>)</span>
+                </span>
+              </div>
+
+              <!-- Autonomy Mode -->
+              <div class="composer-control-group">
+                <div class="mode-slider" id="mode-slider">
+                  <button data-mode="interactive" onclick="setMode('interactive')" title="Approve every tool action">interactive</button>
+                  <button data-mode="semi-autonomous" onclick="setMode('semi-autonomous')" title="Auto recon, approve exploits">semi</button>
+                  <button data-mode="autonomous" class="active" onclick="setMode('autonomous')" title="Full end-to-end autonomy">auto</button>
+                </div>
+                <button id="btn-mode-info" class="icon-info-btn" title="Explain autonomy modes" onclick="openModesInfoModal()" aria-label="Explain autonomy modes">i</button>
+              </div>
+
+              <!-- Optional Limits -->
+              <div class="composer-control-group composer-limits-group" title="Optional mission limits. Leave blank to keep testing until a bounty is earned.">
+                <label class="composer-limit-field">
+                  <span>Max h</span>
+                  <input id="limit-max-hours" type="number" min="0.1" step="0.5" placeholder="&infin;" />
+                </label>
+                <label class="composer-limit-field">
+                  <span>Iters</span>
+                  <input id="limit-max-iters" type="number" min="1" step="10" placeholder="&infin;" />
+                </label>
+              </div>
+            </div>
+
+            <div class="composer-settings-right">
+              <button id="btn-send" class="primary composer-send-btn" onclick="sendPromptOrSteer()">Send</button>
+            </div>
+          </div>
         </div>
       </div>
     </section>
 
     <div id="workspace-resizer" class="workspace-resizer" title="Drag to resize panes"></div>
 
-    <!-- Right: Live Side Panels -->
+    <!-- Right: Consolidated 4-Tab Mission Intelligence Pane -->
     <aside class="side-pane">
-      <div class="tabs">
-        <button class="active" data-tab="architecture" onclick="selectTab('architecture')">Live Architecture <span id="cnt-arch-active" class="tab-count">0</span></button>
-        <button data-tab="attacks" onclick="selectTab('attacks')">Attack Types <span id="cnt-attacks-active" class="tab-count">0</span></button>
-        <button data-tab="models" onclick="selectTab('models')">Models</button>
-        <button data-tab="hypotheses" onclick="selectTab('hypotheses')">Hypotheses <span id="cnt-hypotheses" class="tab-count">0</span></button>
-        <button data-tab="tries" onclick="selectTab('tries')">Try Ledger <span id="cnt-tries" class="tab-count">0</span></button>
+      <nav class="tabs" aria-label="Mission intelligence views">
+        <button class="active" data-tab="overview" onclick="selectTab('overview')">Overview</button>
         <button data-tab="findings" onclick="selectTab('findings')">Findings <span id="cnt-findings" class="tab-count">0</span></button>
-        <button data-tab="profiles" onclick="selectTab('profiles')">Profiled Applications <span id="cnt-profiles" class="tab-count">0</span></button>
-        <button data-tab="events" onclick="selectTab('events')">Event Log <span id="cnt-events" class="tab-count">0</span></button>
-      </div>
-      <div class="tab-content">
-        <div id="tab-architecture" class="tab-panel active">
-          <div class="row" style="justify-content:space-between; margin-bottom:10px; flex-wrap:wrap; gap:6px;">
-            <strong>Live Tools &amp; Complex AI Sub-Harnesses</strong>
-            <div class="row" style="gap:6px; align-items:center;">
-              <span class="legend-chip status-RUNNING">ACTIVE</span>
-              <span class="legend-chip status-PLANNED">PLANNED</span>
-              <span class="legend-chip status-COMPLETED">DONE</span>
-              <span class="legend-chip status-BROKEN">BROKEN</span>
-              <span class="legend-chip badge-harness">AI HARNESS</span>
-              <button class="small" onclick="loadArchitecture(true)">Refresh</button>
-            </div>
-          </div>
-          <div id="arch-core-diagram" class="arch-core"></div>
-          <div id="arch-tools-diagram" class="arch-tools"></div>
-          <div class="arch-plan-section">
-            <div class="row" style="justify-content:space-between; margin-bottom:8px;">
-              <strong>Chronological Action Plan <span style="font-weight:400; color:var(--muted);">(adapts dynamically)</span></strong>
-              <span id="arch-plan-target" class="badge badge-muted">No active target</span>
-            </div>
-            <div id="arch-plan-timeline" class="plan-timeline">
-              <div class="msg system">No active plan yet. Ask the agent to discover your LAN or investigate a target in chat.</div>
-            </div>
-          </div>
-        </div>
+        <button data-tab="activity" onclick="selectTab('activity')">Activity <span id="cnt-activity" class="tab-count">0</span></button>
+        <button data-tab="workspace" onclick="selectTab('workspace')">Workspace <span id="cnt-arch-active" class="tab-count">0</span></button>
+      </nav>
 
-        <div id="tab-attacks" class="tab-panel">
-          <div class="dossier-toolbar" style="margin-bottom:10px;">
-            <div class="row" style="justify-content:space-between; width:100%; flex-wrap:wrap; gap:6px;">
-              <strong>Executable Attack &amp; Assessment Types</strong>
-              <div class="row" style="gap:6px; align-items:center;">
-                <span class="legend-chip status-RUNNING">EXECUTING NOW</span>
-                <span class="legend-chip status-PLANNED">PLANNED</span>
-                <span class="legend-chip status-COMPLETED">TESTED</span>
-                <button class="small" onclick="loadArchitecture()">Refresh</button>
+      <div class="tab-content">
+        <!-- TAB 1: UNIFIED MISSION OVERVIEW (NodeZero + Pentera inspired) -->
+        <div id="tab-overview" class="tab-panel active">
+          <!-- 4-Card KPI Strip -->
+          <div class="kpi-grid">
+            <div class="kpi-card kpi-findings" onclick="selectTab('findings')">
+              <div class="kpi-label">Findings</div>
+              <div class="kpi-value-row">
+                <span id="kpi-verified" class="kpi-value kpi-accent-red">0</span>
+                <span class="kpi-sub">verified &middot; <strong id="kpi-signals">0</strong> signals</span>
+              </div>
+              <div class="sev-strip" id="overview-sev-strip">
+                <span class="sev-pill sev-crit" title="Critical">C <strong id="sev-c">0</strong></span>
+                <span class="sev-pill sev-high" title="High">H <strong id="sev-h">0</strong></span>
+                <span class="sev-pill sev-med" title="Medium">M <strong id="sev-m">0</strong></span>
+                <span class="sev-pill sev-low" title="Low">L <strong id="sev-l">0</strong></span>
               </div>
             </div>
-            <input id="attacks-filter" placeholder="Filter by attack type, suitable target (Web, API, LAN, WiFi...), tool, or AI harness..." oninput="renderAttackTypes()" style="width:100%; padding:5px 8px; font-size:12px;" />
+
+            <div class="kpi-card" onclick="selectTab('activity')">
+              <div class="kpi-label">Execution</div>
+              <div class="kpi-value-row">
+                <span id="kpi-tries" class="kpi-value">0</span>
+                <span class="kpi-sub">tries (<strong id="kpi-keep">0</strong> keep)</span>
+              </div>
+              <div class="kpi-foot mono" id="kpi-active-tool">Idle</div>
+            </div>
+
+            <div class="kpi-card" onclick="selectTab('findings')">
+              <div class="kpi-label">Attack Surface</div>
+              <div class="kpi-value-row">
+                <span id="kpi-targets" class="kpi-value kpi-accent-cyan">0</span>
+                <span class="kpi-sub">targets</span>
+              </div>
+              <div class="kpi-foot mono"><strong id="kpi-ports">0</strong> ports &middot; <strong id="kpi-endpoints">0</strong> endpoints</div>
+            </div>
+
+            <div class="kpi-card">
+              <div class="kpi-label">Strategy &amp; Hypotheses</div>
+              <div class="kpi-value-row">
+                <span id="kpi-hyps-active" class="kpi-value kpi-accent-green">0</span>
+                <span class="kpi-sub">active / <strong id="kpi-hyps-total">0</strong> total</span>
+              </div>
+              <div class="kpi-foot mono"><strong id="kpi-hyps-proven">0</strong> proven &middot; <strong id="kpi-attacks-tested">0</strong> attack types</div>
+            </div>
           </div>
-          <div id="attacks-catalog-list" class="attacks-list">Loading attack types catalog...</div>
+
+          <!-- Inline Pending Approvals (Pentera-inspired) -->
+          <div id="overview-approvals-wrap" class="overview-card overview-approvals" style="display:none;">
+            <div class="overview-card-head">
+              <strong>Pending Approvals</strong>
+              <span id="overview-approvals-cnt" class="badge badge-YELLOW">0</span>
+            </div>
+            <div id="overview-approvals-list" class="overview-stack"></div>
+          </div>
+
+          <!-- Unified Strategy: Active Hypotheses + Live Action Plan -->
+          <div class="overview-card">
+            <div class="overview-card-head">
+              <div class="row" style="gap:8px; align-items:center;">
+                <strong>Strategy &amp; Live Plan</strong>
+                <span id="arch-plan-target" class="badge badge-muted">No active target</span>
+              </div>
+              <div class="sub-switch" id="strategy-sub-switch">
+                <button class="active" data-sub="both" onclick="setStrategySubView('both')">Unified</button>
+                <button data-sub="plan" onclick="setStrategySubView('plan')">Plan</button>
+                <button data-sub="hypotheses" onclick="setStrategySubView('hypotheses')">Hypotheses <span id="cnt-hypotheses" class="tab-count">0</span></button>
+              </div>
+            </div>
+
+            <div id="strategy-hypotheses-section" class="strategy-subsection">
+              <div class="subsection-label">Active &amp; Queued Hypotheses</div>
+              <div id="overview-hypotheses-list" class="hyp-card-list">
+                <div class="empty-hint">No hypotheses queued yet. Start a mission to see the agent's testing strategy.</div>
+              </div>
+              <!-- Kept for compatibility if queried directly -->
+              <table class="fixed-table" style="display:none;"><tbody id="hypotheses-body"></tbody></table>
+            </div>
+
+            <div id="strategy-plan-section" class="strategy-subsection">
+              <div class="subsection-label">Chronological Action Plan</div>
+              <div id="arch-plan-timeline" class="plan-timeline">
+                <div class="empty-hint">No active plan yet. Ask the agent to discover your LAN or investigate a target in chat.</div>
+              </div>
+            </div>
+          </div>
+
+          <!-- Attack Coverage Bars (NodeZero-inspired) -->
+          <div class="overview-card">
+            <div class="overview-card-head">
+              <strong>Assessment Coverage by Category</strong>
+              <button class="small btn-ghost" onclick="openWorkspaceSub('attacks')">Full Catalog &rarr;</button>
+            </div>
+            <div id="overview-coverage-bars" class="coverage-bars">
+              <div class="empty-hint">Coverage telemetry populates automatically as attack categories are planned and executed.</div>
+            </div>
+          </div>
+
+          <!-- Recent Findings Preview -->
+          <div class="overview-card">
+            <div class="overview-card-head">
+              <strong>Top Findings &amp; Signals</strong>
+              <button class="small btn-ghost" onclick="selectTab('findings')">Open Findings Dossier &rarr;</button>
+            </div>
+            <div id="overview-findings-preview" class="overview-stack">
+              <div class="empty-hint">No verified findings or signals yet.</div>
+            </div>
+          </div>
         </div>
 
-        <div id="tab-models" class="tab-panel">
-          <div class="row" style="justify-content:space-between; margin-bottom:10px;">
-            <strong>Per-Role llama-swap Assignment</strong>
-            <button onclick="loadModels(true)">Refresh /v1/models</button>
-          </div>
-          <div id="model-roles-list"></div>
-        </div>
-
-        <div id="tab-hypotheses" class="tab-panel">
-          <div class="table-wrap">
-            <table class="fixed-table">
-              <colgroup>
-                <col style="width:42px;" />
-                <col style="width:110px;" />
-                <col style="width:58px;" />
-                <col style="width:48px;" />
-                <col />
-              </colgroup>
-              <thead><tr><th>#</th><th>Status</th><th>Tries</th><th>Prio</th><th>Hypothesis</th></tr></thead>
-              <tbody id="hypotheses-body"></tbody>
-            </table>
-          </div>
-        </div>
-
-        <div id="tab-tries" class="tab-panel">
-          <div class="table-wrap">
-            <table class="fixed-table">
-              <colgroup>
-                <col style="width:42px;" />
-                <col style="width:92px;" />
-                <col style="width:120px;" />
-                <col style="width:54px;" />
-                <col style="width:78px;" />
-                <col />
-              </colgroup>
-              <thead><tr><th>#</th><th>Tool</th><th>Outcome</th><th>Dur</th><th>Ratchet</th><th>Lesson</th></tr></thead>
-              <tbody id="tries-body"></tbody>
-            </table>
-          </div>
-        </div>
-
+        <!-- TAB 2: FINDINGS DOSSIER & SUBMISSION REPORTS -->
         <div id="tab-findings" class="tab-panel">
           <div class="dossier-toolbar">
             <div class="dossier-stats" id="dossier-stats">
@@ -225,116 +325,196 @@
               <span class="stat-chip">Tools Run: <strong id="stat-tools">0</strong></span>
             </div>
             <div class="row" style="gap:6px;">
-              <input id="findings-filter" placeholder="Filter target, port, tool..." oninput="renderFindingsDossier()" style="flex:1; min-width:140px; padding:4px 8px; font-size:12px;" />
+              <input id="findings-filter" placeholder="Filter target, port, tool, CVE..." oninput="renderFindingsDossier()" style="flex:1; min-width:140px;" />
               <button class="small" onclick="loadFindingsDossier()">Refresh</button>
               <button class="small" onclick="exportFindingsMarkdown()">Export MD</button>
               <button class="small danger" onclick="clearFindingsDossier()">Clear</button>
             </div>
           </div>
           <div id="findings-list" class="dossier-list">No targets or findings documented yet. Run a LAN discovery, target investigation, or mission to populate this dossier incrementally.</div>
-        </div>
 
-        <div id="tab-profiles" class="tab-panel">
-          <div class="dossier-toolbar">
-            <div class="row" style="justify-content:space-between; width:100%;">
-              <span id="profiles-repo-status" class="mono" style="font-size:11px; color:var(--muted);">Private profiles repo: checking...</span>
-              <div class="row" style="gap:6px;">
-                <button class="small" onclick="loadProfiles()">Refresh</button>
-                <button class="small" onclick="syncProfilesRepo()">Sync GitHub</button>
-              </div>
-            </div>
-            <input id="profiles-filter" placeholder="Filter profiled applications by target, stack, tool..." oninput="renderProfilesList()" style="width:100%; padding:5px 8px; font-size:12px;" />
-          </div>
-          <div id="profiles-list" class="profiles-list">No profiled applications yet. Trigger a pen-test to create a permanent target profile.</div>
-          <div id="bounties-section" style="margin-top:14px;">
-            <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-              <strong style="font-size:12px;">Bug Bounty Program Briefs (<span id="cnt-bounties">0</span>)</strong>
-              <button class="small" onclick="applyTemplate('/create-bounty-document ')">+ Create Bounty Doc</button>
-            </div>
-            <div id="bounties-list" class="profiles-list">No bounty program briefs yet. Run <code>/create-bounty-document &lt;url&gt;</code> in chat.</div>
-          </div>
-          <div id="reports-section" style="margin-top:14px;">
-            <div class="row" style="justify-content:space-between; margin-bottom:6px;">
-              <strong style="font-size:12px;">Qualifying Finding Reports for Submission (<span id="cnt-reports">0</span>)</strong>
+          <div id="reports-section" class="overview-card" style="margin-top:14px;">
+            <div class="overview-card-head">
+              <strong>Qualifying Finding Reports for Submission (<span id="cnt-reports">0</span>)</strong>
               <button class="small" onclick="loadReports()">Refresh</button>
             </div>
             <div id="reports-list" class="profiles-list">No qualifying finding reports yet. Verified findings that qualify for a bounty reward are automatically drafted here.</div>
           </div>
-          <div id="profile-detail-view" class="profile-detail" style="display:none;">
-            <div class="row" style="justify-content:space-between; margin-bottom:8px; flex-wrap:wrap; gap:6px;">
-              <div>
-                <strong id="profile-detail-title" class="mono"></strong>
-                <div id="profile-detail-meta" class="mono" style="font-size:11px; color:var(--muted);"></div>
-              </div>
-              <div class="row" style="gap:6px;">
-                <button class="small primary" id="btn-retest-profile" onclick="toggleRetestPanel()">Run New Pen-Test</button>
-                <button class="small" onclick="copyActiveProfileMd()">Copy .md</button>
-                <button class="small" onclick="downloadActiveProfileMd()">Download .md</button>
-                <button class="small" onclick="closeProfileDetail()">Back to List</button>
-              </div>
-            </div>
-            <div id="retest-panel" class="retest-box" style="display:none;">
-              <strong style="font-size:12px;">Trigger New Pen-Test on Profiled Target</strong>
-              <textarea id="retest-additional-info" rows="3" placeholder="Optional: provide additional context, credentials/roles, scope hints, or specific areas to focus on..."></textarea>
-              <div class="row" style="gap:8px; flex-wrap:wrap;">
-                <label style="font-size:11px; color:var(--muted);">Autonomy:
-                  <select id="retest-autonomy-mode">
-                    <option value="interactive">interactive</option>
-                    <option value="semi-autonomous">semi-autonomous</option>
-                    <option value="autonomous" selected>autonomous</option>
-                  </select>
-                </label>
-                <label style="font-size:11px; color:var(--muted);" title="Optional time limit in hours. Leave blank to keep testing until a bounty is earned.">Max h:
-                  <input id="retest-max-hours" type="number" min="0.1" step="0.5" placeholder="∞" style="width:54px; padding:2px 5px; font-size:11px;" />
-                </label>
-                <label style="font-size:11px; color:var(--muted);" title="Optional iteration limit. Leave blank to keep testing until a bounty is earned.">Max iters:
-                  <input id="retest-max-iters" type="number" min="1" step="10" placeholder="∞" style="width:60px; padding:2px 5px; font-size:11px;" />
-                </label>
-                <input type="file" id="retest-file-input" multiple accept=".md,.txt,.json,.yaml,.yml,.csv,.log" style="display:none;" onchange="handleRetestFilesSelected(this)" />
-                <button class="small" onclick="document.getElementById('retest-file-input').click()">Attach Instructions File</button>
-                <span id="retest-files-label" class="mono" style="font-size:11px; color:var(--muted);"></span>
-                <span style="flex:1;"></span>
-                <button class="small" onclick="toggleRetestPanel(false)">Cancel</button>
-                <button class="small primary" onclick="launchProfileRetest()">Launch Pen-Test</button>
-              </div>
-            </div>
-            <div id="profile-md-render" class="md-body"></div>
-          </div>
         </div>
 
-        <div id="tab-events" class="tab-panel">
-          <div class="row" style="margin-bottom:8px;">
-            <select id="event-sev-filter" onchange="loadEvents()">
-              <option value="">All Severities</option>
-              <option value="WARNING">WARNING+</option>
-              <option value="ERROR">ERROR+</option>
-              <option value="CRITICAL">CRITICAL only</option>
-            </select>
-            <button onclick="loadEvents()">Refresh</button>
+        <!-- TAB 3: UNIFIED LIVE ACTIVITY FEED (Tries + Agent Thoughts + Events — never vanishes) -->
+        <div id="tab-activity" class="tab-panel">
+          <div class="dossier-toolbar">
+            <div class="row" style="justify-content:space-between; width:100%; gap:6px;">
+              <div class="sub-switch" id="activity-filter-tabs">
+                <button class="active" data-filter="all" onclick="setActivityFilter('all')">All</button>
+                <button data-filter="tries" onclick="setActivityFilter('tries')">Tries <span id="cnt-tries" class="tab-count">0</span></button>
+                <button data-filter="thoughts" onclick="setActivityFilter('thoughts')">Thoughts</button>
+                <button data-filter="events" onclick="setActivityFilter('events')">Events <span id="cnt-events" class="tab-count">0</span></button>
+              </div>
+              <div class="row" style="gap:6px;">
+                <button id="btn-pause-feed" class="small" onclick="toggleFeedPause()" title="Pause live updates while reading">Pause Feed</button>
+                <button class="small" onclick="loadEvents(); refreshMission();">Refresh</button>
+              </div>
+            </div>
+            <div class="row" style="gap:6px; width:100%;">
+              <input id="activity-search" placeholder="Search tool, lesson, thought, event code..." oninput="renderActivityFeed()" style="flex:1; min-width:140px;" />
+              <select id="event-sev-filter" onchange="loadEvents()" style="min-width:120px;">
+                <option value="">All Severities</option>
+                <option value="WARNING">WARNING+</option>
+                <option value="ERROR">ERROR+</option>
+                <option value="CRITICAL">CRITICAL only</option>
+              </select>
+            </div>
           </div>
-          <div class="table-wrap">
-            <table class="fixed-table">
-              <colgroup>
-                <col style="width:68px;" />
-                <col style="width:82px;" />
-                <col style="width:155px;" />
-                <col />
-              </colgroup>
-              <thead><tr><th>Time</th><th>Sev</th><th>Code</th><th>Message</th></tr></thead>
-              <tbody id="events-body"></tbody>
-            </table>
+
+          <div id="activity-paused-banner" class="paused-feed-banner" style="display:none;">
+            <span>Feed paused while reading (<strong id="paused-new-count">0</strong> new updates buffered)</span>
+            <button class="small primary" onclick="toggleFeedPause(false)">Resume &amp; Show New</button>
+          </div>
+
+          <div id="activity-feed-list" class="activity-feed-list">
+            <div class="empty-hint">No execution activity yet. Agent thoughts, tool runs, tries, and system events will persist here so nothing disappears before you can read it.</div>
+          </div>
+
+          <!-- Hidden legacy table bodies for backward compatibility -->
+          <table style="display:none;"><tbody id="tries-body"></tbody></table>
+          <table style="display:none;"><tbody id="events-body"></tbody></table>
+        </div>
+
+        <!-- TAB 4: WORKSPACE (Tools & Architecture, Attack Catalog, Profiles & Bounties) -->
+        <div id="tab-workspace" class="tab-panel">
+          <div class="workspace-subbar">
+            <div class="sub-switch" id="workspace-sub-switch">
+              <button class="active" data-sub="tools" onclick="setWorkspaceSubView('tools')">Tools &amp; Architecture</button>
+              <button data-sub="attacks" onclick="setWorkspaceSubView('attacks')">Attack Types <span id="cnt-attacks-active" class="tab-count">0</span></button>
+              <button data-sub="vault" onclick="setWorkspaceSubView('vault')">Profiles &amp; Bounties <span id="cnt-profiles" class="tab-count">0</span></button>
+            </div>
+          </div>
+
+          <!-- Sub-view A: Live Architecture & Tools -->
+          <div id="ws-sub-tools" class="ws-subpanel active">
+            <div class="row" style="justify-content:space-between; margin-bottom:10px; gap:6px;">
+              <strong>Live Tools &amp; Complex AI Sub-Harnesses</strong>
+              <div class="row" style="gap:5px; align-items:center;">
+                <span class="legend-chip status-RUNNING">ACTIVE</span>
+                <span class="legend-chip status-PLANNED">PLANNED</span>
+                <span class="legend-chip status-COMPLETED">DONE</span>
+                <span class="legend-chip status-BROKEN">BROKEN</span>
+                <span class="legend-chip badge-harness">AI HARNESS</span>
+                <button class="small" onclick="loadArchitecture(true)">Refresh</button>
+              </div>
+            </div>
+            <div id="arch-core-diagram" class="arch-core"></div>
+            <div id="arch-tools-diagram" class="arch-tools"></div>
+          </div>
+
+          <!-- Sub-view B: Attack Types Catalog -->
+          <div id="ws-sub-attacks" class="ws-subpanel">
+            <div class="dossier-toolbar" style="margin-bottom:10px;">
+              <div class="row" style="justify-content:space-between; width:100%; gap:6px;">
+                <strong>Executable Attack &amp; Assessment Types</strong>
+                <div class="row" style="gap:5px; align-items:center;">
+                  <span class="legend-chip status-RUNNING">EXECUTING</span>
+                  <span class="legend-chip status-PLANNED">PLANNED</span>
+                  <span class="legend-chip status-COMPLETED">TESTED</span>
+                  <button class="small" onclick="loadArchitecture()">Refresh</button>
+                </div>
+              </div>
+              <input id="attacks-filter" placeholder="Filter by attack type, suitable target (Web, API, LAN...), tool, or AI harness..." oninput="renderAttackTypes()" style="width:100%;" />
+            </div>
+            <div id="attacks-catalog-list" class="attacks-list">Loading attack types catalog...</div>
+          </div>
+
+          <!-- Sub-view C: Vault (Profiled Applications & Bounty Briefs) -->
+          <div id="ws-sub-vault" class="ws-subpanel">
+            <div class="dossier-toolbar">
+              <div class="row" style="justify-content:space-between; width:100%; gap:6px;">
+                <span id="profiles-repo-status" class="mono" style="font-size:11px; color:var(--muted);">Private profiles repo: checking...</span>
+                <div class="row" style="gap:6px;">
+                  <button class="small" onclick="loadProfiles(); loadBounties();">Refresh</button>
+                  <button class="small" onclick="syncProfilesRepo()">Sync GitHub</button>
+                </div>
+              </div>
+              <input id="profiles-filter" placeholder="Filter profiled applications or bounty programs..." oninput="renderProfilesList(); renderBountiesList();" style="width:100%;" />
+            </div>
+
+            <div id="profiles-list" class="profiles-list">No profiled applications yet. Trigger a pen-test to create a permanent target profile.</div>
+
+            <div id="bounties-section" style="margin-top:14px;">
+              <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+                <strong style="font-size:12px;">Bug Bounty Program Briefs (<span id="cnt-bounties">0</span>)</strong>
+                <button class="small" onclick="applyTemplate('/create-bounty-document ')">+ Create Bounty Doc</button>
+              </div>
+              <div id="bounties-list" class="profiles-list">No bounty program briefs yet. Run <code>/create-bounty-document &lt;url&gt;</code> in chat.</div>
+            </div>
+
+            <div id="profile-detail-view" class="profile-detail" style="display:none;">
+              <div class="row" style="justify-content:space-between; margin-bottom:8px; gap:6px;">
+                <div style="min-width:0;">
+                  <strong id="profile-detail-title" class="mono"></strong>
+                  <div id="profile-detail-meta" class="mono" style="font-size:11px; color:var(--muted);"></div>
+                </div>
+                <div class="row" style="gap:6px;">
+                  <button class="small primary" id="btn-retest-profile" onclick="toggleRetestPanel()">Run New Pen-Test</button>
+                  <button class="small" onclick="copyActiveProfileMd()">Copy .md</button>
+                  <button class="small" onclick="downloadActiveProfileMd()">Download .md</button>
+                  <button class="small" onclick="closeProfileDetail()">Back to List</button>
+                </div>
+              </div>
+              <div id="retest-panel" class="retest-box" style="display:none;">
+                <strong style="font-size:12px;">Trigger New Pen-Test on Profiled Target</strong>
+                <textarea id="retest-additional-info" rows="3" placeholder="Optional: provide additional context, credentials/roles, scope hints, or specific areas to focus on..."></textarea>
+                <div class="row" style="gap:8px; flex-wrap:wrap;">
+                  <label style="font-size:11px; color:var(--muted);">Autonomy:
+                    <select id="retest-autonomy-mode">
+                      <option value="interactive">interactive</option>
+                      <option value="semi-autonomous">semi-autonomous</option>
+                      <option value="autonomous" selected>autonomous</option>
+                    </select>
+                  </label>
+                  <label style="font-size:11px; color:var(--muted);">Max h:
+                    <input id="retest-max-hours" type="number" min="0.1" step="0.5" placeholder="&infin;" style="width:54px; padding:2px 5px; font-size:11px;" />
+                  </label>
+                  <label style="font-size:11px; color:var(--muted);">Max iters:
+                    <input id="retest-max-iters" type="number" min="1" step="10" placeholder="&infin;" style="width:60px; padding:2px 5px; font-size:11px;" />
+                  </label>
+                  <input type="file" id="retest-file-input" multiple accept=".md,.txt,.json,.yaml,.yml,.csv,.log" style="display:none;" onchange="handleRetestFilesSelected(this)" />
+                  <button class="small" onclick="document.getElementById('retest-file-input').click()">Attach Instructions File</button>
+                  <span id="retest-files-label" class="mono" style="font-size:11px; color:var(--muted);"></span>
+                  <span style="flex:1;"></span>
+                  <button class="small" onclick="toggleRetestPanel(false)">Cancel</button>
+                  <button class="small primary" onclick="launchProfileRetest()">Launch Pen-Test</button>
+                </div>
+              </div>
+              <div id="profile-md-render" class="md-body"></div>
+            </div>
           </div>
         </div>
       </div>
     </aside>
   </main>
 
+  <!-- Models & Role Assignment Modal (accessible from chat composer settings stripe) -->
+  <div id="models-modal" class="modal-backdrop" onclick="if(event.target===this) closeModelsModal()">
+    <div class="modal" style="max-width:680px;">
+      <div class="row" style="justify-content:space-between;">
+        <h3 style="margin:0;">Local LLM Models &amp; Role Assignments</h3>
+        <div class="row" style="gap:6px;">
+          <button class="small" onclick="loadModels(true)">Refresh /v1/models</button>
+          <button class="small" onclick="closeModelsModal()">Close</button>
+        </div>
+      </div>
+      <div id="model-roles-list"></div>
+    </div>
+  </div>
+
   <!-- Raw Artifact Viewer Modal -->
-  <div id="artifact-modal" class="modal-backdrop">
+  <div id="artifact-modal" class="modal-backdrop" onclick="if(event.target===this) this.classList.remove('open')">
     <div class="modal">
       <div class="row" style="justify-content:space-between;">
         <h3 id="artifact-title" class="mono" style="margin:0;">Artifact</h3>
-        <button onclick="document.getElementById('artifact-modal').classList.remove('open')">Close</button>
+        <button class="small" onclick="document.getElementById('artifact-modal').classList.remove('open')">Close</button>
       </div>
       <pre id="artifact-body" class="artifact-pre mono"></pre>
     </div>
@@ -345,18 +525,18 @@
     <div class="modal">
       <div class="row" style="justify-content:space-between;">
         <h3 style="margin:0;">First-Run AI-Orchestrated Host Setup Wizard</h3>
-        <button onclick="closeOnboardingModal()">Close</button>
+        <button class="small" onclick="closeOnboardingModal()">Close</button>
       </div>
       <div id="host-diag-summary" class="msg system">Diagnosing host machine...</div>
       <div class="row">
-        <input id="setup-llm-url" value="http://127.0.0.1:8080/v1" style="flex:1;" placeholder="Local LLM Base URL" />
-        <input id="setup-primary-model" value="qwen3.8-flash-next-uncensored" style="flex:1;" placeholder="Primary AI Model ID" />
-        <input id="setup-utility-model" value="qwen3.8-flash-next-uncensored-2" style="flex:1;" placeholder="Parallel Secondary Model ID" />
+        <input id="setup-llm-url" value="http://127.0.0.1:8080/v1" style="flex:1; min-width:180px;" placeholder="Local LLM Base URL" />
+        <input id="setup-primary-model" value="qwen3.8-flash-next-uncensored" style="flex:1; min-width:180px;" placeholder="Primary AI Model ID" />
+        <input id="setup-utility-model" value="qwen3.8-flash-next-uncensored-2" style="flex:1; min-width:180px;" placeholder="Parallel Secondary Model ID" />
         <button class="primary" onclick="generateSetupPlan()">1. Build AI Setup Plan</button>
       </div>
       <div id="setup-plan-container"></div>
       <div class="row" style="justify-content:flex-end;">
-        <button class="good" onclick="completeOnboarding()">Finish & Save Setup State</button>
+        <button class="good" onclick="completeOnboarding()">Finish &amp; Save Setup State</button>
       </div>
     </div>
   </div>
@@ -364,9 +544,9 @@
   <!-- Autonomy Modes Info Modal -->
   <div id="modes-info-modal" class="modal-backdrop" onclick="if(event.target===this) closeModesInfoModal()">
     <div class="modal" style="max-width:620px;">
-      <div class="row" style="justify-content:space-between; margin-bottom:10px;">
+      <div class="row" style="justify-content:space-between; margin-bottom:6px;">
         <h3 style="margin:0;">Autonomy Modes</h3>
-        <button onclick="closeModesInfoModal()">Close</button>
+        <button class="small" onclick="closeModesInfoModal()">Close</button>
       </div>
       <div class="mode-info-list">
         <div class="mode-info-card">
@@ -391,12 +571,12 @@
           <p>Requires operator approval before every tool action (you can approve, edit arguments, or reject each step). Best when you want tight manual supervision over every request.</p>
         </div>
       </div>
-      <div class="msg system" style="margin-top:10px; font-size:12px;">
+      <div class="msg system" style="margin-top:6px; font-size:12px;">
         You can switch modes live during any running session. Across all modes, generic non-destructive guardrails (no data deletion/corruption, no DoS) and any rules/exclusions in your prompt or bounty brief are strictly enforced.
       </div>
     </div>
   </div>
 
-  <script src="/static/app.js?v=15"></script>
+  <script src="/static/app.js?v=16"></script>
 </body>
 </html>
