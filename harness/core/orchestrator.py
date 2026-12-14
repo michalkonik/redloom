@@ -190,6 +190,7 @@ class MissionOrchestrator:
         self._pause_event = asyncio.Event()
         self._pause_event.set()  # set == running, clear == paused
         self._stop_requested = False
+        self._stop_reason = ""
         self._detached_strix_started = False
         self._steering_hints: list[str] = []
         if self.additional_context:
@@ -543,7 +544,9 @@ class MissionOrchestrator:
         )
         self._pause_event.set()
 
-    def stop(self) -> None:
+    def stop(self, *, reason: str = "stop_requested") -> None:
+        if not self._stop_requested:
+            self._stop_reason = reason
         self._stop_requested = True
         self._activity_started_mono = time.monotonic()
         self.current_activity.update(
@@ -1148,6 +1151,7 @@ class MissionOrchestrator:
     async def _run_loop(self, *, max_steps: int | None, max_seconds: float | None) -> dict[str, Any]:
         steps_executed = 0
         waiting_for_ram = False
+        termination_reason = ""
 
         # ---- Phase 0: Target profiling + coverage matrix (deterministic prerequisite) ----
         await self._phase0_profile_and_cover()
@@ -1159,6 +1163,7 @@ class MissionOrchestrator:
                 break
 
             if max_seconds is not None and (time.monotonic() - self.started_monotonic) >= max_seconds:
+                termination_reason = "time_limit"
                 self.store.add_chat_message(
                     self.mission_id,
                     "agent",
@@ -1166,6 +1171,7 @@ class MissionOrchestrator:
                 )
                 break
             if max_steps is not None and steps_executed >= max_steps:
+                termination_reason = "step_limit"
                 break
 
             # Pre-step ResourceGuard check
@@ -1237,6 +1243,7 @@ class MissionOrchestrator:
                         self.global_zero_signal_streak = 0
                         continue
                 if hyp is None:
+                    termination_reason = "queue_exhausted"
                     break
 
             hid = int(hyp["id"])
@@ -1739,6 +1746,7 @@ class MissionOrchestrator:
 
             # 8. WATCHDOG
             if (self.config.mission.stop_on_bounty_earned or self.config.mission.stop_on_objective_proof) and self._bounty_earned(verified):
+                termination_reason = "objective_met"
                 self.store.add_chat_message(
                     self.mission_id,
                     "agent",
@@ -1746,6 +1754,7 @@ class MissionOrchestrator:
                 )
                 break
             if self.max_iterations is not None and self.iterations_counted >= self.max_iterations:
+                termination_reason = "iteration_limit"
                 self.store.add_chat_message(
                     self.mission_id,
                     "agent",
@@ -1770,6 +1779,7 @@ class MissionOrchestrator:
                     if requeued:
                         self.global_zero_signal_streak = 0
                         continue
+                termination_reason = "stagnation"
                 self.store.add_chat_message(
                     self.mission_id,
                     "agent",
@@ -1802,6 +1812,7 @@ class MissionOrchestrator:
         )
 
         self.status = MissionStatus.STOPPED if self._stop_requested else MissionStatus.COMPLETE
+        termination_reason = self._stop_reason or termination_reason
         self.store.update_mission(self.mission_id, status=self.status.value)
         if self.profile_library is not None:
             await asyncio.to_thread(
@@ -1823,12 +1834,20 @@ class MissionOrchestrator:
                 summary_msg,
                 mission_id=self.mission_id,
                 component="orchestrator",
-                details={"findings": len(findings_rows), "tries": len(tries_rows)},
+                details={
+                    "findings": len(findings_rows),
+                    "tries": len(tries_rows),
+                    "status": self.status.value,
+                    "termination_reason": termination_reason,
+                    "iterations": self.iterations_counted,
+                    "iteration_floor": self.config.mission.min_iterations,
+                },
             )
         await self._emit_ui(
             "mission_complete",
             {
                 "status": self.status.value,
+                "termination_reason": termination_reason,
                 "findings_count": len(findings_rows),
                 "tries_count": len(tries_rows),
                 "report_paths": {k: str(v) for k, v in self.last_report_paths.items()},
@@ -1837,6 +1856,7 @@ class MissionOrchestrator:
         return {
             "mission_id": self.mission_id,
             "status": self.status.value,
+            "termination_reason": termination_reason,
             "iterations": self.iterations_counted,
             "iteration_floor": self.config.mission.min_iterations,
             "coverage": self.coverage.snapshot(self.mission_id),

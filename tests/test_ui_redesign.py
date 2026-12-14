@@ -111,7 +111,7 @@ def test_ui_chat_activity_findings_separation_of_concerns() -> None:
     assert "p.operator_question" in js
 
 
-def test_reflection_events_update_one_chat_message_per_mission() -> None:
+def test_live_reflections_warnings_and_mission_outcome() -> None:
     node = shutil.which("node")
     if node is None:
         pytest.skip("Node.js is required to exercise the chat WebSocket handler")
@@ -174,6 +174,25 @@ vm.runInContext(`
   assert.match(activityFeedItems[0].details, /Awaiting confirmation/);
   assert.ok(activityFeedItems.some(item => item.details.includes("Have you finished reviewing?")));
 `, context);
+const warning = {
+  event_id: "warning-1",
+  severity: "WARNING",
+  event_code: "RAM_YELLOW_PRESSURE",
+  message: "Memory is under pressure.",
+};
+ws.onmessage({ data: JSON.stringify({ type: "event_log", payload: warning }) });
+context.warning = warning;
+vm.runInContext(`
+  renderLoggedEvent(warning);
+  assert.equal(activityFeedItems.filter(item => item.title.includes("RAM_YELLOW_PRESSURE")).length, 1);
+`, context);
+assert.equal(chat.length, 2);
+ws.onmessage({ data: JSON.stringify({
+  type: "mission_complete",
+  payload: { status: "STOPPED", findings_count: 0, tries_count: 34, termination_reason: "operator_stop" },
+}) });
+assert.equal(chat.length, 3);
+assert.match(chat[2].innerHTML, /Operator requested a stop/);
 """
     result = subprocess.run(
         [node, "-e", script, str(STATIC_DIR / "app.js")],
