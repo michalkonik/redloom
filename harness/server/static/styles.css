@@ -277,6 +277,55 @@ button.small { padding: 3px 8px; font-size: 11px; }
   font-size: 11px; color: var(--muted); margin-bottom: 4px; font-family: var(--font-mono);
   display: flex; justify-content: space-between; align-items: center; gap: 8px;
 }
+.msg .chat-md {
+  white-space: normal;
+  line-height: 1.5;
+  font-size: 13px;
+}
+.msg .chat-md h1, .msg .chat-md h2, .msg .chat-md h3, .msg .chat-md h4 {
+  margin: 10px 0 5px 0;
+  color: var(--text);
+  font-weight: 600;
+}
+.msg .chat-md h3 { font-size: 13.5px; color: var(--accent); }
+.msg .chat-md p { margin: 5px 0; }
+.msg .chat-md ul, .msg .chat-md ol { margin: 5px 0 6px 18px; padding: 0; }
+.msg .chat-md li { margin: 3px 0; }
+.msg .chat-md blockquote {
+  margin: 6px 0;
+  padding: 6px 10px;
+  border-left: 3px solid var(--accent);
+  background: rgba(56, 189, 248, 0.07);
+  border-radius: 4px;
+}
+.msg .chat-md code {
+  font-family: var(--font-mono);
+  font-size: 12px;
+  background: rgba(148, 163, 184, 0.14);
+  padding: 1px 5px;
+  border-radius: 4px;
+}
+.msg .chat-md pre {
+  margin: 6px 0;
+  padding: 8px 10px;
+  background: #0b1017;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  overflow-x: auto;
+}
+.msg .chat-md pre code { background: transparent; padding: 0; }
+.msg .chat-md table {
+  width: 100%;
+  border-collapse: collapse;
+  margin: 6px 0;
+  font-size: 12px;
+}
+.msg .chat-md th, .msg .chat-md td {
+  border: 1px solid var(--border);
+  padding: 4px 7px;
+  text-align: left;
+}
+.msg .chat-md th { background: rgba(148, 163, 184, 0.1); }
 
 .approval-card {
   background: #1f1b13;

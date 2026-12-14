@@ -858,7 +858,11 @@ function appendChat(role, text, extraHtml = "") {
   const shouldStick = role === "operator" || isChatNearBottom();
   const div = document.createElement("div");
   div.className = "msg " + role;
-  div.innerHTML = `<div class="msg-meta"><span>${role.toUpperCase()}</span><span>${nowTimeStr()}</span></div><div>${escapeHtml(text)}</div>${extraHtml}`;
+  const renderMd = role === "agent" || role === "system";
+  const bodyHtml = renderMd
+    ? `<div class="chat-md md-body">${renderMarkdownToHtml(text)}</div>`
+    : `<div>${escapeHtml(text)}</div>`;
+  div.innerHTML = `<div class="msg-meta"><span>${role.toUpperCase()}</span><span>${nowTimeStr()}</span></div>${bodyHtml}${extraHtml}`;
   stream.appendChild(div);
   scrollChatIfNearBottom(shouldStick);
 }

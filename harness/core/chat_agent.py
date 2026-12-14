@@ -2065,8 +2065,92 @@ class OperatorChatAgent:
 
         oq_seq = 1
         full_text_low = f"{low}\n{bounty_obj.lower()}\n{bounty_md[:4000].lower()}"
+        test_accounts = list((bounty_doc or {}).get("test_accounts") or [])
 
-        # Priority 1: Auth / tier / account boundary credentials
+        # AI-first clarification analysis when a bounty brief or rich context is present and LLM is online:
+        # Let the AI strategist analyze what is ALREADY answered in the bounty brief & operator message
+        # and only ask genuinely smart, target-specific questions when a real gap would block execution.
+        if self.router is not None and (bounty_doc is not None or has_md_attachment):
+            try:
+                acct_summary = [
+                    {
+                        "email": a.get("email") or a.get("username") or "",
+                        "role": a.get("role") or "",
+                        "has_password": bool(str(a.get("password") or "").strip()),
+                        "has_token": bool(str(a.get("token") or "").strip()),
+                        "notes": str(a.get("notes") or "")[:200],
+                    }
+                    for a in test_accounts
+                    if isinstance(a, dict)
+                ]
+                ai_prompt = (
+                    "You are deciding whether a bug bounty mission has enough information to start immediately, "
+                    "or if there is a CRITICAL, target-specific gap that requires asking the operator 1 smart question.\n\n"
+                    "STRICT RULES:\n"
+                    "1. Read the Bounty Program Brief and Test Accounts carefully. NEVER ask about anything ALREADY "
+                    "described in the bounty program brief (e.g., if a test account is already listed in the brief or "
+                    "its notes explain how it is configured, do NOT ask generic 'do you have an account/password' boilerplate).\n"
+                    "2. If target, objective, and scope are clear from the bounty brief, return `convergence: 'converged'` "
+                    "and `open_questions: []` so autonomous testing starts immediately.\n"
+                    "3. Only emit a question (max 2) if a SPECIFIC, non-obvious ambiguity would materially change the "
+                    "attack plan or risk breaking program rules — and tailor the question specifically to THIS target.\n\n"
+                    f"TARGET: {target}\n"
+                    f"OPERATOR MESSAGE: {message[:1500]}\n"
+                    f"TEST ACCOUNTS IN BRIEF: {json.dumps(acct_summary, ensure_ascii=False)}\n"
+                    f"BOUNTY BRIEF EXCERPT:\n{bounty_md[:6000]}\n\n"
+                    'Respond ONLY with JSON: {"convergence": "converged"|"continue", "open_questions": '
+                    '[{"category": "...", "question": "...", "why": "...", "impact_areas": ["..."], "if_a": "...", "if_b": "..."}]}'
+                )
+                ai_resp = await self.router.chat(
+                    role="orchestrator",
+                    messages=[
+                        {"role": "system", "content": "You are a senior bug bounty strategist performing smart pre-mission readiness checks. Respond in strict JSON only."},
+                        {"role": "user", "content": ai_prompt},
+                    ],
+                    temperature=0.1,
+                    max_tokens=700,
+                )
+                ai_data = ai_resp.parsed_json
+                if not isinstance(ai_data, dict) and ai_resp.content:
+                    m_ai = re.search(r"\{.*\}", ai_resp.content, re.DOTALL)
+                    if m_ai:
+                        ai_data = json.loads(m_ai.group(0))
+                if isinstance(ai_data, dict) and ai_data.get("convergence") in ("converged", "continue"):
+                    ai_oqs: list[dict[str, Any]] = []
+                    for item in (ai_data.get("open_questions") or [])[:2]:
+                        if isinstance(item, dict) and str(item.get("question") or "").strip():
+                            ai_oqs.append(
+                                {
+                                    "id": f"OQ-{oq_seq:03d}",
+                                    "category": str(item.get("category") or "strategy"),
+                                    "blocking": True,
+                                    "status": "open",
+                                    "question": str(item.get("question")).strip(),
+                                    "why": str(item.get("why") or "Clarifies a target-specific ambiguity before launching active probes.").strip(),
+                                    "impact_areas": list(item.get("impact_areas") or ["tooling & strategy"]),
+                                    "if_a": str(item.get("if_a") or "Tailors the attack plan to your answer.").strip(),
+                                    "if_b": str(item.get("if_b") or "Proceeds with safe autonomous defaults.").strip(),
+                                }
+                            )
+                            oq_seq += 1
+                    return {
+                        "frame": {
+                            "target": target,
+                            "goal": bounty_obj or message.strip() or "Full security assessment",
+                            "bounty_id": str((bounty_doc or {}).get("bounty_id") or ""),
+                        },
+                        "requirements": requirements,
+                        "constraints": constraints,
+                        "assumptions": assumptions,
+                        "open_questions": ai_oqs,
+                        "convergence": "continue" if ai_oqs else "converged",
+                    }
+            except Exception:
+                pass
+
+        # Deterministic fallback (offline / no LLM / bare external target without a bounty brief):
+        # Priority 1: Auth / tier / account boundary credentials — ONLY ask when NO account is
+        # described in the bounty program brief and none was provided in chat.
         auth_goal_keywords = (
             "tier",
             "pro access",
@@ -2083,26 +2167,17 @@ class OperatorChatAgent:
             "admin",
         )
         has_auth_goal = any(k in full_text_low for k in auth_goal_keywords)
-        test_accounts = list((bounty_doc or {}).get("test_accounts") or [])
-        has_secret_in_accounts = any(
-            isinstance(a, dict) and (str(a.get("password") or "").strip() or str(a.get("token") or "").strip())
-            for a in test_accounts
-        )
+        has_account_in_bounty = bool(test_accounts)
         parsed_creds = parse_account_details_from_text(combined_message)
         has_secret_in_text = bool(parsed_creds.get("password") or parsed_creds.get("token"))
-        if has_auth_goal and not (has_secret_in_accounts or has_secret_in_text):
-            acct_hint = ""
-            if test_accounts and isinstance(test_accounts[0], dict):
-                uname = test_accounts[0].get("email") or test_accounts[0].get("username") or ""
-                if uname:
-                    acct_hint = f" for `{uname}`"
+        if has_auth_goal and not has_account_in_bounty and not has_secret_in_text:
             open_questions.append(
                 {
                     "id": f"OQ-{oq_seq:03d}",
                     "category": "auth_credentials",
                     "blocking": True,
                     "status": "open",
-                    "question": f"Do you have a password, session cookie, or Bearer/JWT token{acct_hint} for authenticated testing, or should I test unauthenticated only?",
+                    "question": "Do you have a test account (password, session cookie, or Bearer/JWT token) for authenticated testing, or should I test unauthenticated only?",
                     "why": "Your objective targets account/tier/authorization boundaries. Without valid session credentials, authenticated BOLA/IDOR and tier-escalation probes cannot inspect gated endpoints.",
                     "impact_areas": ["auth & credentials", "tooling & strategy", "verification"],
                     "if_a": "If you share credentials/cookie/JWT (e.g. `password=...` or `token=...`): I will store them in the private vault and run full authenticated BOLA/mass-assignment/logic-abuse checks.",
