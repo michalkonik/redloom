@@ -228,6 +228,10 @@ class RateBudget:
     def allow(self) -> bool:
         return self.sent < self.max_requests and time.monotonic() < self.deadline
 
+    @property
+    def exhausted(self) -> bool:
+        return not self.allow()
+
     def pace(self) -> None:
         now = time.monotonic()
         wait = self._last + self.min_interval - now
@@ -582,6 +586,7 @@ def load_templates(args: argparse.Namespace, origin: str, store: Any, mission_id
     templates: list[dict[str, Any]] = []
     seen_t: set[str] = set()
     skipped_unsafe = 0
+    out_of_scope = 0
     for t in raw:
         method = str(t.get("method") or "GET").upper()
         url = str(t.get("url") or "")
@@ -589,6 +594,10 @@ def load_templates(args: argparse.Namespace, origin: str, store: Any, mission_id
             url = origin + url
         parsed = urlparse(url)
         if not parsed.netloc:
+            continue
+        if f"{parsed.scheme}://{parsed.netloc}".lower() != origin.lower():
+            # Scope rail: replays must stay on the target origin (full allowlist = TASK-15).
+            out_of_scope += 1
             continue
         template = {**t, "method": method, "url": url}
         key = endpoint_template_for(template)
@@ -612,6 +621,8 @@ def load_templates(args: argparse.Namespace, origin: str, store: Any, mission_id
     signals["templates_total"] = len(templates)
     if skipped_unsafe:
         signals["unsafe_templates_readonly"] = skipped_unsafe
+    if out_of_scope:
+        signals["templates_out_of_scope"] = out_of_scope
     return templates[: max(1, args.max_templates)], signals
 
 
@@ -655,8 +666,8 @@ def _artifact_dir(mission_dir: Path | None) -> Path | None:
 def _redacted_headers(headers: dict[str, str]) -> dict[str, str]:
     out = {}
     for k, v in headers.items():
-        if k.lower() in AUTH_HEADER_NAMES:
-            out[k] = f"<fingerprint {_fingerprint(v)}>"
+        if k.lower() in AUTH_HEADER_NAMES or k.lower() in {"set-cookie", "proxy-authenticate"}:
+            out[k] = f"<fingerprint {_fingerprint(str(v))}>"
         else:
             out[k] = v
     return out
@@ -675,7 +686,7 @@ def _write_artifact(mission_dir: Path | None, template: dict[str, Any], variant:
         "baseline": {"status": baseline.get("status"), "body_excerpt": str(baseline.get("body") or "")[:3000]},
         "replay": {
             "status": replay.get("status"),
-            "headers": replay.get("headers"),
+            "headers": _redacted_headers({str(k): str(v) for k, v in (replay.get("headers") or {}).items()}),
             "body_excerpt": str(replay.get("body") or "")[:3000],
             "elapsed_ms": replay.get("elapsed_ms"),
             "body_hash": replay.get("body_hash"),
@@ -856,9 +867,15 @@ def run_matrix(args: argparse.Namespace) -> dict[str, Any]:
             base_method = tmethod
             base_body = str(template.get("body") or "") or None
             if tmethod == "GET" and template.get("write_template"):
-                base_method = str(template["write_template"])
-                base_body = str(template.get("original_body") or "") or None
+                if args.allow_write:
+                    base_method = str(template["write_template"])
+                    base_body = str(template.get("original_body") or "") or None
+                else:
+                    base_body = None  # read-only baseline: GET without a request body
             baseline = _send(client, base_method, str(template["url"]), base_headers, base_body, budget)
+            if str(baseline.get("error") or "") == "budget_exhausted":
+                signals["budget_exhausted"] = True
+                break
             guard.record(int(baseline.get("status") or 0), str(baseline.get("location") or ""), True)
             if guard.tripped:
                 break
@@ -872,25 +889,32 @@ def run_matrix(args: argparse.Namespace) -> dict[str, Any]:
             if "anon" in wanted:
                 signals["variants_run"].add("anon")
                 anon_method = "GET" if tmethod == "GET" and template.get("write_template") else tmethod
-                if anon_method in SAFE_METHODS or args.allow_write:
+                if (anon_method in SAFE_METHODS or args.allow_write) and budget.allow():
                     anon_resp = _send(client, anon_method, str(template["url"]), _render_headers(template, None), base_body if anon_method == tmethod else None, budget)
                     anon_status = int(anon_resp.get("status") or 0)
                     anon_protected = anon_status in (401, 403) or _is_login_redirect(anon_resp)
                     verdict, confirmed, tokens, diff = classify_variant("anon", baseline, anon_resp, anon_protected=False, canary_value=canary_value)
                     _CURRENT_TEMPLATE_PATH = tpath
                     evidence_ids = _evidence(args, store, mission_id, template, "anon", anon_resp, baseline)
-                    _record(signals, template, "anon", baseline, anon_resp, verdict, diff, evidence_ids, confirmed, tokens, candidates, args, store, mission_id, anon_status)
+                    _record(signals, template, "anon", baseline, anon_resp, verdict, diff, evidence_ids, confirmed, tokens, candidates, args, store, mission_id, anon_status,
+                            sent={"method": anon_method, "url": str(template["url"]), "headers": _render_headers(template, None)})
 
             anon_status = int(anon_resp.get("status") or 0)
             anon_protected = anon_status in (401, 403) or _is_login_redirect(anon_resp)
 
             def replay_variant(variant: str, method: str, url: str, headers: dict[str, str], body: str | None) -> None:
+                if budget.exhausted:
+                    signals["budget_exhausted"] = True
+                    return
                 signals["variants_run"].add(variant)
                 resp = _send(client, method, url, headers, body, budget)
+                if str(resp.get("error") or "") == "budget_exhausted":
+                    signals["budget_exhausted"] = True
+                    return
                 guard.record(int(resp.get("status") or 0), str(resp.get("location") or ""), uses_identity=variant not in ("anon", "xorig_anon", "xrew_anon"))
                 verdict, confirmed, tokens, diff = classify_variant(variant, baseline, resp, anon_protected=anon_protected, canary_value=canary_value)
                 evidence_ids = _evidence(args, store, mission_id, template, variant, resp, baseline)
-                _record(signals, template, variant, baseline, resp, verdict, diff, evidence_ids, confirmed, tokens, candidates, args, store, mission_id, anon_status, headers=headers)
+                _record(signals, template, variant, baseline, resp, verdict, diff, evidence_ids, confirmed, tokens, candidates, args, store, mission_id, anon_status, sent={"method": method, "url": url, "headers": headers})
 
             if guard.tripped:
                 break
@@ -906,8 +930,8 @@ def run_matrix(args: argparse.Namespace) -> dict[str, Any]:
                 replay_variant("xorig_anon", "GET", origin + "/", _render_headers(template, None, {"X-Original-URL": tpath}), None)
             if "xrew_anon" in wanted:
                 replay_variant("xrew_anon", "GET", origin + "/", _render_headers(template, None, {"X-Rewrite-URL": tpath}), None)
-            if "method_override" in wanted and tmethod == "GET":
-                replay_variant("method_override", "GET", str(template["url"]), _render_headers(template, ident_b or ident_a, {"X-HTTP-Method-Override": "POST"}), None)
+            if "method_override" in wanted and ident_b and tmethod == "GET":
+                replay_variant("method_override", "GET", str(template["url"]), _render_headers(template, ident_b, {"X-HTTP-Method-Override": "POST"}), None)
 
             # --- method swap ---
             if "method_swap" in wanted and ident_b:
@@ -997,7 +1021,7 @@ def _record(
     store: Any,
     mission_id: str,
     anon_status: int,
-    headers: dict[str, str] | None = None,
+    sent: dict[str, Any] | None = None,
 ) -> None:
     counts = signals["verdict_counts"]
     counts[verdict] = counts.get(verdict, 0) + 1
@@ -1006,14 +1030,23 @@ def _record(
         base, priv_cls = VARIANT_CLASSES.get(variant, ("BOLA", "BFLA"))
         priv = bool(PRIVILEGED_PATH_RE.search(urlparse(str(template["url"])).path))
         cls = priv_cls if priv else base
+    if (verdict == "ALLOW" and confirmed and cls in ("BOLA", "BFLA") and set(tokens) == {"data_match"}
+            and "{id}" not in endpoint_template_for(template)):
+        # Self-scoped endpoint (no object-id segment): Account-B reading its OWN
+        # byte-identical default body is not proof of cross-account access.
+        # Confirmation on such paths requires the canary (or a state change).
+        confirmed = False
+        diff += ";self_scope_data_match_needs_canary"
     confidence = "confirmed" if (verdict == "ALLOW" and confirmed) else ("allow_unconfirmed" if verdict == "ALLOW" else verdict.lower())
     if variant == "anon" and verdict == "ALLOW" and not confirmed:
         confidence = "public"
     if store is not None and mission_id:
         _persist(store, mission_id, template, variant, baseline, resp, verdict, diff, evidence_ids, cls, confidence)
     if verdict in ("ALLOW", "PENDING"):
-        art = _write_artifact(Path(args.mission_dir).expanduser() if args.mission_dir else None, template, variant,
-                               {"method": variant, "url": str(template["url"]), "headers": dict(headers or {})}, resp, baseline)
+        sent_req = {"method": (sent or {}).get("method") or variant,
+                    "url": str((sent or {}).get("url") or template["url"]),
+                    "headers": dict((sent or {}).get("headers") or {})}
+        art = _write_artifact(Path(args.mission_dir).expanduser() if args.mission_dir else None, template, variant, sent_req, resp, baseline)
         if art:
             evidence_ids.append(art)
         if store is not None and mission_id:
@@ -1068,7 +1101,7 @@ def _mass_assign(
         else:
             verdict, confirmed, tokens = "PENDING", False, ["readback_unavailable"]
         evidence_ids = _evidence(args, store, mission_id, template, "ma_self", write, baseline)
-        _record(signals, template, "ma_self", baseline, write if verdict != "PENDING" else read, verdict, diff, evidence_ids, confirmed, tokens, candidates, args, store, mission_id, anon_status, headers=json_headers_a)
+        _record(signals, template, "ma_self", baseline, write if verdict != "PENDING" else read, verdict, diff, evidence_ids, confirmed, tokens, candidates, args, store, mission_id, anon_status, sent={"method": write_method, "url": str(template["url"]), "headers": json_headers_a})
         _send(client, write_method, str(template["url"]), json_headers_a, original_json, budget)  # restore
 
     if "ma_b" in wanted and ident_b and not guard.tripped:
@@ -1087,7 +1120,7 @@ def _mass_assign(
         else:
             verdict, confirmed, tokens = "DENY" if int(write.get("status") or 0) in (401, 403, 404) else "PENDING", False, []
         evidence_ids = _evidence(args, store, mission_id, template, "ma_b", write, baseline)
-        _record(signals, template, "ma_b", baseline, write, verdict, diff, evidence_ids, confirmed, tokens, candidates, args, store, mission_id, anon_status, headers=json_headers_b)
+        _record(signals, template, "ma_b", baseline, write, verdict, diff, evidence_ids, confirmed, tokens, candidates, args, store, mission_id, anon_status, sent={"method": write_method, "url": str(template["url"]), "headers": json_headers_b})
         _send(client, write_method, str(template["url"]), json_headers_a, original_json, budget)  # restore
 
 
@@ -1151,6 +1184,8 @@ def mode_recheck(args: argparse.Namespace) -> dict[str, Any]:
         return {"endpoints": [], "params": [], "assets": [], "candidate_findings": [], "signals": {"mode": "recheck", "reason": "mission_store_required"}}
     store = MissionStore(Path(args.mission_dir).expanduser())
     pending = [r for r in store.list_authz_matrix(args.mission_id, verdict="PENDING")]
+    # Mirror run-mode semantics: the persisted anon row is the public/protected discriminator.
+    anon_rows = {str(r["endpoint_template"]): r for r in store.list_authz_matrix(args.mission_id) if str(r["variant"]) == "anon"}
     origin = _origin(args.target)
     identities = load_identities(args, origin, Path(args.mission_dir).expanduser())
     budget = RateBudget(args.rps, args.budget_s, args.max_requests)
@@ -1187,6 +1222,7 @@ def mode_recheck(args: argparse.Namespace) -> dict[str, Any]:
                 counts["still_pending"] += 1
                 continue
             variant = str(row["variant"])
+            cls_name = str(row.get("class") or "")
             anon = variant in ("anon", "xorig_anon", "xrew_anon")
             ident = None if anon else (identities["b"] if ("b" in variant or variant.startswith("path") or variant in ("method_swap", "method_override")) else identities["a"])
             headers: dict[str, str] = {"User-Agent": USER_AGENT}
@@ -1197,7 +1233,16 @@ def mode_recheck(args: argparse.Namespace) -> dict[str, Any]:
                 headers["X-Rewrite-URL"] = urlparse(url).path
             replay = _send(client, "GET", url if not variant.startswith("path") else url, headers, None, budget)
             baseline = {"status": int(row["baseline_status"] or 0), "body": str(artifact.get("baseline", {}).get("body_excerpt") or "")}
-            verdict, confirmed, tokens, diff = classify_variant(variant, baseline, replay, anon_protected=True, canary_value=(args.canary_value or ""))
+            if variant == "anon":
+                anon_protected = False
+            else:
+                anon_row = anon_rows.get(str(row["endpoint_template"]))
+                anon_protected = bool(anon_row) and int(anon_row.get("replay_status") or 0) in (401, 403)
+            verdict, confirmed, tokens, diff = classify_variant(variant, baseline, replay, anon_protected=anon_protected, canary_value=(args.canary_value or ""))
+            if (verdict == "ALLOW" and confirmed and cls_name in ("BOLA", "BFLA") and set(tokens) == {"data_match"}
+                    and "{id}" not in str(row["endpoint_template"])):
+                confirmed = False  # self-scoped body match is not cross-account proof
+                diff += ";self_scope_data_match_needs_canary"
             counts[verdict] = counts.get(verdict, 0) + 1
             if verdict == "PENDING":
                 counts["still_pending"] += 1
@@ -1210,27 +1255,42 @@ def mode_recheck(args: argparse.Namespace) -> dict[str, Any]:
                 verdict=verdict,
                 diff_summary=f"recheck: {diff}",
                 evidence_ids=([f"authz_matrix:{row['id']}"] + ([f"artifact:{art_path}"] if art_path else [])),
-                cls=str(row.get("class") or ""),
-                confidence="confirmed" if (verdict == "ALLOW" and confirmed) else verdict.lower(),
+                cls=cls_name,
+                confidence="confirmed" if (verdict == "ALLOW" and confirmed) else ("allow_unconfirmed" if verdict == "ALLOW" else verdict.lower()),
             )
-            if verdict == "ALLOW" and confirmed and row.get("class"):
-                findings.append(
-                    CandidateFinding(
-                        cls=str(row["class"]),
-                        title=f"{row['class']} confirmed on recheck: {row['endpoint_template']} ({variant})",
-                        severity="HIGH",
-                        confidence="confirmed",
-                        affected_asset=url,
-                        endpoint_template=row["endpoint_template"],
-                        variant=variant,
-                        verifier_type=_verifier_for_cls(str(row["class"])),
-                        proof_summary=f"recheck diff: {diff}",
-                        evidence_ids=[f"authz_matrix:{row['id']}"],
-                        baseline_status=int(row["baseline_status"] or 0),
-                        replay_status=int(replay.get("status") or 0),
-                        similarity=1.0 if ({"canary", "data_match"} & set(tokens)) else 0.95,
-                        evidence_tokens=tokens,
-                    ).to_dict()
+            if verdict == "ALLOW" and confirmed and cls_name:
+                cand = CandidateFinding(
+                    cls=cls_name,
+                    title=f"{cls_name} confirmed on recheck: {row['endpoint_template']} ({variant})",
+                    severity="HIGH",
+                    confidence="confirmed",
+                    affected_asset=url,
+                    endpoint_template=row["endpoint_template"],
+                    variant=variant,
+                    verifier_type=_verifier_for_cls(cls_name),
+                    proof_summary=f"recheck diff: {diff}",
+                    evidence_ids=[f"authz_matrix:{row['id']}"] + ([f"artifact:{art_path}"] if art_path else []),
+                    baseline_status=int(row["baseline_status"] or 0),
+                    replay_status=int(replay.get("status") or 0),
+                    similarity=1.0 if ({"canary", "data_match"} & set(tokens)) else 0.95,
+                    evidence_tokens=tokens,
+                )
+                findings.append(cand.to_dict())
+                # Persist recheck-confirmed findings like run mode does, so the two paths stay consistent.
+                store.add_finding(
+                    args.mission_id,
+                    hypothesis_id=None,
+                    try_id=None,
+                    tier="TIER_A",
+                    severity=cand.severity,
+                    title=cand.title,
+                    cve_cwe=CLASS_CWE.get(cls_name, ""),
+                    affected_asset=cand.affected_asset,
+                    verifier_type=cand.verifier_type,
+                    proof_summary=cand.proof_summary,
+                    evidence_paths=cand.evidence_ids,
+                    root_cause=f"{cls_name} proven by dual-account differential replay recheck ({variant}).",
+                    recommended_action="Enforce object/function-level authorization server-side with an allowlist for writable privileged fields.",
                 )
     finally:
         client.close()

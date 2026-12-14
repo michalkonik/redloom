@@ -362,3 +362,50 @@ def test_matrix_persistence_status_and_recheck(lab, tmp_path) -> None:
     resolved = next(r for r in store.list_authz_matrix("m-az") if r["variant"] == "path_dot")
     assert resolved["verdict"] == "ALLOW" and resolved["confidence"] == "confirmed"
     assert out["signals"]["verdict_counts"]["ALLOW"] >= 2
+
+
+# ------------------------------------------------- regression: review fixes (PR #51 review lane)
+
+
+def test_readonly_mode_never_sends_unsafe_methods(lab, tmp_path, monkeypatch) -> None:
+    """H-1: a captured PATCH must not be re-sent as PATCH (or any unsafe verb)
+    without --allow-write; the baseline degrades to the GET-derived variant."""
+    base = lab
+    tf = _templates_file(tmp_path, base, [
+        {"method": "PATCH", "url": "/api/me", "body": json.dumps({"name": "x"})},
+    ])
+    sent: list[str] = []
+    real_send = eng._send
+
+    def spy(client, method, url, headers, body, budget):
+        sent.append(str(method).upper())
+        return real_send(client, method, url, headers, body, budget)
+
+    monkeypatch.setattr(eng, "_send", spy)
+    out = eng.run_matrix(_args(base, "--templates-file", tf))
+    assert not ({'POST', 'PUT', 'PATCH', 'DELETE'} & set(sent)), sent
+    assert "GET" in sent  # baseline still exercised, as a safe GET
+    assert out["signals"]["allow_write"] is False
+
+
+def test_templates_outside_target_origin_are_skipped(lab, tmp_path, monkeypatch) -> None:
+    """M-3: replay scope rail — templates whose host is not the target origin
+    are never replayed (full scope allowlist lands with TASK-15)."""
+    base = lab
+    tf = tmp_path / "templates.json"
+    tf.write_text(json.dumps([
+        {"method": "GET", "url": f"{base}/api/notes/1"},
+        {"method": "GET", "url": "https://third-party-analytics.example/collect/42"},
+    ]))
+    urls: list[str] = []
+    real_send = eng._send
+
+    def spy(client, method, url, headers, body, budget):
+        urls.append(str(url))
+        return real_send(client, method, url, headers, body, budget)
+
+    monkeypatch.setattr(eng, "_send", spy)
+    out = eng.run_matrix(_args(base, "--templates-file", str(tf)))
+    assert out["signals"]["templates_out_of_scope"] == 1
+    assert all("third-party-analytics.example" not in u for u in urls)
+    assert all("third-party-analytics.example" not in c["affected_asset"] for c in out["candidate_findings"])
