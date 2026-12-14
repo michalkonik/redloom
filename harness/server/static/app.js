@@ -18,6 +18,7 @@ let latestEventsList = [];
 // Anti-flash & persistent feed state
 let chatAutoScrollEnabled = true;
 let unreadChatCount = 0;
+const reflectionChatMessages = new Map();
 let activityFeedItems = [];
 let activityFeedSeq = 0;
 let activityFilter = "all"; // all | tries | thoughts | events
@@ -1413,6 +1414,45 @@ function appendChat(role, text, extraHtml = "") {
   div.innerHTML = `<div class="msg-meta"><span>${role.toUpperCase()}</span><span>${nowTimeStr()}</span></div>${bodyHtml}${extraHtml}`;
   stream.appendChild(div);
   scrollChatIfNearBottom(shouldStick);
+  return div;
+}
+
+function renderMissionReflection(p) {
+  const issues = Array.isArray(p.issues_detected) ? p.issues_detected : [];
+  const trigger = p.trigger || p.reason || "periodic";
+  const assessment = p.assessment || p.summary;
+  const issueSummary = issues.join("; ");
+  const summary = assessment || issueSummary || "Strategy reviewed.";
+  const question = typeof p.operator_question === "string" ? p.operator_question.trim() : "";
+  pushActivityFeedItem({
+    kind: "thought",
+    title: `Self-Reflection (${trigger})${p.is_productive === false ? " — course correction" : ""}`,
+    subtitle: summary,
+    badge: p.is_productive === false ? "COURSE FIX" : "REFLECT",
+    badgeCls: p.is_productive === false ? "badge-ORANGE" : "badge-info",
+    details: [summary, assessment && issueSummary, question ? `Operator Question: ${question}` : ""]
+      .filter(Boolean).join("\n\n"),
+    dedupeKey: p.mission_id && Number.isInteger(p.step_num) ? `reflection-${p.mission_id}-${p.step_num}` : "",
+  });
+
+  if (!question) return;
+  const missionId = p.mission_id || currentMissionId;
+  const previous = reflectionChatMessages.get(missionId);
+  if (previous && Number.isInteger(p.step_num) && p.step_num < previous.step) return;
+  const text = `**Latest mission reflection question**\n\n${question}`;
+  if (!previous) {
+    reflectionChatMessages.set(missionId, {
+      element: appendChat("agent", text),
+      question,
+      step: p.step_num,
+    });
+    return;
+  }
+  previous.step = p.step_num ?? previous.step;
+  if (previous.question !== question) {
+    previous.element.querySelector(".chat-md").innerHTML = renderMarkdownToHtml(text);
+    previous.question = question;
+  }
 }
 
 function renderTryCard(t) {
@@ -1452,6 +1492,7 @@ async function openArtifact(filename) {
 
 function resetForNewMission() {
   currentMissionId = null;
+  reflectionChatMessages.clear();
   renderedTryIds.clear();
   renderedApprovalIds.clear();
   approvalSummaries = {};
@@ -2185,20 +2226,7 @@ function connectWS() {
       }
     }
     if (msg.type === "self_reflection") {
-      const issues = Array.isArray(p.issues_detected) ? p.issues_detected : [];
-      const refTitle = `Self-Reflection (${p.reason || "periodic"})${p.is_productive === false ? " — course correction" : ""}`;
-      const refSub = p.summary || (issues.length ? issues.join("; ") : "Strategy reviewed.");
-      pushActivityFeedItem({
-        kind: "thought",
-        title: refTitle,
-        subtitle: refSub,
-        badge: p.is_productive === false ? "COURSE FIX" : "REFLECT",
-        badgeCls: p.is_productive === false ? "badge-ORANGE" : "badge-info",
-        details: [refSub, p.operator_question ? `Operator Question: ${p.operator_question}` : ""].filter(Boolean).join("\n\n"),
-      });
-      if (p.operator_question) {
-        appendChat("agent", `**Mission Self-Reflection — Input Needed:**\n\n${p.operator_question}`);
-      }
+      renderMissionReflection(p);
     }
     if (msg.type === "target_profiled" && p.profile) {
       const prof = p.profile;

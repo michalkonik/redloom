@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import shutil
+import subprocess
 from pathlib import Path
 
+import pytest
 from fastapi.testclient import TestClient
 
 from harness.config import HarnessConfig
@@ -106,4 +109,77 @@ def test_ui_chat_activity_findings_separation_of_concerns() -> None:
     assert "Chat setting updated:" in js
     assert 'msg.type === "self_reflection"' in js
     assert "p.operator_question" in js
+
+
+def test_reflection_events_update_one_chat_message_per_mission() -> None:
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("Node.js is required to exercise the chat WebSocket handler")
+    script = r"""
+const assert = require("node:assert/strict");
+const { readFileSync } = require("node:fs");
+const vm = require("node:vm");
+const app = readFileSync(process.argv[1], "utf8").split("\ninitWorkspaceResizer();")[0];
+const chat = [];
+const stream = {
+  appendChild(element) { chat.push(element); },
+  scrollTop: 0,
+  scrollHeight: 0,
+  clientHeight: 0,
+};
+let ws;
+const context = vm.createContext({
+  chat,
+  assert,
+  document: {
+    getElementById: (id) => id === "chat-stream" ? stream : null,
+    createElement() {
+      const body = {};
+      return { querySelector: () => body };
+    },
+  },
+  location: { protocol: "http:", host: "localhost" },
+  WebSocket: class { constructor() { ws = this; } },
+});
+vm.runInContext(app + `
+  updateActivityBadges = renderThoughtTicker = renderActivityFeed = () => {};
+  connectWS();
+`, context);
+function reflection(mission, step, question) {
+  ws.onmessage({ data: JSON.stringify({
+    type: "self_reflection",
+    payload: {
+      mission_id: mission,
+      step_num: step,
+      trigger: "review",
+      assessment: "Progress reviewed.",
+      issues_detected: ["Awaiting confirmation"],
+      operator_question: question,
+    },
+  }) });
+}
+reflection("mission-a", 9, "Have you finished reviewing?");
+reflection("mission-a", 15, "Is your review complete?");
+reflection("mission-a", 18, "Is your review complete?");
+reflection("mission-a", 9, "Have you finished reviewing?");
+reflection("mission-a", 21, "");
+assert.equal(chat.length, 1);
+assert.match(chat[0].querySelector(".chat-md").innerHTML, /Is your review complete/);
+reflection("mission-b", 9, "Is your review complete?");
+assert.equal(chat.length, 2);
+vm.runInContext(`
+  assert.equal(activityFeedItems.length, 5);
+  assert.match(activityFeedItems[0].title, /review/);
+  assert.match(activityFeedItems[0].details, /Progress reviewed/);
+  assert.match(activityFeedItems[0].details, /Awaiting confirmation/);
+  assert.ok(activityFeedItems.some(item => item.details.includes("Have you finished reviewing?")));
+`, context);
+"""
+    result = subprocess.run(
+        [node, "-e", script, str(STATIC_DIR / "app.js")],
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
 
