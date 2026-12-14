@@ -6,7 +6,7 @@ logging:
   #   INFO  = normal operation (concise records; every LLM decision still logged concisely)
   #   DEBUG = development / tuning / troubleshooting (adds tool argv+output excerpts,
   #           full LLM prompts, raw content, reasoning traces, parsed JSON)
-  level: "INFO"
+  level: "DEBUG"
   console: true                    # mirror events to stderr while the harness runs
   debug_detail_max_chars: 4000     # clip per-field cap for DEBUG detail strings
 
