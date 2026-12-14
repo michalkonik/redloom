@@ -175,9 +175,9 @@ class ToolRunner:
         }
         if self._extra_env_overrides:
             env_overrides.update(self._extra_env_overrides)
-        if adapter.name == "autorize_engine" and self.config.http_replay_enabled:
-            # TASK-15 integration: the matrix subprocess must route every send through the
-            # shared egress/broker/evidence service, never through its legacy direct client.
+        if adapter.name in ("autorize_engine", "race_engine") and self.config.http_replay_enabled:
+            # TASK-15/16 integration: the subprocess must route every send through the shared
+            # egress/broker/evidence service, never through a direct client.
             env_overrides["REDLOOM_HTTP_REPLAY_ENABLED"] = "1"
             env_overrides["REDLOOM_HTTP_PROGRAM_KEY"] = str(self.config.http_program_key)
             env_overrides["REDLOOM_HTTP_PROGRAM_WRITES"] = "1" if self.config.http_program_writes else "0"
@@ -190,13 +190,23 @@ class ToolRunner:
 
         effective_args = list(args)
         if (
-            adapter.name == "auth_fuzz"
+            adapter.name in ("auth_fuzz", "race_engine")
             and self.scope_guard.allowlist.allow_intrusive
             and "--allow-write" not in effective_args
         ):
             # Operator authorized intrusive/aggressive testing in ScopeGuard; enable write modes
             # (bootstrap, mass_assign, logic_abuse) so auth_fuzz doesn't no-op with write_not_allowed.
+            # For race_engine the burst itself is the state-changing write, so without --allow-write
+            # the shared egress policy would block every wave with WRITE_BLOCKED.
             effective_args.append("--allow-write")
+        if adapter.name == "race_engine" and self.config.http_replay_enabled:
+            # The race engine wires the shared egress/broker/evidence service only when it can
+            # read the mission; guarantee it always can instead of failing INTEGRATION_UNAVAILABLE.
+            if "--mission-dir" not in effective_args:
+                effective_args += ["--mission-dir", str(self.store.mission_dir)]
+            mid = getattr(self.scope_guard.allowlist, "mission_id", None)
+            if mid and "--mission-id" not in effective_args:
+                effective_args += ["--mission-id", str(mid)]
 
         cmd, env = adapter.build_command(target, effective_args, tools_root=self.tools_root, env_overrides=env_overrides)
         child_id = f"child-{uuid.uuid4().hex[:8]}"

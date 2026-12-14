@@ -174,6 +174,16 @@ TECHNIQUE_TIERS: dict[str, list[tuple[str, list[str], RiskLevel, str]]] = {
         ("auth_fuzz", ["--mode", "logic_abuse", "--allow-write"], RiskLevel.INTRUSIVE, "coupon replay / checkout tampering with read-back proof"),
         ("auth_fuzz", ["--mode", "bola", "--stealth"], RiskLevel.LOW, "low-and-slow BOLA oracle under WAF observation"),
     ],
+    # --- Tier-2 2026 HTTP/2 single-packet race / double-spend (TASK-16; built-in, no external binaries) ---
+    "race": [
+        ("race_engine", ["--allow-write"], RiskLevel.INTRUSIVE, "auto-negotiated single-packet race burst over discovered state-changing endpoints; before/after read-back state-diff oracle"),
+        ("race_engine", ["--protocol", "h2", "--allow-write"], RiskLevel.INTRUSIVE, "HTTP/2 single-packet burst: HEADERS+DATA-minus-last-byte on N streams, one TCP segment flush"),
+        ("race_engine", ["--protocol", "h1", "--allow-write"], RiskLevel.INTRUSIVE, "HTTP/1.1 parallel last-byte burst fallback (h2c prior-knowledge when a CDN downgrades ALPN)"),
+        ("race_engine", ["--idempotency-key", "--allow-write"], RiskLevel.INTRUSIVE, "double-spend despite a fresh Idempotency-Key per stream"),
+        ("race_engine", ["--probe-idempotency", "--allow-write"], RiskLevel.INTRUSIVE, "probe Idempotency-Key support + double-redeem / balance state-diff proof"),
+        ("race_engine", ["--n", "50", "--allow-write", "--stealth"], RiskLevel.INTRUSIVE, "higher stream count (N=50) under WAF-safe pacing"),
+        ("race_engine", ["--n", "20", "--protocol", "h2", "--allow-write", "--stealth"], RiskLevel.INTRUSIVE, "smaller HTTP/2 wave re-run on a second discovered endpoint"),
+    ],
     # --- Deep exploitation via detached Strix/Shannon agent teams & HexStrike specialist workflows ---
     "deep_exploit": [
         ("strixctl", ["start"], RiskLevel.INTRUSIVE, "spawn detached Strix quick scan (docker sandbox, local router model, wall-clock capped)"),
@@ -248,6 +258,7 @@ class HypothesisPlanner:
                 ("Sweep side-door portals (helpdesk/wiki/admin panels) and open registration", "side-door-portals", "side_door", 91.0, "2026 Tier-1 angle 1.2: agents breach auxiliary tools, not the hardened core app."),
                 ("Probe expensive API endpoints for unbounded consumption posture", "api-exhaustion", "api_exhaustion", 78.0, "2026 Tier-1 angle 1.3: quota/token exhaustion defense present or absent."),
                 ("Exercise authenticated logic abuse: BOLA oracle, mass assignment, checkout tampering", "auth-logic-abuse", "auth_fuzz", 94.0, "2026 Tier-2 angle 2.1: agents register accounts and traverse the authenticated state machine at low cost; verify object-level authorization, privileged-field acceptance, and coupon/checkout integrity."),
+                ("Hunt HTTP/2 single-packet race / double-spend on state-changing endpoints", "web-race-conditions", "race", 91.0, "2026 Tier-2 angle 2.2: race the TOCTOU window on coupon/credit/one-shot-token endpoints with an HTTP/2 single-packet burst (H1.1 parallel last-byte fallback); prove double-redeem via a before/after read-back state diff."),
                 ("Deep-exploit promising leads with a detached Strix agent team (injection/XSS/SSRF/race chains)", "deep-exploitation", "deep_exploit", 77.0, "Orchestrated external Strix scan: spend it only where cheap built-in probes found a lead or an area stalls; start -> status -> collect lifecycle, PoC-backed findings verify as TIER_A."),
                 ("Scan web/API surface for known CVEs and misconfigurations", "web-cve", "web_cve", 88.0, "Check templates and service headers."),
                 ("Verify authentication, authorization, and access controls", "web-auth", "web_probe", 85.0, "Detect unauthenticated access or IDOR response diffs."),

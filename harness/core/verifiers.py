@@ -82,6 +82,7 @@ class DeterministicVerifier:
             "bola_cross_identity_diff",
             "mass_assignment_readback",
             "logic_abuse_readback",
+            "race_state_diff",
             "strix_poc_validated",
             "shannon_exploit_verified",
         }
@@ -205,6 +206,65 @@ class DeterministicVerifier:
                 evidence_sha256=evidence_sha256,
                 root_cause=str(candidate.get("root_cause", default_root)),
                 recommended_action=str(candidate.get("recommended_action", default_action)),
+                hypothesis_id=hypothesis_id,
+                try_id=try_id,
+            )
+
+        if vtype == "race_state_diff":
+            # TASK-16 race engine: a single-packet burst committed a one-shot operation more than
+            # once. Accept ONLY on a strict before/after read-back state diff (never a 200-status
+            # heuristic): the burst must be flagged as won, both read-backs confirmed, both states
+            # present, and the operation applied strictly more than once, backed by a traceable
+            # run id and a non-info severity. This is the 0-false-positive acceptance gate.
+            try:
+                applications = int(candidate.get("applications", 0))
+            except (TypeError, ValueError):
+                applications = 0
+            run_id = str(candidate.get("run_id", "")).strip()
+            sev = str(candidate.get("severity", "")).strip().upper()
+            if not bool(candidate.get("race_won")) or not bool(candidate.get("readback_confirmed")):
+                return None
+            if not bool(candidate.get("confirmed")):
+                return None
+            if candidate.get("before_state") is None or candidate.get("after_state") is None:
+                return None
+            if applications <= 1:
+                return None
+            if not run_id or len(proof) < 20:
+                return None
+            if sev in ("", "INFO", "INFORMATIONAL"):
+                return None
+            try:
+                streams = int(candidate.get("stream_count", 0) or 0)
+            except (TypeError, ValueError):
+                streams = 0
+            protocol = str(candidate.get("protocol", "")).strip() or "single-packet"
+            idem = bool(candidate.get("idempotency_supported"))
+            return VerifiedFinding(
+                tier=FindingTier.TIER_A,
+                severity=_parse_severity(candidate.get("severity", "HIGH")),
+                title=title,
+                cve_cwe=str(candidate.get("cve_cwe", "CWE-362")),
+                affected_asset=asset,
+                verifier_type=vtype,
+                proof_summary=proof or (
+                    f"Single-packet burst of {streams} streams over {protocol} applied a one-shot "
+                    f"operation {applications} times (state {candidate.get('before_state')} -> "
+                    f"{candidate.get('after_state')}), confirmed by before/after GET read-back."
+                ),
+                evidence_paths=evidence_paths,
+                evidence_sha256=evidence_sha256,
+                root_cause=str(candidate.get("root_cause", (
+                    "Check-to-use (TOCTOU) race: the guard and the state mutation are not atomic, so "
+                    "concurrent requests issued in a single TCP segment all pass the pre-check before "
+                    "any of them commits"
+                    + (", and the endpoint honours no Idempotency-Key." if not idem else ".")
+                ))),
+                recommended_action=str(candidate.get("recommended_action", (
+                    "Serialize the check and the mutation atomically (SELECT ... FOR UPDATE / a unique "
+                    "single-use constraint / an atomic compare-and-set on the counter) and honour an "
+                    "Idempotency-Key so concurrent duplicates cannot double-apply."
+                ))),
                 hypothesis_id=hypothesis_id,
                 try_id=try_id,
             )

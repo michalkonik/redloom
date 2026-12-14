@@ -45,6 +45,7 @@ AREA_CATALOG: tuple[AreaSpec, ...] = (
     AreaSpec("side-door-portals", "side_door", "Aux portals (helpdesk/wiki/admin panels), open registration, default-credential posture", 87.0, ("url", "host")),
     AreaSpec("api-exhaustion", "api_exhaustion", "Unbounded consumption: expensive API/token quota and cost-exhaustion posture", 74.0, ("url",)),
     AreaSpec("auth-logic-abuse", "auth_fuzz", "Authenticated logic abuse: BOLA/IDOR two-identity oracle, mass assignment, checkout/coupon tampering", 93.0, ("url",)),
+    AreaSpec("web-race-conditions", "race", "Race conditions / TOCTOU: single-packet (HTTP/2) & parallel last-byte (H1.1) double-spend, coupon double-redeem, balance/credit double-apply, one-shot token reuse", 91.0, ("url",)),
     AreaSpec("deep-exploitation", "deep_exploit", "Deep exploitation via detached Strix agent teams: injection, XSS/SSRF chains, race conditions, browser-driven flows (PoC-backed)", 76.0, ("url",)),
 )
 
@@ -52,7 +53,7 @@ AREA_BY_KEY: dict[str, AreaSpec] = {a.area_key: a for a in AREA_CATALOG}
 
 # Layers that an HTTP endpoint/URL finding can deepen (cross-seeding targets).
 WEB_LAYERS = ("web_recon", "web_cve", "web_probe", "web_sqli", "api_surface", "tls",
-              "surface_exposure", "side_door", "api_exhaustion", "auth_fuzz", "deep_exploit")
+              "surface_exposure", "side_door", "api_exhaustion", "auth_fuzz", "race", "deep_exploit")
 
 
 def classify_target_kind(target: str, command_type: str) -> str:
