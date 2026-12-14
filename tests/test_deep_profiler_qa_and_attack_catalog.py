@@ -262,4 +262,5 @@ def test_attack_catalog_and_ui_endpoints_expose_harnesses_and_live_highlighting(
         r_ui = client.get("/")
         assert r_ui.status_code == 200
         assert "Attack Types" in r_ui.text
-        assert "tab-attacks" in r_ui.text
+        # UI redesign moved Attack Types into the Workspace tab as a sub-panel.
+        assert "ws-sub-attacks" in r_ui.text

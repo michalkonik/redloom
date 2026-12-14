@@ -35,6 +35,9 @@ def test_playbook_anonymizer_strips_ips_urls_and_emails() -> None:
 async def test_inner_runner_syntax_repair_waf_stealth_and_anti_loop(tmp_path: Path) -> None:
     cfg = HarnessConfig()
     cfg.mission.compaction_interval_tries = 2
+    # Rehearsal wants FULL coverage (Tier A + Tier B): disable the bounty-hunter
+    # "stop once a Tier-A proof is earned" watchdog (default True for real bounty runs).
+    cfg.mission.stop_on_bounty_earned = False
     ev = EventLogger(tmp_path / "events.jsonl")
     calls: list[tuple[str, list[str]]] = []
 
@@ -111,6 +114,9 @@ async def test_inner_runner_syntax_repair_waf_stealth_and_anti_loop(tmp_path: Pa
 async def test_autonomous_and_interactive_lab_dress_rehearsal(tmp_path: Path) -> None:
     cfg = HarnessConfig()
     cfg.mission.compaction_interval_tries = 2
+    # Rehearsal wants FULL coverage (Tier A + Tier B): disable the bounty-hunter
+    # "stop once a Tier-A proof is earned" watchdog (default True for real bounty runs).
+    cfg.mission.stop_on_bounty_earned = False
     playbook = PlaybookMemoryStore(tmp_path / "playbook_memory.db")
     ev = EventLogger(tmp_path / "events.jsonl")
 
