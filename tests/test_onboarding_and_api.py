@@ -169,7 +169,7 @@ async def test_fastapi_endpoints_diagnostics_models_onboarding_and_missions(tmp_
             # 1. Index HTML serves cleanly
             r_idx = await client.get("/")
             assert r_idx.status_code == 200
-            assert "Bounties Hunter" in r_idx.text
+            assert "RedLoom" in r_idx.text
 
             # 2. Startup diagnostics detected previous crash & proposed config changes!
             r_diag = await client.get("/api/diagnostics/startup")

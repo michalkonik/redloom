@@ -1,4 +1,4 @@
-# Bounties Hunter — Chronological Development Task Backlog
+# RedLoom — Chronological Development Task Backlog
 
 **Source Roadmap:** [BOUNTY_EFFECTIVENESS_ROADMAP.md](./BOUNTY_EFFECTIVENESS_ROADMAP.md)  
 **Created:** 2026-12-13  
@@ -110,7 +110,7 @@ When assigning a task (e.g., *"Execute `TASK-04` from `docs/plans/DEVELOPMENT_TA
 ### `TASK-02` — Automated Benchmark Runner (`harness bench`) & `scoreboard.tsv`
 - **Phase:** Phase 0
 - **Depends On:** `TASK-01`
-- **Goal:** Implement `harness bench --suite quick|full` to run `bounties-hunter` against the local benchmark catalog and track empirical progress across every PR.
+- **Goal:** Implement `harness bench --suite quick|full` to run `redloom` against the local benchmark catalog and track empirical progress across every PR.
 - **Files to Create / Modify:**
   - `harness/core/benchmark.py`
   - `harness/cli.py` (add `bench` subcommand)
@@ -174,7 +174,7 @@ When assigning a task (e.g., *"Execute `TASK-04` from `docs/plans/DEVELOPMENT_TA
 ### `TASK-05` — Build `Shannon` Control Plane (`shannonctl.py`) & Adapter
 - **Phase:** Phase 1
 - **Depends On:** `TASK-03`
-- **Goal:** Replace the stub `SubHarnessAdapter("shannon")` with a real control plane for `~/.tools/src/shannon` (KeygraphHQ Shannon) so `bounties-hunter` can orchestrate white-box source-to-live-verification workflows using local `llama-swap`.
+- **Goal:** Replace the stub `SubHarnessAdapter("shannon")` with a real control plane for `~/.tools/src/shannon` (KeygraphHQ Shannon) so `redloom` can orchestrate white-box source-to-live-verification workflows using local `llama-swap`.
 - **Files to Create / Modify:**
   - `harness/tools/shannonctl.py`
   - `harness/adapters/shannon.py`
@@ -196,7 +196,7 @@ When assigning a task (e.g., *"Execute `TASK-04` from `docs/plans/DEVELOPMENT_TA
 ### `TASK-06` — Build Managed `HexStrike AI` Loopback Bridge (`hexstrikectl.py`)
 - **Phase:** Phase 1
 - **Depends On:** `TASK-03`
-- **Goal:** Bridge `~/.tools/src/hexstrike-ai` (`hexstrike_server.py`, already installed with its own `.venv`) as an on-demand, loopback-only managed sub-harness exposing curated specialist workflows to `bounties-hunter`.
+- **Goal:** Bridge `~/.tools/src/hexstrike-ai` (`hexstrike_server.py`, already installed with its own `.venv`) as an on-demand, loopback-only managed sub-harness exposing curated specialist workflows to `redloom`.
 - **Files to Create / Modify:**
   - `harness/tools/hexstrikectl.py`
   - `harness/adapters/hexstrike.py`
@@ -253,7 +253,7 @@ When assigning a task (e.g., *"Execute `TASK-04` from `docs/plans/DEVELOPMENT_TA
 ### `TASK-09` — Managed `mitmproxy` Capture Daemon & SQLite Captured Traffic Store
 - **Phase:** Phase 2
 - **Depends On:** `TASK-00`
-- **Goal:** Give `bounties-hunter` full visibility into modern SPA/API network traffic by running a managed `mitmdump` capture proxy that records every in-scope HTTP/HTTPS/GraphQL/WebSocket exchange into SQLite.
+- **Goal:** Give `redloom` full visibility into modern SPA/API network traffic by running a managed `mitmdump` capture proxy that records every in-scope HTTP/HTTPS/GraphQL/WebSocket exchange into SQLite.
 - **Files to Create / Modify:**
   - `harness/tools/proxy_capture.py` (daemon manager + `mitmproxy` addon script)
   - `schemas/mission.sql` (add `captured_traffic` and `session_vault_refs` tables)

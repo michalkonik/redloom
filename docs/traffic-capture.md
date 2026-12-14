@@ -1,6 +1,6 @@
 # Managed `mitmproxy` Traffic Capture & Session Vault
 
-Bounties Hunter uses a per-mission managed `mitmdump` capture proxy (`harness/tools/proxy_capture.py` + `harness/tools/mitm_capture_addon.py`) to record every in-scope HTTP, HTTPS, GraphQL, and WebSocket exchange into `mission.db` while keeping sensitive credentials isolated in a `0600` Session Vault.
+RedLoom uses a per-mission managed `mitmdump` capture proxy (`harness/tools/proxy_capture.py` + `harness/tools/mitm_capture_addon.py`) to record every in-scope HTTP, HTTPS, GraphQL, and WebSocket exchange into `mission.db` while keeping sensitive credentials isolated in a `0600` Session Vault.
 
 ---
 

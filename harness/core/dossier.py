@@ -387,7 +387,7 @@ class TargetDossierStore:
         """Render the complete incremental target dossier as Markdown."""
         snap = self.build_snapshot(missions)
         lines = [
-            "# Bounties Hunter — Target Findings & Dossier",
+            "# RedLoom — Target Findings & Dossier",
             "",
             f"- **Targets documented:** {snap['total_targets']}",
             f"- **Verified Tier A/B findings:** {snap['total_verified_findings']}",

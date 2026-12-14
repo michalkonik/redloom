@@ -1,11 +1,11 @@
 ---
 name: pen-test-app
-description: Authorized web and API penetration test (pen-test) workflow proving unauthorized access, auth bypass, IDOR, SQLi, or CVE exposure via bounties-hunter. Input - target URL/repo, scope allowlist, and objective.
+description: Authorized web and API penetration test (pen-test) workflow proving unauthorized access, auth bypass, IDOR, SQLi, or CVE exposure via redloom. Input - target URL/repo, scope allowlist, and objective.
 ---
 # /pen-test-app
 
 ## Purpose
-Run a deterministic, non-destructive security assessment of an owned or explicitly authorized web/API application using the local `bounties-hunter` harness.
+Run a deterministic, non-destructive security assessment of an owned or explicitly authorized web/API application using the local `redloom` harness.
 
 ## Workflow
 1. Confirm target scope allowlist (`allowlist.json`, `non_destructive_only: true`) and Autonomy Mode (`interactive`, `semi-autonomous`, or `autonomous`).

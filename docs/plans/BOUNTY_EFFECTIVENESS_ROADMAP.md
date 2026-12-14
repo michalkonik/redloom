@@ -1,7 +1,7 @@
-# Bounties Hunter — Master Effectiveness Roadmap (From Scanner to Paid Bounties)
+# RedLoom — Master Effectiveness Roadmap (From Scanner to Paid Bounties)
 
 **Prepared:** 2026-12-13  
-**Objective:** Transform `bounties-hunter` from a harness that executes 60–120 surface checks with zero qualifying rewards into a **high-ROI, proof-by-exploitation bug bounty orchestration platform** that consistently uncovers, chains, and verifies real reward-qualifying vulnerabilities.
+**Objective:** Transform `redloom` from a harness that executes 60–120 surface checks with zero qualifying rewards into a **high-ROI, proof-by-exploitation bug bounty orchestration platform** that consistently uncovers, chains, and verifies real reward-qualifying vulnerabilities.
 
 ---
 
@@ -13,7 +13,7 @@
 
 That document (`docs/plans/AI Agent Threat Assessment & Web App Security Architecture (2026).md`) is a **defensive CISO threat briefing** describing 12 real-world offensive AI attack vectors across Tiers 1–4. Auditing it against our current codebase and real bug-bounty rules shows:
 
-| 2026 CISO Doc Angle | Current `bounties-hunter` Status | Bug Bounty Applicability & Verdict |
+| 2026 CISO Doc Angle | Current `redloom` Status | Bug Bounty Applicability & Verdict |
 | :--- | :--- | :--- |
 | **1.1 Unauthenticated APIs, Shadow Subdomains & Origin IPs** | Partially built (`tier1_surface.py`: `surface_enum`, `origin_ip`) | **KEEP & DEEPEN.** Add continuous CT-log / subdomain diffing and exposed BaaS/Firebase/Supabase/GraphQL key extraction from JS bundles. |
 | **1.2 Side-Door Portals & Self-Hosted Tools** | Partially built (`tier1_surface.py`: `side_door_probe`) | **KEEP & DEEPEN.** Focus on real auxiliary subdomains (`staging.*`, `partner.*`, `jira.*`, `grafana.*`, `metabase.*`), not random root paths. |
@@ -28,18 +28,18 @@ That document (`docs/plans/AI Agent Threat Assessment & Web App Security Archite
 | **4.2 EDR Evasion, Kernel Exploit Compilation & VPC Pivoting** | Not built | **WRONG LAYER** for web/SaaS bounties (post-exploitation red-teaming, not initial bounty access). |
 | **4.3 Sandbox Escape via 18k Covert Wiki Edits / Homoglyphs** | Not built | **NOISY / DISQUALIFYING** (except narrow RFC-9110 GET-mutates-state CSRF/method-override checks and Unicode normalization auth-bypass checks). |
 
-**Core conclusion:** Adding 20 more theoretical attack types to a blind, stateless CLI loop will still yield **$0**. The reason `bounties-hunter` does not earn rewards today is **architectural**, not a shortage of attack-type labels.
+**Core conclusion:** Adding 20 more theoretical attack types to a blind, stateless CLI loop will still yield **$0**. The reason `redloom` does not earn rewards today is **architectural**, not a shortage of attack-type labels.
 
 ---
 
-### 1.2 Brutal Root-Cause Diagnosis: Why `bounties-hunter` Finds Zero Paid Bugs Today
+### 1.2 Brutal Root-Cause Diagnosis: Why `redloom` Finds Zero Paid Bugs Today
 
-A direct audit of `bounties-hunter` (orchestrator, planner, adapters, runner, and `~/.tools/`) exposes **7 structural bottlenecks**:
+A direct audit of `redloom` (orchestrator, planner, adapters, runner, and `~/.tools/`) exposes **7 structural bottlenecks**:
 
 1. **Stateless CLI Blindness (No Eyes, No Browser, No Intercepting Proxy):**
    - Today the harness fires blind stateless CLI scanners (`httpx`, `nuclei`, `katana`, `ffuf`, `arjun`, `sqlmap`, `dalfox`) at root URLs.
    - Modern bounty targets (e.g., Element/Matrix SPAs, React/Next.js/Vue dashboards, Allegro, Decathlon, Doctolib) execute almost all business logic through **authenticated XHR/Fetch/GraphQL/WebSocket APIs** loaded dynamically inside JavaScript bundles.
-   - `mitmproxy` (`~/.tools/venvs/mitmproxy/bin/mitmdump`) and `playwright` (`~/.tools/venvs/theharvester/bin/playwright`) are **already on this machine**, yet neither is wired into `bounties-hunter`.
+   - `mitmproxy` (`~/.tools/venvs/mitmproxy/bin/mitmdump`) and `playwright` (`~/.tools/venvs/theharvester/bin/playwright`) are **already on this machine**, yet neither is wired into `redloom`.
 2. **Secondary AI Harnesses Are Mostly Hollow Shells on Disk:**
    - The harness is supposed to *orchestrate* best-in-class secondary harnesses, yet our audit found:
      - **`~/.tools/venvs/strix/bin/` is EMPTY** — `strix` was never actually installed in its venv, so `strixctl` never ran during live missions!
@@ -51,7 +51,7 @@ A direct audit of `bounties-hunter` (orchestrator, planner, adapters, runner, an
      - **`interactsh-client`** is **not installed at all**, making blind SSRF, blind XXE, blind XSS, and OOB RCE completely invisible.
 3. **No Custom HTTP Repeater or Sandboxed Python Exploit Runner:**
    - Every iteration in `planner.py` forces `qwen3.8` to pick a rigid CLI tool + fixed flags (`PlannedAction`).
-   - Winning agents (XBOW, Strix, Shannon, CAI) and human hunters spend 80% of their exploitation time **modifying single HTTP requests** (swapping tokens, IDs, HTTP verbs, JSON keys, JWT claims, sending HTTP/2 parallel bursts) and running **10–40 line custom Python PoC scripts**, observing the exact diff, and iterating. `bounties-hunter` currently has no Repeater tool and no Python PoC execution sandbox.
+   - Winning agents (XBOW, Strix, Shannon, CAI) and human hunters spend 80% of their exploitation time **modifying single HTTP requests** (swapping tokens, IDs, HTTP verbs, JSON keys, JWT claims, sending HTTP/2 parallel bursts) and running **10–40 line custom Python PoC scripts**, observing the exact diff, and iterating. `redloom` currently has no Repeater tool and no Python PoC execution sandbox.
 4. **No Real Multi-Account Auth Session Broker ("Autorize-in-a-Box"):**
    - `tier2_auth.py` tries to guess `/api/auth/login` with raw HTTP POSTs and immediately fails on SPA forms, CSRF tokens, SSO/OIDC, Firebase Auth, email verification, or CAPTCHAs.
    - Without persistent, browser-backed **Account A (owner/high-tier)** and **Account B (attacker/low-tier)** session states, the #1 highest-payout class on modern web apps (**BOLA/IDOR, BFLA, vertical/horizontal privilege escalation, tier bypass**) is unreachable.
@@ -74,7 +74,7 @@ Research across **HackerOne, Bugcrowd, Intigriti, YesWeHack, CERT Polska (`hack.
 1. **The "AI Slop" Backlash & Proof-by-Exploitation Bar:**
    - Platforms saw an explosion of low-effort LLM-written scanner reports. Triage teams tightened rules dramatically: **theoretical findings, missing headers, informational nuclei hits, and unverified scanner dumps are auto-closed as Informative/N/A and penalize researcher signal**.
    - Many programs (e.g., **Allegro on Intigriti**: staging-only, max **5 req/s**; **Infomaniak / Swiss Post on YesWeHack**: no noisy/high-volume automated scanners; **CERT Polska `hack.cert.pl`** launched Nov 2026 covering GOV.PL & mSzyfr under Polish Art. 269c safe harbor: strict no-DoS, no data exfiltration) will **disqualify or ban** noisy brute-force scans.
-   - **Rule for `bounties-hunter`:** Precision, low-rate, hypothesis-driven, PoC-verified testing beats high-volume scanning every time.
+   - **Rule for `redloom`:** Precision, low-rate, hypothesis-driven, PoC-verified testing beats high-volume scanning every time.
 
 2. **Vulnerability Classes That Actually Command Real Cash Payouts:**
    - **BOLA / IDOR, BFLA & Multi-Tenant / Tier Authorization Bypasses:** Highest practical hit-rate for web/SaaS bounties. Scanners miss them because they require **ownership context and multi-account state**.
@@ -86,14 +86,14 @@ Research across **HackerOne, Bugcrowd, Intigriti, YesWeHack, CERT Polska (`hack.
 
 ### 2.2 What Winning AI Pentesting Systems Do Differently
 
-| System | Core Breakthrough That Earns Real Exploits | How `bounties-hunter` Should Use or Adopt It |
+| System | Core Breakthrough That Earns Real Exploits | How `redloom` Should Use or Adopt It |
 | :--- | :--- | :--- |
 | **XBOW** (#1 HackerOne US leaderboard in 90 days; ~1,060 verified bugs incl. 54 Critical, 242 High) | Persistent **Coordinator** + **short-lived focused attack workers** (no context rot) + **steerable headless browser** + **independent deterministic PoC validator** ("zero false positives"). Benchmarked continuously on 104 Dockerized challenges (`xbow-engineering/validation-benchmarks`). | **Adopt architecture & benchmark:** Short-lived specialist workers, independent PoC validator, and local XBOW/crAPI/JuiceShop benchmark suite. |
 | **Keygraph Shannon** (open-source; up to 96% on XBOW benchmark) | **White-box source-to-live-exploit correlation** via Temporal durable workflows: reads source code, traces data flows to sinks, then executes live browser/CLI exploits to prove reachability. *"No exploit, no report."* | **Orchestrate directly** whenever target source code, OSS repo, WordPress plugin, or decompiled JS sourcemaps are available. |
 | **Strix** (`usestrix/strix`, Apache-2.0) | **Hierarchical manager-worker multi-agent graph** inside a **Docker sandbox** with shell, Python runtime, headless browser, and intercepting proxy. Strictly PoC-validated findings. | **Fix installation & orchestrate directly** as our primary autonomous black-box deep-exploitation sub-harness (routed to local `qwen3.8-flash-next-uncensored-2`). |
-| **Alias Robotics CAI** | Modular **ReAct tool-use + shell/Python execution loop** with pluggable LLMs excelling at iterative multi-step exploit chaining (HTB/PortSwigger/API/IoT). | **Adopt pattern:** Give `bounties-hunter`'s own workers an interactive HTTP Repeater + sandboxed Python PoC runner. |
+| **Alias Robotics CAI** | Modular **ReAct tool-use + shell/Python execution loop** with pluggable LLMs excelling at iterative multi-step exploit chaining (HTB/PortSwigger/API/IoT). | **Adopt pattern:** Give `redloom`'s own workers an interactive HTTP Repeater + sandboxed Python PoC runner. |
 | **HexStrike AI v6.0** (already cloned in `~/.tools/src/hexstrike-ai`) | **MCP/HTTP server exposing 150+ security tools & 12 specialized agents** with structured tool invocation. | **Bridge on-demand** as a managed local MCP/HTTP worker service for specialized network/web/binary chains. |
-| **Modern Human Pro Stack (Playwright MCP + Caido/Burp MCP + Autorize + Interactsh)** | Headless/assisted browser drives real SPA flows → proxy captures full HTTP/GraphQL/WS traffic into a **Directed API Graph** → `Autorize` replays every request across roles → `Interactsh` catches blind OOB callbacks → HTTP/2 single-packet repeater hits race conditions. | **Build natively** in `bounties-hunter` using **Playwright + `mitmproxy` (already installed!) + `interactsh` + HTTP/2 Repeater**, feeding our shared Attack Knowledge Graph. |
+| **Modern Human Pro Stack (Playwright MCP + Caido/Burp MCP + Autorize + Interactsh)** | Headless/assisted browser drives real SPA flows → proxy captures full HTTP/GraphQL/WS traffic into a **Directed API Graph** → `Autorize` replays every request across roles → `Interactsh` catches blind OOB callbacks → HTTP/2 single-packet repeater hits race conditions. | **Build natively** in `redloom` using **Playwright + `mitmproxy` (already installed!) + `interactsh` + HTTP/2 Repeater**, feeding our shared Attack Knowledge Graph. |
 
 ### 2.3 Primary Sources Referenced
 - XBOW Architecture & Validation Benchmark (`xbow-engineering/validation-benchmarks`, 104 Docker challenges; XBOW HackerOne results, 2025–2026) — `https://xbow.com/`, `https://github.com/xbow-engineering/validation-benchmarks`
@@ -110,13 +110,13 @@ Research across **HackerOne, Bugcrowd, Intigriti, YesWeHack, CERT Polska (`hack.
 
 ## 3. Target End-State Architecture ("Orchestrate + Connect the Dots + Prove")
 
-`bounties-hunter` should **NOT** rebuild every scanner or sub-agent from scratch. Its unique superpower on our **128 GB RAM / 4x GPU / dual-`qwen3.8` rig** is being the **Master Orchestrator, Shared Memory/Graph Brain, Session & Traffic Hub, and Independent Proof Verifier** that feeds rich context *into* specialized harnesses and connects their outputs into reward-qualifying exploit chains.
+`redloom` should **NOT** rebuild every scanner or sub-agent from scratch. Its unique superpower on our **128 GB RAM / 4x GPU / dual-`qwen3.8` rig** is being the **Master Orchestrator, Shared Memory/Graph Brain, Session & Traffic Hub, and Independent Proof Verifier** that feeds rich context *into* specialized harnesses and connects their outputs into reward-qualifying exploit chains.
 
 ```mermaid
 flowchart TB
     OP["Operator + Bounty Brief (BP-XXXX.md)\nScope, Rewards, Rate Limits, Accounts"] --> COORD
 
-    subgraph RIG["Bounties Hunter Core (Localhost 127.0.0.1:8787 | Dual qwen3.8: 4 Parallel Slots)"]
+    subgraph RIG["RedLoom Core (Localhost 127.0.0.1:8787 | Dual qwen3.8: 4 Parallel Slots)"]
         COORD["Master Coordinator & Strategy Brain\n(Bounty-ROI Planner + Policy/RPS Guard)"]
         GRAPH[("Persistent Attack Knowledge Graph\nHosts | Routes | API Graph | Params | Sessions\nObject IDs | Tech+Versions | CVEs | Secrets | Chains")]
         VERIF["Independent Adversarial PoC Verifier\n(Fresh Context | Replays Clean cURL/Python PoC\nChecks BP-XXXX.md Reward Criteria)"]
@@ -161,10 +161,10 @@ flowchart TB
 
 ### 3.1 Four Core Orchestration Pillars (Zero Improvisation, Maximum Leverage)
 
-To ensure `bounties-hunter` operates reliably and earns consistent bug-bounty rewards without hallucinating or improvising weak single-tool checks, the architecture enforces four strict engineering pillars:
+To ensure `redloom` operates reliably and earns consistent bug-bounty rewards without hallucinating or improvising weak single-tool checks, the architecture enforces four strict engineering pillars:
 
 #### Pillar 1: Deep Arsenal of Tools & Complex Secondary Harnesses
-`bounties-hunter` acts as the **meta-orchestrator** over both deterministic security utilities and autonomous specialist sub-harnesses, ensuring every tool is genuinely installed, health-checked via `HostDoctor`, and routed to local `llama-swap`:
+`redloom` acts as the **meta-orchestrator** over both deterministic security utilities and autonomous specialist sub-harnesses, ensuring every tool is genuinely installed, health-checked via `HostDoctor`, and routed to local `llama-swap`:
 - **Autonomous Secondary AI Harnesses:** `Strix` (black-box multi-agent Docker assessment), `Shannon` (white-box source-to-live verification), `HexStrike AI` (MCP server exposing 150+ tools & specialist workflows), `Vulnhuntr` (static call-graph auditing), `STRIDE-GPT` (architecture threat modeling), and `deep_profiler` (stack + library + OSV advisory inventory).
 - **Dynamic Capture & Protocol Tooling:** `Playwright` (stateful SPA navigation & assisted login), `mitmproxy` (traffic capture & API graph extraction), `Interactsh` (out-of-band callback telemetry), `Schemathesis` (OpenAPI/GraphQL schema fuzzing), `jwt_tool` (token configuration audit), `Nuclei` / `Katana` / `Subfinder` / `Httpx` / `Ffuf` / `Arjun` / `Dalfox` / `SQLMap` / `Semgrep` / `Trivy` / `Nmap` / `TestSSL`.
 
@@ -189,7 +189,7 @@ Every assessment type in the **Attack Catalog** is backed by a machine-readable 
 - **`chain_exits`**: Typed `WeakSignal` outputs emitted on partial success that automatically trigger higher-severity multi-step chain blueprints.
 
 #### Pillar 4: Pre-Designed Multi-Stage Chains & Parallel DAG Execution
-Single-issue scanners miss the highest payouts; `bounties-hunter` maintains a dedicated **Multi-Stage Chain Library** (`playbooks/chains/`) executed via a **Parallel DAG Scheduler** built for our **128 GB RAM / dual `qwen3.8` rig (4 concurrent LLM slots + bounded parallel deterministic tool workers)**:
+Single-issue scanners miss the highest payouts; `redloom` maintains a dedicated **Multi-Stage Chain Library** (`playbooks/chains/`) executed via a **Parallel DAG Scheduler** built for our **128 GB RAM / dual `qwen3.8` rig (4 concurrent LLM slots + bounded parallel deterministic tool workers)**:
 - **Parallel Fan-Out by Surface & Specialty:**
   - *Lane 1 (`qwen3.8` #1, slot 1):* Stateful Browser + `mitmproxy` + JS/SourceMap Reverse Engineering.
   - *Lane 2 (`qwen3.8` #1, slot 2):* Dual-Account Access Control (`autorize_engine`) + Token/OAuth/Tier Logic Verification.
@@ -220,7 +220,7 @@ Single-issue scanners miss the highest payouts; `bounties-hunter` maintains a de
    - **OWASP Juice Shop** (SPA with JS-bundle hidden endpoints, Auth bypass, SQLi, XSS, business logic).
    - **15–20 selected challenges from `xbow-engineering/validation-benchmarks`** covering IDOR, Auth Bypass, SSRF, SQLi, SSTI, XXE, JWT, GraphQL, Business Logic, and Race Conditions.
 2. Add CLI command `harness bench --suite quick|full`:
-   - Runs `bounties-hunter` against each benchmark target with a capped budget.
+   - Runs `redloom` against each benchmark target with a capped budget.
    - Scores **True Positive Verified Exploits (flags / oracle matches)**, **False Positive Rate (target: 0%)**, **Time-to-First-Valid-Bug**, and **Cost/Tokens**.
    - Appends results to `benchmarks/scoreboard.tsv` so every PR proves whether effectiveness went UP or DOWN.
 
@@ -229,7 +229,7 @@ Single-issue scanners miss the highest payouts; `bounties-hunter` maintains a de
 ---
 
 ### Phase 1: Make Orchestrated Secondary Harnesses Actually Work — *Week 1*
-**Why second:** `bounties-hunter` already sits on top of Strix, Shannon, HexStrike AI, Vulnhuntr, Schemathesis, and `jwt_tool` — fixing and wiring them delivers an immediate massive capability jump without reinventing wheels.
+**Why second:** `redloom` already sits on top of Strix, Shannon, HexStrike AI, Vulnhuntr, Schemathesis, and `jwt_tool` — fixing and wiring them delivers an immediate massive capability jump without reinventing wheels.
 
 **Concrete Deliverables:**
 1. **Repair & Verify `Strix` (`~/.tools/venvs/strix`):**
@@ -237,7 +237,7 @@ Single-issue scanners miss the highest payouts; `bounties-hunter` maintains a de
    - Verify `strixctl.py` routes `STRIX_LLM` / `LLM_API_BASE` directly to our 2nd local `qwen3.8` instance (`qwen3.8-flash-next-uncensored-2` via `llama-swap`), passes discovered endpoints/cookies/bounty brief as context, and cleanly ingests `strix_runs/**` PoCs into `candidate_findings`.
 2. **Build Real `Shannon` Control Plane (`harness/tools/shannonctl.py` + adapter):**
    - Finish setup of `~/.tools/src/shannon` (Node/pnpm/Docker/Temporal or CLI runner) pinned to local OpenAI-compatible `llama-swap`.
-   - Implement `start / status / collect / stop` (matching `strixctl.py` pattern): whenever a target has open-source code, a cloned repo, or decompiled JS sourcemaps, `bounties-hunter` launches Shannon with `(repo_path, live_target_url, auth_config)` and ingests its verified PoC reports.
+   - Implement `start / status / collect / stop` (matching `strixctl.py` pattern): whenever a target has open-source code, a cloned repo, or decompiled JS sourcemaps, `redloom` launches Shannon with `(repo_path, live_target_url, auth_config)` and ingests its verified PoC reports.
 3. **Build Managed `HexStrike AI` Bridge (`harness/tools/hexstrikectl.py` + MCP/HTTP client):**
    - On-demand startup/shutdown of `~/.tools/src/hexstrike-ai/hexstrike_server.py` on loopback (`127.0.0.1`), controlled by `ResourceGuard` so it never leaks RAM when idle.
    - Expose curated high-value HexStrike capabilities as clean callable actions in the orchestrator tool catalog.
@@ -253,7 +253,7 @@ Single-issue scanners miss the highest payouts; `bounties-hunter` maintains a de
 ---
 
 ### Phase 2: Give the Harness Eyes — Stateful Browser (`Playwright`) + `mitmproxy` + JS/SourceMap Reverse Engineering — *Week 2*
-**Why third:** Without seeing real SPA traffic, cookies, and hidden JS API endpoints, both `bounties-hunter` and its sub-harnesses are fighting blindfolded.
+**Why third:** Without seeing real SPA traffic, cookies, and hidden JS API endpoints, both `redloom` and its sub-harnesses are fighting blindfolded.
 
 **Concrete Deliverables:**
 1. **Managed `mitmproxy` Traffic Capture Daemon (`harness/tools/proxy_capture.py`):**
@@ -298,7 +298,7 @@ Single-issue scanners miss the highest payouts; `bounties-hunter` maintains a de
    - Implements PortSwigger's HTTP/2 single-packet multiplexing technique (using `h2` / raw TLS socket framing: send all headers + body minus final 1 byte, then flush final DATA frames in one TCP packet) against high-value state-changing endpoints (coupons, referrals, credits, invites, tier upgrades, password resets, voting/limits).
    - Verifies race success by comparing before/after account state (e.g., balance/coupon usage count > 1).
 
-**Exit Gate:** `bounties-hunter` autonomously discovers and proves BOLA/IDOR, BFLA, Mass Assignment, JWT manipulation, and Race Condition vulnerabilities on **OWASP crAPI** with **0 false positives**.
+**Exit Gate:** `redloom` autonomously discovers and proves BOLA/IDOR, BFLA, Mass Assignment, JWT manipulation, and Race Condition vulnerabilities on **OWASP crAPI** with **0 false positives**.
 
 ---
 
@@ -349,7 +349,7 @@ Single-issue scanners miss the highest payouts; `bounties-hunter` maintains a de
      - Only findings that pass independent replay are promoted to `TIER_A` and written into `reports/REP-XXXX.md` in the GitHub vault!
 5. **Per-Program Policy & Rate-Limit Enforcer (`harness/policy/rate_and_rules.py`):**
    - Parses exact rate limits (`max_rps`, e.g., Allegro = `5 req/s`), required custom headers (`X-Bug-Bounty`, `User-Agent`), staging-only restrictions, and "no noisy scanners" flags directly from `BP-XXXX.md`.
-   - Enforces a global token-bucket RPS limiter across **all** native tools, `http_repeater`, Playwright, `mitmproxy`, and sub-harnesses so `bounties-hunter` **never** gets banned or disqualified from a bounty program.
+   - Enforces a global token-bucket RPS limiter across **all** native tools, `http_repeater`, Playwright, `mitmproxy`, and sub-harnesses so `redloom` **never** gets banned or disqualified from a bounty program.
 
 **Exit Gate:** Full benchmark run (`harness bench --suite full`) achieves **≥65% exploit capture rate** across `crAPI`, `Juice Shop`, and 15+ `XBOW` challenges with **0% false positives**, and automatically demonstrates at least 2 multi-step chained exploits.
 
@@ -392,7 +392,7 @@ Single-issue scanners miss the highest payouts; `bounties-hunter` maintains a de
 
 Even a world-class harness yields poor ROI if pointed at the wrong targets. Combine the technical roadmap above with this **Target Portfolio Strategy**:
 
-| Priority Tier | Target Category | Why `bounties-hunter` Has an Unfair Advantage Here | Example Destinations (from `docs/plans/security_bounty_portals.md`) |
+| Priority Tier | Target Category | Why `redloom` Has an Unfair Advantage Here | Example Destinations (from `docs/plans/security_bounty_portals.md`) |
 | :--- | :--- | :--- | :--- |
 | **Tier 1 (Start Here)** | **Open-Source / White-Box Cash Bounties** | Source code + **Shannon + Vulnhuntr + Semgrep + Patch-Diff + local `qwen3.8`** = 10x higher hit rate than black-box scanning, zero WAF headaches, deterministic local PoCs. | **Patchstack** (WordPress plugins/themes), **Huntr** (AI/ML OSS), **CERT Polska `hack.cert.pl`** OSS components (e.g., Matrix/Synapse/Element for mSzyfr), **GitHub / OSS programs** on HackerOne/YesWeHack. |
 | **Tier 2** | **Authenticated Mid-Size European SaaS / E-Commerce (with 2 Real Test Accounts)** | Human-assisted 30-second login + **Playwright + `mitmproxy` + Autorize BOLA/BFLA + HTTP/2 Races** skips 95% of automated scanner competition. | **Intigriti** & **YesWeHack** European public/private programs (e.g., Allegro staging, Decathlon, Doctolib, vidaXL, MediaMarktSaturn, BlaBlaCar, Swiss/DE/FR mid-market programs). |

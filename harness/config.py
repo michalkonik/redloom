@@ -1,4 +1,4 @@
-"""Configuration loader for bounties-hunter."""
+"""Configuration loader for redloom."""
 
 from __future__ import annotations
 

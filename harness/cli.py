@@ -1,4 +1,4 @@
-"""CLI entrypoint for bounties-hunter (`harness serve`, `harness setup`, `harness doctor`, `harness diagnostics`)."""
+"""CLI entrypoint for redloom (`harness serve`, `harness setup`, `harness doctor`, `harness diagnostics`)."""
 
 from __future__ import annotations
 
@@ -37,7 +37,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     rt: HarnessRuntime = app.state.runtime
     preview_report = StartupDiagnosticsAnalyzer(rt.event_logger, cfg).analyze_previous_run(emit_event=False)
     print(preview_report.format_cli_banner())
-    print(f"Starting Bounties Hunter localhost UI at http://{cfg.server.host}:{cfg.server.port}")
+    print(f"Starting RedLoom localhost UI at http://{cfg.server.host}:{cfg.server.port}")
     uvicorn.run(app, host=cfg.server.host, port=cfg.server.port, log_level="info")
     return 0
 
@@ -49,7 +49,7 @@ def _cmd_doctor(args: argparse.Namespace) -> int:
     if args.json:
         print(json.dumps(diag.to_dict(), indent=2))
         return 0
-    print(f"=== Bounties Hunter Host Doctor ({diag.os_name} {diag.architecture}) ===")
+    print(f"=== RedLoom Host Doctor ({diag.os_name} {diag.architecture}) ===")
     print(f"RAM: {diag.ram_available_gb:.1f} / {diag.ram_total_gb:.1f} GB available | Disk free: {diag.disk_free_gb:.1f} GB")
     print(f"Docker daemon ready: {diag.docker_daemon_ready} | cybersec-kali image: {diag.kali_image_present}")
     print(f"WiFi monitor-mode capable: {diag.wifi_monitor_capable}")
@@ -84,7 +84,7 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     utility_model = args.utility_model or rec_llm.get("utility_model", cfg.llm.roles.utility_compactor)
 
     if not args.yes and sys.stdin.isatty():
-        print("=== Bounties Hunter AI-Orchestrated First-Run Setup ===")
+        print("=== RedLoom AI-Orchestrated First-Run Setup ===")
         entered_url = input(f"Local AI endpoint URL [{llm_url}]: ").strip()
         if entered_url:
             llm_url = entered_url
@@ -192,7 +192,7 @@ def _cmd_bench(args: argparse.Namespace) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(prog="harness", description="Bounties Hunter local security assessment harness")
+    parser = argparse.ArgumentParser(prog="harness", description="RedLoom local security assessment harness")
     parser.add_argument("--config", default=None, help="Path to config.yaml")
     sub = parser.add_subparsers(dest="command", required=True)
 

@@ -114,7 +114,7 @@ EXPENSIVE_ENDPOINT_MARKERS = (
     "query", "rag", "prompt", "stream",
 )
 
-USER_AGENT = "bounties-hunter-tier1/0.1"
+USER_AGENT = "redloom-tier1/0.1"
 
 # PaaS host-suffixes: a target like user.github.io makes derived *.github.io sweeps hammer
 # third-party tenants (out of mission scope, noisy for the provider). Reviewer M4.

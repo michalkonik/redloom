@@ -1,6 +1,6 @@
 ---
 name: pen-test-device
-description: Authorized endpoint, laptop, server, VM, or NAS security assessment verifying network exposure, share permissions, and OS/container CVEs via bounties-hunter. Input - target device host/IP.
+description: Authorized endpoint, laptop, server, VM, or NAS security assessment verifying network exposure, share permissions, and OS/container CVEs via redloom. Input - target device host/IP.
 ---
 # /pen-test-device
 

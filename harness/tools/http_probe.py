@@ -45,7 +45,7 @@ def run_probe(
     req_method = (method or "GET").strip().upper()
     if req_method not in ("GET", "HEAD", "OPTIONS", "POST"):
         req_method = "GET"
-    req_headers: dict[str, str] = {"User-Agent": "bounties-hunter-probe/0.1"}
+    req_headers: dict[str, str] = {"User-Agent": "redloom-probe/0.1"}
     for raw_hdr in headers or []:
         if ":" in raw_hdr:
             k, v = raw_hdr.split(":", 1)

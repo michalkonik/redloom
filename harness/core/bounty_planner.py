@@ -213,7 +213,7 @@ def _extract_bullets(section_text: str, limit: int = 30) -> list[str]:
 
 
 def parse_bounty_markdown(md_text: str, filename: str = "") -> BountyBriefContext:
-    """Parse a bounties-hunter or freeform bug bounty .md file into a BountyBriefContext."""
+    """Parse a redloom or freeform bug bounty .md file into a BountyBriefContext."""
     ctx = BountyBriefContext()
     if filename:
         ctx.raw_sources.append(filename)

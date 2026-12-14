@@ -1,6 +1,6 @@
 """Specialized Deep Target Profiling & Known-CVE Lookup Harness (`python3 -m harness.tools.deep_profiler`).
 
-Runs as a dedicated secondary profiling harness orchestrated by Bounties Hunter in Phase 0:
+Runs as a dedicated secondary profiling harness orchestrated by RedLoom in Phase 0:
 1. Fingerprints target architecture, web server, reverse proxy, framework, auth/OIDC, Matrix/Synapse/Element,
    GraphQL/OpenAPI, and metadata endpoints.
 2. Extracts client JS bundles, CDN script tags, source maps, and HTTP headers to identify exact
@@ -26,7 +26,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
-USER_AGENT = "bounties-hunter-deep-profiler/1.0"
+USER_AGENT = "redloom-deep-profiler/1.0"
 OSV_BATCH_URL = "https://api.osv.dev/v1/querybatch"
 OSV_VULN_URL = "https://api.osv.dev/v1/vulns/{vuln_id}"
 

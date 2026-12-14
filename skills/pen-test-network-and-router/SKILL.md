@@ -1,6 +1,6 @@
 ---
 name: pen-test-network-and-router
-description: Authorized LAN, WAN, IPv4/IPv6, and router admin plane security assessment via bounties-hunter. Input - router IP or CIDR allowlist.
+description: Authorized LAN, WAN, IPv4/IPv6, and router admin plane security assessment via redloom. Input - router IP or CIDR allowlist.
 ---
 # /pen-test-network-and-router
 

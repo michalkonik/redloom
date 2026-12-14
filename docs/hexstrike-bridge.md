@@ -1,10 +1,10 @@
 # HexStrike AI Managed Loopback Bridge (`hexstrikectl`)
 
-`bounties-hunter` bridges [HexStrike AI](https://github.com/0x4m4/hexstrike-ai) (`~/.tools/src/hexstrike-ai`) as an **on-demand, loopback-only managed sub-harness** (`harness/tools/hexstrikectl.py` + `harness/adapters/hexstrike.py`).
+`redloom` bridges [HexStrike AI](https://github.com/0x4m4/hexstrike-ai) (`~/.tools/src/hexstrike-ai`) as an **on-demand, loopback-only managed sub-harness** (`harness/tools/hexstrikectl.py` + `harness/adapters/hexstrike.py`).
 
 ## Why a Managed Loopback Bridge?
 
-Upstream `hexstrike_server.py` is a Flask HTTP API server that exposes 150+ endpoints and binds `0.0.0.0` by default when started directly. Running it unmanaged would expose a local command-execution surface on the LAN, consume RAM continuously while idle, and bypass `bounties-hunter`'s `ScopeGuard`.
+Upstream `hexstrike_server.py` is a Flask HTTP API server that exposes 150+ endpoints and binds `0.0.0.0` by default when started directly. Running it unmanaged would expose a local command-execution surface on the LAN, consume RAM continuously while idle, and bypass `redloom`'s `ScopeGuard`.
 
 `hexstrikectl.py` solves all four problems without patching upstream code:
 

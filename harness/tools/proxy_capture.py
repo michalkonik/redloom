@@ -360,7 +360,7 @@ class ProxyCaptureDaemon:
 
 
 def _cli(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="proxy_capture", description="Managed mitmproxy capture daemon for Bounties Hunter")
+    ap = argparse.ArgumentParser(prog="proxy_capture", description="Managed mitmproxy capture daemon for RedLoom")
     ap.add_argument("subcommand", choices=("start", "status", "stop", "set-account"))
     ap.add_argument("--mission-id", required=True)
     ap.add_argument("--mission-dir", required=True)

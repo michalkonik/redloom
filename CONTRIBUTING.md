@@ -1,6 +1,6 @@
-# Contributing to Bounties Hunter
+# Contributing to RedLoom
 
-Thank you for your interest in contributing to **Bounties Hunter**! This guide covers local development setup, architecture invariants, testing, and the pull request workflow.
+Thank you for your interest in contributing to **RedLoom**! This guide covers local development setup, architecture invariants, testing, and the pull request workflow.
 
 ## Core Safety & Design Invariants
 
@@ -16,8 +16,8 @@ Every contribution MUST preserve these non-negotiable invariants:
 ## Development Setup
 
 ```bash
-git clone https://github.com/michalkonik/bounties-hunter.git
-cd bounties-hunter
+git clone https://github.com/michalkonik/redloom.git
+cd redloom
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 ```
@@ -58,3 +58,7 @@ See [benchmarks/README.md](benchmarks/README.md) for full benchmark lab instruct
 ## Code of Conduct
 
 All contributors are expected to follow our [Code of Conduct](CODE_OF_CONDUCT.md).
+
+## Licensing of Contributions
+
+RedLoom is dual-licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE) for non-commercial use and a separate [Commercial License](COMMERCIAL_LICENSE.md) available via **Firehorse** ([www.firehorse.it](https://www.firehorse.it)). By submitting a pull request, you agree that your contributions may be distributed under both the non-commercial and commercial licenses of RedLoom.

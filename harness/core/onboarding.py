@@ -392,7 +392,7 @@ class OnboardingOrchestrator:
                     {
                         "role": "system",
                         "content": (
-                            "You are the onboarding setup orchestrator for the bounties-hunter local security assessment harness. "
+                            "You are the onboarding setup orchestrator for the redloom local security assessment harness. "
                             "Given the host machine diagnosis and default provisioning steps, return concise JSON with a clear "
                             "operator summary, any host-specific warnings (RAM, Docker, Go, WiFi), and the ordered setup steps."
                         ),

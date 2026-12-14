@@ -373,7 +373,7 @@ def create_app(
         finally:
             await rt.shutdown()
 
-    app = FastAPI(title="Bounties Hunter — Local Security Assessment Harness", lifespan=lifespan)
+    app = FastAPI(title="RedLoom — Local Security Assessment Harness", lifespan=lifespan)
     app.state.runtime = rt
 
     if STATIC_DIR.exists():

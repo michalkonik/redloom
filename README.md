@@ -1,13 +1,15 @@
-# Bounties Hunter
+# RedLoom
 
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: Source-Available + Commercial](https://img.shields.io/badge/License-PolyForm%20Noncommercial%20%2B%20Commercial-blue.svg)](LICENSE)
 [![Python 3.11+](https://img.shields.io/badge/Python-3.11%2B-3776AB.svg)](pyproject.toml)
 [![LLM: Local Only](https://img.shields.io/badge/LLM-Local%20Only%20(127.0.0.1)-22c55e.svg)](SECURITY.md)
 [![UI: Loopback Only](https://img.shields.io/badge/UI-127.0.0.1%20Loopback%20Only-0284c7.svg)](SECURITY.md)
 
-**Bounties Hunter** is an open-source, localhost-served (`127.0.0.1` only), multi-hour, self-improving penetration testing and security assessment harness powered strictly by local LLMs (`llama-swap`, Ollama, vLLM, or LM Studio — zero cloud APIs).
+**RedLoom** is a source-available, localhost-served (`127.0.0.1` only), multi-hour, self-improving penetration testing and security assessment harness powered strictly by local LLMs (`llama-swap`, Ollama, vLLM, or LM Studio — zero cloud APIs).
 
-> **Authorized Use Only:** Use Bounties Hunter only against systems you own, isolated local benchmark labs (`127.0.0.1`), or targets covered by explicit written authorization or bug bounty scope rules. See [SECURITY.md](SECURITY.md) for safety invariants and vulnerability reporting.
+> **Authorized Use Only:** Use RedLoom only against systems you own, isolated local benchmark labs (`127.0.0.1`), or targets covered by explicit written authorization or bug bounty scope rules. See [SECURITY.md](SECURITY.md) for safety invariants and vulnerability reporting.
+>
+> **Licensing:** Free for personal, hobbyist, and non-commercial use under the [PolyForm Noncommercial License 1.0.0](LICENSE). **Commercial usage requires a paid Commercial License** — contact **Firehorse** at [www.firehorse.it](https://www.firehorse.it) (see [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md)).
 
 ## Architecture Overview
 
@@ -64,8 +66,8 @@ flowchart LR
 
 ```bash
 # 1. Clone and install in a virtual environment
-git clone https://github.com/michalkonik/bounties-hunter.git
-cd bounties-hunter
+git clone https://github.com/michalkonik/redloom.git
+cd redloom
 python3 -m venv .venv
 .venv/bin/pip install -e ".[dev]"
 
@@ -126,4 +128,6 @@ bash scripts/provision_tools.sh
 - **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, safety invariants, and PR guidelines.
 - **Security Policy:** See [SECURITY.md](SECURITY.md) for authorized-use rules and private vulnerability reporting.
 - **Code of Conduct:** See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
-- **License:** Released under the [MIT License](LICENSE).
+- **License (Source-Available + Commercial Dual License):**
+  - **Personal / Hobbyist / Non-Commercial Use:** Free under the [PolyForm Noncommercial License 1.0.0](LICENSE).
+  - **Commercial Use:** Requires a paid Commercial License. Please contact **Firehorse** at **[www.firehorse.it](https://www.firehorse.it)** (details in [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md)).

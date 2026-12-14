@@ -48,7 +48,7 @@ from harness.tools.tier1_surface import (
 
 import httpx
 
-USER_AGENT = "bounties-hunter-tier2-auth/0.1"
+USER_AGENT = "redloom-tier2-auth/0.1"
 
 # ---------------------------------------------------------------- vocabulary
 

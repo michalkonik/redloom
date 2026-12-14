@@ -194,9 +194,9 @@ class ReportExporter:
                 {
                     "tool": {
                         "driver": {
-                            "name": "bounties-hunter",
+                            "name": "redloom",
                             "version": __version__,
-                            "informationUri": "https://github.com/michalkonik/bounties-hunter",
+                            "informationUri": "https://github.com/michalkonik/redloom",
                             "rules": rules,
                         }
                     },

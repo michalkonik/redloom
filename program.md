@@ -1,6 +1,6 @@
 # program.md — Declarative Agent Strategy & Security Assessment Rules
 
-This file — together with `playbooks/*.md` and `skills/*/SKILL.md` — is the **living, human-editable Markdown brain** of `bounties-hunter` (modeled on Karpathy's `autoresearch` `program.md` pattern). The Python runtime serves as the deterministic execution, safety, verification, and memory kernel; **you (the AI agent)** read these Markdown instructions dynamically at runtime and use your reasoning over the live installed Tool & Secondary Harness Catalog to achieve the mission goal.
+This file — together with `playbooks/*.md` and `skills/*/SKILL.md` — is the **living, human-editable Markdown brain** of `RedLoom` (modeled on Karpathy's `autoresearch` `program.md` pattern). The Python runtime serves as the deterministic execution, safety, verification, and memory kernel; **you (the AI agent)** read these Markdown instructions dynamically at runtime and use your reasoning over the live installed Tool & Secondary Harness Catalog to achieve the mission goal.
 
 ---
 

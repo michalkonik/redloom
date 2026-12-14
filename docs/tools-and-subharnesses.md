@@ -1,6 +1,6 @@
-# Tools & Secondary Harnesses Reference — Bounties Hunter
+# Tools & Secondary Harnesses Reference — RedLoom
 
-Bounties Hunter orchestrates four tiers of assessment capabilities through a single normalized `AdapterRegistry` (`harness/adapters/registry.py`):
+RedLoom orchestrates four tiers of assessment capabilities through a single normalized `AdapterRegistry` (`harness/adapters/registry.py`):
 
 1. **Built-in Zero-Dependency Python Probes** — shipped inside `harness/tools/` and always available regardless of host tooling.
 2. **First-Class Curated Tool Adapters** — structured CLI wrappers and deterministic output parsers in `harness/adapters/`.
@@ -50,7 +50,7 @@ These probes run on the harness's own Python interpreter (`binary_available()` i
 
 ## 3. Orchestrated Secondary Harnesses & Autonomous Sub-Agents
 
-Bounties Hunter routes local `llama-swap` roles (`config.yaml` → `llm.roles`) to autonomous security sub-harnesses and heavy external frameworks:
+RedLoom routes local `llama-swap` roles (`config.yaml` → `llm.roles`) to autonomous security sub-harnesses and heavy external frameworks:
 
 | Sub-Harness | Adapter / Control Plane | `llm.roles` Key | Layer | Execution Model & Purpose |
 |---|---|---|---|---|

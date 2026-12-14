@@ -1,4 +1,4 @@
-# Bounties Hunter — Local Cybersecurity Assessment Harness Configuration
+# RedLoom — Local Cybersecurity Assessment Harness Configuration
 # All AI calls remain strictly local via llama-swap (zero cloud APIs).
 
 server:
