@@ -44,6 +44,7 @@
 | `llm.base_url` | `http://127.0.0.1:8080/v1` | Local OpenAI-compatible `llama-swap` endpoint (cloud URLs refused). |
 | `llm.roles.*` | `qwen3.8-flash-next-uncensored` (`utility_compactor`: `gemma-4-26b-a4b-pool`) | Per-component model routing (`orchestrator`, `strix`, `shannon`, `stride_gpt`, `vulnhuntr`, `utility_compactor`), overridable live in the UI. |
 | `mission.min_iterations` / `max_iterations` | `50` / `60` | Bounded deep-assessment loop floor (before stagnation exit) and hard ceiling. |
+| `mission.max_stagnation_escalations` | `3` | Livelock cap: wave escalations on global stagnation before the mission reports instead of spinning. |
 | `mission.min_tries_per_area` / `max_technique_tiers` | `3` / `4` | Per-area breadth-first coverage depth and escalating `TECHNIQUE_TIERS` cap. |
 | `mission.profiling_enabled` / `profiling_iterations` | `true` / `5` | Phase 0 `TargetProfiler` toggle and step budget. |
 | `mission.chat_max_iterations` | `30` | Maximum ReAct tool iterations per `OperatorChatAgent` investigation. |

@@ -58,6 +58,7 @@ mission:
   max_hypothesis_attempts: 5
   max_synthesis_rounds: 15
   global_stagnation_tries: 25
+  max_stagnation_escalations: 3         # livelock cap: wave escalations on global stagnation before reporting
   stop_on_objective_proof: false
   stop_on_bounty_earned: true               # stop automatically once a qualifying bounty finding is proved
   # Karpathy-style deep assessment loop (see program.md Section 7):

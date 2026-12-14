@@ -180,6 +180,7 @@ class MissionOrchestrator:
         self.synthesis_rounds = 0
         self.global_zero_signal_streak = 0
         self.iterations_counted = 0  # counted campaign iterations (excl. DUPLICATE_TRY/DEFERRED_RAM)
+        self._stagnation_escalations = 0  # livelock guard: global-stagnation escalations performed this mission
         self.coverage = CoverageMatrix(self.store)
         # Karpathy autoresearch loop state: results.tsv ledger + live target profile + waves.
         self.ledger = ResultsLedger(self.mission_dir / "results.tsv")
@@ -1089,8 +1090,31 @@ class MissionOrchestrator:
                     items.append(s)
         return items[:limit]
 
+    async def _stagnation_limit_reached(self) -> None:
+        """Livelock guard notice: wave-escalation budget exhausted without counted progress."""
+        cap_msg = (
+            f"Stagnation escalation cap reached ({self._stagnation_escalations}/"
+            f"{self.config.mission.max_stagnation_escalations}) with only "
+            f"{self.iterations_counted} counted iterations; moving to reporting."
+        )
+        if self.event_logger:
+            self.event_logger.warning(
+                EventCategory.ORCHESTRATOR,
+                "STAGNATION_ESCALATION_LIMIT",
+                cap_msg,
+                mission_id=self.mission_id,
+                component="orchestrator",
+                details={
+                    "escalations": self._stagnation_escalations,
+                    "iterations_counted": self.iterations_counted,
+                    "global_zero_signal_streak": self.global_zero_signal_streak,
+                },
+            )
+        self.store.add_chat_message(self.mission_id, "agent", cap_msg)
+
     async def _escalate_wave(self, *, reason: str) -> list[int]:
         """Adaptive wave: synthesize the next hypothesis batch from everything learned so far."""
+        self._stagnation_escalations += 1
         self.current_wave += 1
         self.runner.reset_replay_allowance()  # wave knowledge changed: re-tests become new experiments
         under: list[str] = []
@@ -1216,6 +1240,9 @@ class MissionOrchestrator:
                 ):
                     # Strategy escalation (Karpathy loop): when unlimited (until bounty earned)
                     # or below the iteration floor, synthesize a deeper wave rather than stopping.
+                    if self._stagnation_escalations >= self.config.mission.max_stagnation_escalations:
+                        await self._stagnation_limit_reached()
+                        break
                     requeued = await self._escalate_wave(
                         reason=(
                             "queue drained — escalating wave until bounty is earned"
@@ -1753,7 +1780,14 @@ class MissionOrchestrator:
                 )
                 break
             if self.global_zero_signal_streak >= self.config.mission.global_stagnation_tries:
-                if self.max_iterations is None or self.iterations_counted < self.config.mission.min_iterations:
+                under_floor = self.max_iterations is None or self.iterations_counted < self.config.mission.min_iterations
+                esc_cap = self.config.mission.max_stagnation_escalations
+                if under_floor and self._stagnation_escalations >= esc_cap:
+                    # Livelock guard: escalate->reset->stagnate cycles stopped making counted
+                    # progress (e.g. degenerate tool/LLM output). Report instead of spinning.
+                    await self._stagnation_limit_reached()
+                    break
+                if under_floor:
                     # Strategy escalation instead of stopping: when unlimited (until bounty earned)
                     # or below the floor, synthesize a better-informed wave and keep hunting.
                     requeued = await self._escalate_wave(
