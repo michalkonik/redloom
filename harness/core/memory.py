@@ -1216,6 +1216,111 @@ class MissionStore:
             cur = conn.execute("DELETE FROM harvested_identifiers WHERE mission_id = ?", (mission_id,))
             return int(cur.rowcount or 0)
 
+    # --- Authorization Matrix (TASK-14: Autorize-style differential replay) ---
+
+    def upsert_authz_matrix_row(
+        self,
+        mission_id: str,
+        *,
+        endpoint_template: str,
+        variant: str,
+        baseline_status: int,
+        replay_status: int,
+        verdict: str,
+        diff_summary: str,
+        evidence_ids: list[str],
+        cls: str = "",
+        confidence: str = "",
+    ) -> int:
+        """Insert or refresh one (endpoint_template, variant) verdict row."""
+        if verdict not in ("ALLOW", "DENY", "PENDING"):
+            raise ValueError(f"invalid authz_matrix verdict: {verdict!r}")
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT INTO authz_matrix (
+                    mission_id, endpoint_template, variant, class, confidence,
+                    baseline_status, replay_status, verdict, diff_summary,
+                    evidence_ids_json, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(mission_id, endpoint_template, variant) DO UPDATE SET
+                    class = excluded.class,
+                    confidence = excluded.confidence,
+                    baseline_status = excluded.baseline_status,
+                    replay_status = excluded.replay_status,
+                    verdict = excluded.verdict,
+                    diff_summary = excluded.diff_summary,
+                    evidence_ids_json = excluded.evidence_ids_json,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    mission_id,
+                    endpoint_template,
+                    variant,
+                    cls,
+                    confidence,
+                    int(baseline_status or 0),
+                    int(replay_status or 0),
+                    verdict,
+                    diff_summary or "",
+                    json.dumps(list(evidence_ids or [])),
+                    utc_now_iso(),
+                ),
+            )
+            row = conn.execute(
+                "SELECT id FROM authz_matrix WHERE mission_id = ? AND endpoint_template = ? AND variant = ?",
+                (mission_id, endpoint_template, variant),
+            ).fetchone()
+            return int(row["id"]) if row else 0
+
+    def list_authz_matrix(
+        self,
+        mission_id: str,
+        *,
+        verdict: str | None = None,
+        cls: str | None = None,
+        limit: int = 1000,
+    ) -> list[dict[str, Any]]:
+        clauses = ["mission_id = ?"]
+        params: list[Any] = [mission_id]
+        if verdict is not None:
+            clauses.append("verdict = ?")
+            params.append(verdict)
+        if cls is not None:
+            clauses.append("class = ?")
+            params.append(cls)
+        params.append(max(1, int(limit)))
+        sql = "SELECT * FROM authz_matrix WHERE " + " AND ".join(clauses) + " ORDER BY endpoint_template ASC, variant ASC LIMIT ?"
+        with self._connect() as conn:
+            rows = conn.execute(sql, params).fetchall()
+            out: list[dict[str, Any]] = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["evidence_ids"] = json.loads(d.get("evidence_ids_json") or "[]")
+                except json.JSONDecodeError:
+                    d["evidence_ids"] = []
+                out.append(d)
+            return out
+
+    def count_authz_matrix(self, mission_id: str, *, verdict: str | None = None) -> dict[str, int]:
+        clauses = ["mission_id = ?"]
+        params: list[Any] = [mission_id]
+        if verdict is not None:
+            clauses.append("verdict = ?")
+            params.append(verdict)
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT verdict, COUNT(*) AS cnt FROM authz_matrix WHERE " + " AND ".join(clauses) + " GROUP BY verdict",
+                params,
+            ).fetchall()
+            return {str(r["verdict"]): int(r["cnt"]) for r in rows}
+
+    def delete_authz_matrix(self, mission_id: str) -> int:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM authz_matrix WHERE mission_id = ?", (mission_id,))
+            return int(cur.rowcount or 0)
+
 
 class PlaybookMemoryStore:
     """Anonymized cross-mission technique priors (`~/.tools/playbook_memory.db`)."""

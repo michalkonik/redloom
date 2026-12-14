@@ -204,6 +204,23 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
         "attack_types": ["auth_bola_idor", "business_logic_tier"],
     },
     {
+        "tool": "autorize_engine",
+        "kind": "native_probe",
+        "is_ai_harness": False,
+        "specialization": "Autorize-Style Dual-Account Differential Authorization Matrix (BOLA/BFLA/Missing-Auth/Mass Assignment)",
+        "category": "Built-in Security Probes",
+        "description": (
+            "Native TASK-14 differential engine: replays every captured Account-A request as "
+            "Account-B, anonymous, and through X-Original-URL/X-Rewrite-URL/method-override and "
+            "path-normalization mutations; classifies ALLOW/DENY/PENDING with a semantic-diff "
+            "oracle (PII canaries, volatile-key-stripped body match, mass-assignment read-back) "
+            "and persists the verdict matrix to authz_matrix with an artifact per non-DENY replay."
+        ),
+        "risk_level": "INTRUSIVE",
+        "always_builtin": True,
+        "attack_types": ["auth_bola_idor", "business_logic_tier"],
+    },
+    {
         "tool": "lan_discovery",
         "kind": "native_probe",
         "is_ai_harness": False,
@@ -705,7 +722,7 @@ ATTACK_TYPE_SPECS: tuple[dict[str, Any], ...] = (
             "to prove cross-tenant data access (BOLA/IDOR), missing auth, or privilege escalation."
         ),
         "suitable_targets": ["Multi-Tenant SaaS Apps", "User Account Dashboards", "Messaging/Chat Apps", "REST/GraphQL APIs"],
-        "tools": ["auth_fuzz", "http_probe", "mitmproxy"],
+        "tools": ["autorize_engine", "auth_fuzz", "http_probe", "mitmproxy"],
         "ai_harnesses": ["strix", "shannon"],
         "layers": ["auth_fuzz", "web_auth", "web_probe"],
         "bounty_impact": "Critical — #1 highest-paying bug bounty class (account/tenant takeover & data exposure).",
@@ -733,7 +750,7 @@ ATTACK_TYPE_SPECS: tuple[dict[str, Any], ...] = (
             "skipping, replay/race conditions, and subscription/entitlement enforcement."
         ),
         "suitable_targets": ["Subscription / Freemium SaaS Apps", "E-Commerce & Billing Flows", "Admin/Role Portals"],
-        "tools": ["auth_fuzz", "http_probe", "mitmproxy"],
+        "tools": ["autorize_engine", "auth_fuzz", "http_probe", "mitmproxy"],
         "ai_harnesses": ["strix", "stride_gpt"],
         "layers": ["auth_fuzz", "business_logic"],
         "bounty_impact": "High–Critical — directly targets tier-upgrade and financial-impact bounty objectives.",
