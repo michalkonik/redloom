@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>RedLoom — Local Security Assessment Harness</title>
-  <link rel="stylesheet" href="/static/styles.css?v=16" />
+  <link rel="stylesheet" href="/static/styles.css?v=17" />
 </head>
 <body>
   <header class="topbar">
@@ -52,6 +52,7 @@
             <span id="session-badge-a" class="badge badge-muted session-badge" title="Account A session not captured">Account A: NONE</span>
             <span id="session-badge-b" class="badge badge-muted session-badge" title="Account B session not captured">Account B: NONE</span>
             <button id="btn-toggle-sessions" class="small" onclick="toggleSessionDrawer()" title="Open Assisted Session Broker (Login Once)">Sessions &#9662;</button>
+            <button id="btn-sessions-info" class="icon-info-btn" title="How Assisted Session Broker works" onclick="openSessionsInfoModal()" aria-label="How Assisted Session Broker works">i</button>
             <span class="ctrl-divider"></span>
             <button id="btn-pause" class="small" disabled onclick="controlMission('pause')">Pause</button>
             <button id="btn-resume" class="small" disabled onclick="controlMission('resume')">Resume</button>
@@ -577,6 +578,43 @@
     </div>
   </div>
 
-  <script src="/static/app.js?v=16"></script>
+  <!-- Assisted Session Broker Info Modal -->
+  <div id="sessions-info-modal" class="modal-backdrop" onclick="if(event.target===this) closeSessionsInfoModal()">
+    <div class="modal" style="max-width:640px;">
+      <div class="row" style="justify-content:space-between; margin-bottom:6px;">
+        <h3 style="margin:0;">Assisted Session Broker ("Login Once")</h3>
+        <button class="small" onclick="closeSessionsInfoModal()">Close</button>
+      </div>
+      <div class="mode-info-list">
+        <div class="mode-info-card">
+          <div class="row" style="justify-content:space-between;">
+            <strong>Why use Login Once?</strong>
+            <span class="badge badge-info">AUTH &amp; BOLA/IDOR</span>
+          </div>
+          <p>Modern web apps often protect login behind SSO, 2FA/MFA, passkeys, or CAPTCHAs that automated scanners cannot (and should not) bypass. The Assisted Session Broker lets you sign in manually once, then reuses your authenticated session across the Playwright SPA crawler, API fuzzers, and authorization checks.</p>
+        </div>
+        <div class="mode-info-card">
+          <div class="row" style="justify-content:space-between;">
+            <strong>How it works (3 steps)</strong>
+            <span class="badge badge-GREEN">WORKFLOW</span>
+          </div>
+          <p>
+            <strong>1. Pick a slot:</strong> Choose <code>Account A</code> (primary user) or <code>Account B</code> (second test identity for cross-account BOLA/IDOR checks).<br/>
+            <strong>2. Click Login Once:</strong> RedLoom launches a headed Chromium window routed through its local <code>mitmproxy</code> capture daemon. Sign in normally (including any 2FA, SSO, or CAPTCHA).<br/>
+            <strong>3. Click Capture Session:</strong> RedLoom exports Playwright <code>storage_state</code> (cookies + <code>localStorage</code> + <code>sessionStorage</code>) plus observed <code>Authorization</code> / CSRF headers into the mission's <code>0600</code> Session Vault.
+          </p>
+        </div>
+        <div class="mode-info-card">
+          <div class="row" style="justify-content:space-between;">
+            <strong>Status Badges &amp; Privacy</strong>
+            <span class="badge badge-muted">0600 LOCAL VAULT</span>
+          </div>
+          <p>Badges show <code>NONE</code>, <code>CAPTURED (expiry UTC)</code>, or <code>EXPIRED</code> based on JWT <code>exp</code> claims and cookie expiry dates. Session tokens stay strictly on this machine inside <code>0600</code> files and are never logged in plain text.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script src="/static/app.js?v=17"></script>
 </body>
 </html>

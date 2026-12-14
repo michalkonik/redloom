@@ -25,6 +25,7 @@ let feedPaused = false;
 let pausedNewCount = 0;
 let expandedFeedIds = new Set();
 let strategySubView = "both"; // both | plan | hypotheses
+let showExhaustedHyps = false;
 let workspaceSubView = "tools"; // tools | attacks | vault
 let lastMissionSig = "";
 let lastOverviewSig = "";
@@ -512,37 +513,43 @@ function renderOverview() {
     }
   }
 
-  // Hypotheses list inside Strategy card
+  // Hypotheses list inside Strategy card (Active/Queued/Proven first; Exhausted/Disproven collapsible)
   const hypList = document.getElementById("overview-hypotheses-list");
   if (hypList) {
     if (!hyps.length) {
       hypList.innerHTML = `<div class="empty-hint">No hypotheses queued yet. Start a mission to see the agent's testing strategy.</div>`;
     } else {
-      const sorted = hyps.slice().sort((a, b) => {
-        const rank = { ACTIVE: 0, BLOCKED_APPROVAL: 1, QUEUED: 2, PROVEN: 3, EXHAUSTED: 4, DISPROVEN: 5 };
-        return (rank[a.status] ?? 9) - (rank[b.status] ?? 9);
-      });
-      hypList.innerHTML = sorted
-        .slice(0, 12)
-        .map((h) => {
-          const bCls =
-            h.status === "PROVEN" ? "badge-GREEN" :
-            h.status === "ACTIVE" ? "badge-info" :
-            h.status === "BLOCKED_APPROVAL" ? "badge-YELLOW" : "badge-muted";
-          return `
-            <div class="hyp-card st-${escapeHtml(h.status)}">
-              <div class="hyp-card-head">
-                <div class="row" style="gap:6px;">
-                  <span class="mono muted-hint">#${h.id}</span>
-                  <span class="badge ${bCls}">${escapeHtml(h.status)}</span>
-                  <span class="mono muted-hint">P${h.priority} &middot; ${h.attempts}/${h.max_attempts} tries</span>
-                </div>
+      const rank = { ACTIVE: 0, BLOCKED_APPROVAL: 1, QUEUED: 2, PROVEN: 3, EXHAUSTED: 4, DISPROVEN: 5 };
+      const sorted = hyps.slice().sort((a, b) => (rank[a.status] ?? 9) - (rank[b.status] ?? 9));
+      const primary = sorted.filter((h) => !["EXHAUSTED", "DISPROVEN"].includes(h.status));
+      const closed = sorted.filter((h) => ["EXHAUSTED", "DISPROVEN"].includes(h.status));
+      const renderHyp = (h) => {
+        const bCls =
+          h.status === "PROVEN" ? "badge-GREEN" :
+          h.status === "ACTIVE" ? "badge-info" :
+          h.status === "BLOCKED_APPROVAL" ? "badge-YELLOW" : "badge-muted";
+        return `
+          <div class="hyp-card st-${escapeHtml(h.status)}">
+            <div class="hyp-card-head">
+              <div class="row" style="gap:6px;">
+                <span class="mono muted-hint">#${h.id}</span>
+                <span class="badge ${bCls}">${escapeHtml(h.status)}</span>
+                <span class="mono muted-hint">P${h.priority} &middot; ${h.attempts}/${h.max_attempts} tries</span>
               </div>
-              <div style="font-size:12px; color:var(--text);">${escapeHtml(h.title)}</div>
             </div>
-          `;
-        })
-        .join("");
+            <div style="font-size:12px; color:var(--text);">${escapeHtml(h.title)}</div>
+          </div>
+        `;
+      };
+      const visible = showExhaustedHyps ? primary.concat(closed) : primary.slice(0, 8);
+      let html = visible.map(renderHyp).join("");
+      if (!primary.length && !showExhaustedHyps) {
+        html = `<div class="empty-hint">No active/queued hypotheses right now.</div>`;
+      }
+      if (closed.length > 0) {
+        html += `<button class="small btn-ghost" style="align-self:flex-start;" onclick="showExhaustedHyps=!showExhaustedHyps; renderOverview();">${showExhaustedHyps ? "Hide" : "Show"} ${closed.length} exhausted/disproven hypothesis(es)</button>`;
+      }
+      hypList.innerHTML = html;
     }
   }
 
@@ -1131,6 +1138,16 @@ function openModesInfoModal() {
 
 function closeModesInfoModal() {
   const m = document.getElementById("modes-info-modal");
+  if (m) m.classList.remove("open");
+}
+
+function openSessionsInfoModal() {
+  const m = document.getElementById("sessions-info-modal");
+  if (m) m.classList.add("open");
+}
+
+function closeSessionsInfoModal() {
+  const m = document.getElementById("sessions-info-modal");
   if (m) m.classList.remove("open");
 }
 
