@@ -188,6 +188,47 @@ def test_surface_gates_new_login_reason_as_auth_required() -> None:
     assert "login_endpoint_unreachable" in src  # AUTH_REQUIRED gate includes the new reason
 
 
+def test_tier2_required_headers_from_env(monkeypatch) -> None:
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    monkeypatch.delenv("REDLOOM_HTTP_REQUIRED_HEADERS", raising=False)
+    assert mod._required_headers_from_env() == {}
+    monkeypatch.setenv("REDLOOM_HTTP_REQUIRED_HEADERS", '{"User-Agent":"redloom-researcher/1.0 (+x@y.z)"}')
+    assert mod._required_headers_from_env() == {"User-Agent": "redloom-researcher/1.0 (+x@y.z)"}
+    monkeypatch.setenv("REDLOOM_HTTP_REQUIRED_HEADERS", "not-json")
+    assert mod._required_headers_from_env() == {}
+    monkeypatch.setenv("REDLOOM_HTTP_REQUIRED_HEADERS", '["a","b"]')  # non-dict
+    assert mod._required_headers_from_env() == {}
+
+
+def test_run_tier2_stamps_compliance_headers_on_client(monkeypatch, tmp_path: Path) -> None:
+    """Bare `_bounded(client,'GET',url)` calls (JS asset fetch, BOLA anonymous baseline)
+    inherit httpx client-default headers; the client MUST carry the program-required UA."""
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    captured: dict = {}
+
+    class _CtxClient:
+        def __init__(self, headers=None, **kw):
+            captured["headers"] = dict(headers or {})
+            captured["kw"] = kw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def stream(self, *a, **kw):  # not reached (allow_write=False short-circuits)
+            raise AssertionError("client used unexpectedly")
+
+    monkeypatch.setattr(mod.httpx, "Client", _CtxClient)
+    monkeypatch.setattr(mod, "DEFAULT_HEADERS", {"User-Agent": "redloom-researcher/1.0 (+x@y.z)", "X-Program": "BP-0002"})
+    out = mod.run_tier2(ORIGIN, mode="bootstrap", timeout_s=5, budget_s=30, allow_write=False,
+                        state_file=str(tmp_path / "s.json"))
+    assert out["signals"]["reason"] == "write_not_allowed"
+    assert captured["headers"].get("User-Agent") == "redloom-researcher/1.0 (+x@y.z)"
+    assert captured["headers"].get("X-Program") == "BP-0002"
+
+
 
 def test_bootstrap_firebase_identitytoolkit_shape(tmp_path: Path) -> None:
     js = b'var cfg={apiKey:"AIzaSyDUMMYKEY_dummykey_dummykey99",projectId:"shop-123"};fetch("/api/health");'

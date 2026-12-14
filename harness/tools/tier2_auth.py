@@ -50,6 +50,32 @@ import httpx
 
 USER_AGENT = os.environ.get("REDLOOM_USER_AGENT") or "redloom-tier2-auth/0.1"
 
+
+def _required_headers_from_env() -> dict[str, str]:
+    """Program-required HTTP headers exported by the runner (env REDLOOM_HTTP_REQUIRED_HEADERS,
+    JSON object). Empty when unset/invalid. Mirrors harness.tools.race_engine so every tool
+    honors the same bounty-program header contract (e.g. BP-0002 requires the researcher email
+    in User-Agent on every request to the target)."""
+    raw = os.environ.get("REDLOOM_HTTP_REQUIRED_HEADERS", "").strip()
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return {str(k): str(v) for k, v in data.items()}
+
+
+REQUIRED_HEADERS = _required_headers_from_env()
+
+# Client-level default headers: guarantee the mandated User-Agent (and any other program-required
+# header) is present on EVERY request, including bare `_bounded(client, "GET", url)` calls that
+# pass no per-request headers. Per-request headers still override these where set (same value).
+DEFAULT_HEADERS = {"User-Agent": USER_AGENT}
+DEFAULT_HEADERS.update(REQUIRED_HEADERS)
+
 # ---------------------------------------------------------------- vocabulary
 
 # OpenAPI/docs locations worth one cheap GET each (schema-first discovery per research brief §2).
@@ -1026,7 +1052,7 @@ def run_tier2(target: str, *, mode: str = "bootstrap", timeout_s: float = 15.0,
     if mode not in MODES:
         raise ValueError(f"unknown mode '{mode}' (choose: {', '.join(MODES)})")
     deadline = time.monotonic() + max(15.0, budget_s)
-    with httpx.Client(follow_redirects=False, timeout=timeout_s, verify=True) as client:
+    with httpx.Client(headers=DEFAULT_HEADERS, follow_redirects=False, timeout=timeout_s, verify=True) as client:
         return MODES[mode](
             target, client, timeout_s=timeout_s, deadline=deadline, stealth=stealth,
             state_file=state_file, allow_write=allow_write, endpoint_list=endpoint_list,
