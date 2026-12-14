@@ -30,20 +30,26 @@ class RequestBroker:
             if cancelled():
                 raise ExperimentError('CANCELLED')
             now = time.time()
-            with sqlite3.connect(self.path, timeout=1) as conn:
-                conn.execute('BEGIN IMMEDIATE')
-                row = conn.execute('SELECT next_at, cooldown FROM http_budget WHERE program=?', (self.key,)).fetchone()
-                wait = max(0.0, max(row) - now) if row else 0.0
-                if wait <= 0:
-                    conn.execute('INSERT INTO http_budget VALUES (?, ?, 0) ON CONFLICT(program) DO UPDATE SET next_at=excluded.next_at', (self.key, now + self.interval))
-                    return time.monotonic() - started
+            try:
+                with sqlite3.connect(self.path, timeout=1) as conn:
+                    conn.execute('BEGIN IMMEDIATE')
+                    row = conn.execute('SELECT next_at, cooldown FROM http_budget WHERE program=?', (self.key,)).fetchone()
+                    wait = max(0.0, max(row) - now) if row else 0.0
+                    if wait <= 0:
+                        conn.execute('INSERT INTO http_budget VALUES (?, ?, 0) ON CONFLICT(program) DO UPDATE SET next_at=excluded.next_at', (self.key, now + self.interval))
+                        return time.monotonic() - started
+            except sqlite3.OperationalError as exc:
+                raise ExperimentError('INVALID_STATE', str(exc)) from exc
             if time.monotonic() + wait >= deadline:
                 raise ExperimentError('BUDGET_EXHAUSTED')
             time.sleep(min(wait, 0.05))
 
     def backoff(self, seconds: float):
-        with sqlite3.connect(self.path) as conn:
-            conn.execute('UPDATE http_budget SET cooldown=MAX(cooldown, ?) WHERE program=?', (time.time() + min(max(seconds, 0), 3600), self.key))
+        try:
+            with sqlite3.connect(self.path) as conn:
+                conn.execute('UPDATE http_budget SET cooldown=MAX(cooldown, ?) WHERE program=?', (time.time() + min(max(seconds, 0), 3600), self.key))
+        except sqlite3.OperationalError as exc:
+            raise ExperimentError('INVALID_STATE', str(exc)) from exc
 
 
 class EgressPolicy:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import http.cookies
 import hashlib
 import json
 import time
@@ -131,7 +132,7 @@ class ToolRunner:
                 result = self.store.get_poc_run(self.scope_guard.allowlist.mission_id, run['run_id'])
             return (0 if not result.get('error_kind') and result.get('status') not in ('FAILED','TERMINATED') else 1,
                     json.dumps({'signals': result, 'candidate_findings': []}), '', False)
-        except (ValueError, OSError, ScopeViolationError) as exc:
+        except (ValueError, OSError, ScopeViolationError, http.cookies.CookieError) as exc:
             return 1, json.dumps({'signals': {'error_kind': getattr(exc, 'kind', 'INVALID_REQUEST')}}), '', False
 
     def set_extra_env_overrides(self, overrides: dict[str, str]) -> None:
@@ -160,6 +161,13 @@ class ToolRunner:
         }
         if self._extra_env_overrides:
             env_overrides.update(self._extra_env_overrides)
+        if adapter.name == "autorize_engine" and self.config.http_replay_enabled:
+            # TASK-15 integration: the matrix subprocess must route every send through the
+            # shared egress/broker/evidence service, never through its legacy direct client.
+            env_overrides["REDLOOM_HTTP_REPLAY_ENABLED"] = "1"
+            env_overrides["REDLOOM_HTTP_PROGRAM_KEY"] = str(self.config.http_program_key)
+            env_overrides["REDLOOM_HTTP_PROGRAM_WRITES"] = "1" if self.config.http_program_writes else "0"
+            env_overrides["REDLOOM_HTTP_MISSION_WRITES"] = "1" if self.config.http_mission_writes else "0"
         if self.router is not None:
             role_key = getattr(adapter, "role_key", "orchestrator")
             env_overrides["OPENAI_API_BASE"] = self.router.config.base_url

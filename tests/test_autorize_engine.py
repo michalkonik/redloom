@@ -304,6 +304,29 @@ def test_mass_assignment_canary_and_readback(lab, tmp_path) -> None:
     assert "tok-" not in json.dumps(out)
 
 
+def test_matrix_routes_through_shared_transport(lab, tmp_path, monkeypatch, capsys) -> None:
+    """Spec §2/§11: with REDLOOM_HTTP_REPLAY_ENABLED=1 every matrix send must go through the
+    TASK-15 shared transport (egress policy + broker + immutable evidence), never the direct client."""
+    from harness.core.memory import MissionStore
+    from harness.models import Allowlist
+
+    base = lab
+    md = tmp_path / "mission-t"
+    MissionStore(md).create_mission(mission_id="m-t", prompt="p", target=base)
+    (md / "allowlist.json").write_text(
+        Allowlist(mission_id="m-t", urls=[base], hosts=["127.0.0.1"], max_rps=50).model_dump_json())
+    tf = _templates_file(tmp_path, base, [{"method": "GET", "url": "/api/public-config"}])
+    monkeypatch.setenv("REDLOOM_HTTP_REPLAY_ENABLED", "1")
+    monkeypatch.setenv("REDLOOM_HTTP_PROGRAM_KEY", "test-program")
+    rc = eng.main([base, "--mission-dir", str(md), "--mission-id", "m-t", "--templates-file", tf,
+                   "--rps", "50", "--state-file", "/nonexistent/az-state.json"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["signals"]["transport"] == "http_replay"
+    rows = MissionStore(md).list_http_replays("m-t")
+    assert rows and all(r.get("source") == "autorize_engine" for r in rows)
+
+
 def test_matrix_persistence_status_and_recheck(lab, tmp_path) -> None:
     from harness.core.memory import MissionStore
 
@@ -338,7 +361,9 @@ def test_matrix_persistence_status_and_recheck(lab, tmp_path) -> None:
     # baseline excerpt (recheck resolves it to a confirmed ALLOW + finding).
     note1_body = json.dumps({"id": 1, "text": "ALPHA-secret-note-7f3c", "owner": "a", "created_at": "2025-05-05T10:00:00Z"})
     art = md / "artifacts" / "authz" / "recheck-seed.json"
-    art.write_text(json.dumps({"request": {"url": f"{base}/api/notes/1"}, "baseline": {"body_excerpt": note1_body}}))
+    art.write_text(json.dumps({"format_version": 2, "request": {"method": "GET", "url": f"{base}/api/notes/1",
+                                                                 "headers": {}, "body": None, "auth_slot": "account_b"},
+                               "baseline": {"body_excerpt": note1_body}}))
     store.upsert_authz_matrix_row("m-az", endpoint_template="GET /api/notes/{id}", variant="path_dotdot",
                                   baseline_status=200, replay_status=0, verdict="PENDING", diff_summary="queued",
                                   evidence_ids=[], cls="BOLA", confidence="pending")
@@ -354,6 +379,7 @@ def test_matrix_persistence_status_and_recheck(lab, tmp_path) -> None:
     assert rc["signals"]["requests"] == 1  # only the artifact-backed row is replayable
     assert rc["signals"]["verdict_counts"]["ALLOW"] == 1
     assert rc["signals"]["verdict_counts"]["still_pending"] == 1
+    assert rc["signals"]["verdict_counts"]["needs_recapture"] == 1  # artifact-less row is never re-sent blind
     assert len(rc["candidate_findings"]) == 1
     assert rc["candidate_findings"][0]["verifier_type"] == "bola_cross_identity_diff"
 

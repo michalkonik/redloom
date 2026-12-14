@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import http.cookies
+import sqlite3
 import hmac
 import json
 import os
@@ -116,6 +118,8 @@ class ReplayService:
             raise ExperimentError('FEATURE_DISABLED')
         if self._closed:
             raise ExperimentError('SERVICE_CLOSED')
+        if manifest.max_requests != 1:
+            raise ExperimentError('INVALID_REQUEST', 'exactly one request per replay (max_requests)')
         if not self._admission.acquire(blocking=False):
             raise ExperimentError('BUSY')
         try:
@@ -281,7 +285,7 @@ def main(argv=None):
             with_context.close()
         print(json.dumps({'signals': result, 'candidate_findings': []}))
         return 0 if not result['error_kind'] else 1
-    except (ValueError, OSError, ScopeViolationError) as exc:
+    except (ValueError, OSError, ScopeViolationError, http.cookies.CookieError, sqlite3.OperationalError) as exc:
         print(json.dumps({'signals': {'error_kind': getattr(exc, 'kind', 'INVALID_REQUEST')}, 'candidate_findings': []}))
         return 1
 

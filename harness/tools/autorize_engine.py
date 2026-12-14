@@ -1190,7 +1190,7 @@ def mode_recheck(args: argparse.Namespace) -> dict[str, Any]:
     identities = load_identities(args, origin, Path(args.mission_dir).expanduser())
     budget = RateBudget(args.rps, args.budget_s, args.max_requests)
     client = _build_client(args)
-    counts = {"ALLOW": 0, "DENY": 0, "PENDING": 0, "still_pending": 0}
+    counts = {"ALLOW": 0, "DENY": 0, "PENDING": 0, "still_pending": 0, "needs_recapture": 0}
     findings: list[dict[str, Any]] = []
     try:
         for row in pending:
@@ -1212,26 +1212,40 @@ def mode_recheck(args: argparse.Namespace) -> dict[str, Any]:
                 except (OSError, json.JSONDecodeError):
                     artifact = {}
             url = str(artifact.get("request", {}).get("url") or "")
-            if not url:
-                method, _, path = row["endpoint_template"].partition(" ")
-                url = origin + (path or "/")
-            if not art_path and "{" in urlparse(url).path:
-                # No artifact and the template path has unresolved object-id placeholders:
-                # the exact request cannot be reconstructed -> keep the row honestly PENDING.
-                counts["PENDING"] += 1
-                counts["still_pending"] += 1
-                continue
             variant = str(row["variant"])
             cls_name = str(row.get("class") or "")
-            anon = variant in ("anon", "xorig_anon", "xrew_anon")
-            ident = None if anon else (identities["b"] if ("b" in variant or variant.startswith("path") or variant in ("method_swap", "method_override")) else identities["a"])
+            # Exact-manifest replay (spec §2): only the persisted original request may be
+            # retried. Rows whose artifacts cannot prove the exact request become
+            # NEEDS_RECAPTURE instead of silently retrying a different request.
+            req = artifact.get("request") if isinstance(artifact.get("request"), dict) else {}
+            method = str(req.get("method") or "").upper()
+            slot = str(req.get("auth_slot") or "")
+            url = str(req.get("url") or url)
+            exact = (bool(art_path) and int(artifact.get("format_version") or 0) >= 2 and bool(url)
+                     and method in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
+                     and slot in ("account_a", "account_b", "anonymous"))
+            if not exact:
+                counts["PENDING"] += 1
+                counts["still_pending"] += 1
+                counts["needs_recapture"] += 1
+                store.upsert_authz_matrix_row(
+                    args.mission_id, endpoint_template=row["endpoint_template"], variant=variant,
+                    baseline_status=int(row["baseline_status"] or 0), replay_status=0, verdict="PENDING",
+                    diff_summary="needs_recapture: artifact lacks the exact request; nothing was re-sent",
+                    evidence_ids=([f"authz_matrix:{row['id']}"] + ([f"artifact:{art_path}"] if art_path else [])),
+                    cls=cls_name, confidence="pending")
+                continue
             headers: dict[str, str] = {"User-Agent": USER_AGENT}
-            headers.update(_identity_headers(ident))
+            if slot == "account_a":
+                headers.update(_identity_headers(identities["a"]))
+            elif slot == "account_b":
+                headers.update(_identity_headers(identities["b"]))
             if variant == "xorig_anon":
                 headers["X-Original-URL"] = urlparse(url).path
             if variant == "xrew_anon":
                 headers["X-Rewrite-URL"] = urlparse(url).path
-            replay = _send(client, "GET", url if not variant.startswith("path") else url, headers, None, budget)
+            body = req.get("body")
+            replay = _send(client, method, url, headers, str(body) if body else None, budget)
             baseline = {"status": int(row["baseline_status"] or 0), "body": str(artifact.get("baseline", {}).get("body_excerpt") or "")}
             if variant == "anon":
                 anon_protected = False
@@ -1327,16 +1341,59 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _wire_http_service(args: argparse.Namespace) -> dict[str, Any]:
+    """TASK-15 shared transport: when the server enables http_replay, every send from this
+    process goes through the egress policy, the cross-process budget broker and immutable
+    replay evidence. Direct sends happen only when the mode is explicitly disabled."""
+    from harness.tools.authz_replay_transport import CURRENT_SERVICE
+
+    if os.environ.get("REDLOOM_HTTP_REPLAY_ENABLED") != "1":
+        return {"transport": "direct", "reason": "http_replay_disabled"}
+    if args.mode == "status":
+        return {"transport": "http_replay", "note": "read_only_mode"}
+    from harness.core.http_experiments import ExperimentError
+    if not args.mission_dir or not args.mission_id:
+        raise ExperimentError("INTEGRATION_UNAVAILABLE", "http_replay-enabled autorize runs require --mission-dir and --mission-id")
+    from harness.tools.http_repeater import service_from_mission
+
+    service = service_from_mission(
+        Path(args.mission_dir).expanduser().resolve(), args.mission_id, enabled=True,
+        program_key=os.environ.get("REDLOOM_HTTP_PROGRAM_KEY", "default"),
+        program_writes=os.environ.get("REDLOOM_HTTP_PROGRAM_WRITES") == "1",
+        mission_writes=os.environ.get("REDLOOM_HTTP_MISSION_WRITES") == "1")
+    CURRENT_SERVICE.set(service)
+    return {"transport": "http_replay"}
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.mode == "status":
-        result = mode_status(args)
-    elif args.mode == "recheck":
-        result = mode_recheck(args)
-    else:
-        result = run_matrix(args)
+    try:
+        wiring = _wire_http_service(args)
+    except Exception as exc:  # explicit INTEGRATION_UNAVAILABLE, never a silent downgrade
+        wiring = {"transport": "integration_unavailable",
+                  "error_kind": getattr(exc, "kind", None) or "INTEGRATION_UNAVAILABLE",
+                  "error": str(exc)[:200]}
+    if wiring.get("error_kind"):
+        print(json.dumps({"endpoints": [], "params": [], "assets": [], "candidate_findings": [],
+                          "signals": {"mode": args.mode, **wiring}}, indent=2, ensure_ascii=False, default=str))
+        return 2
+    try:
+        if args.mode == "status":
+            result = mode_status(args)
+        elif args.mode == "recheck":
+            result = mode_recheck(args)
+        else:
+            result = run_matrix(args)
+    finally:
+        from harness.tools.authz_replay_transport import CURRENT_SERVICE
+        service = CURRENT_SERVICE.get()
+        if service is not None:
+            service.close()
+            CURRENT_SERVICE.set(None)
     if isinstance(result.get("signals", {}).get("variants_run"), set):
         result["signals"]["variants_run"] = sorted(result["signals"]["variants_run"])
+    if isinstance(result.get("signals"), dict):
+        result["signals"]["transport"] = wiring["transport"]
     print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
     return 0
 

@@ -29,7 +29,7 @@ class AuthzReplayTransport(httpx.BaseTransport):
         try:
             result, capture = self.service.exchange(request.method, str(request.url), headers, request.read(),
                 allow_write=self.allow_write, secrets=secrets, raw_response=raw)
-        except (ValueError, PermissionError) as exc:
+        except (ExperimentError, ValueError, PermissionError) as exc:
             raise httpx.TransportError(getattr(exc, 'kind', 'POLICY_BLOCKED')) from exc
         rid = uuid.uuid4().hex
         result.update(replay_id=rid, source='autorize_engine', purpose='authorization_matrix',
