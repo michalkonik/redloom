@@ -46,6 +46,7 @@ Configured in `config.yaml` under `mission:`:
 | `max_technique_tiers` | `4` | Maximum escalating tool/config genealogy tier per area. |
 | `layer_stagnation_pivot_tries` | `4` | Consecutive discards on one layer before pivoting to another layer. |
 | `global_stagnation_tries` | `25` | Zero-signal streak threshold (only honored once `min_iterations` is met). |
+| `max_stagnation_escalations` | `3` | Livelock cap: total wave escalations on global stagnation / queue drain before the loop moves to reporting (emits `STAGNATION_ESCALATION_LIMIT`). |
 | `profiling_enabled` / `profiling_iterations` | `true` / `5` | Phase 0 profiling toggle and step budget. |
 
 - **Counted iterations** exclude `DUPLICATE_TRY` and `DEFERRED_RAM`.
