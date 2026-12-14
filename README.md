@@ -123,11 +123,9 @@ bash scripts/provision_tools.sh
 | **[Dynamic Playbooks (`playbooks/`)](playbooks/)** | Human-editable, hot-reloaded Markdown playbooks dynamically loaded via `MarkdownBrain`. |
 | **[Roadmap & Development Backlog](docs/plans/)** | Effectiveness roadmap and chronological engineering task backlog. |
 
-## Contributing, Security & License
+## Security & License
 
-- **Contributing:** See [CONTRIBUTING.md](CONTRIBUTING.md) for development setup, safety invariants, and PR guidelines.
 - **Security Policy:** See [SECURITY.md](SECURITY.md) for authorized-use rules and private vulnerability reporting.
-- **Code of Conduct:** See [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
 - **License (Source-Available + Commercial Dual License):**
   - **Personal / Hobbyist / Non-Commercial Use:** Free under the [PolyForm Noncommercial License 1.0.0](LICENSE).
   - **Commercial Use:** Requires a paid Commercial License. Please contact **Firehorse** at **[www.firehorse.it](https://www.firehorse.it)** (details in [COMMERCIAL_LICENSE.md](COMMERCIAL_LICENSE.md)).
