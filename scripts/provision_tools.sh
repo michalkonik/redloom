@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# bounties-hunter tool provisioning script — idempotent, installs Section 7 tools
+# redloom tool provisioning script — idempotent, installs Section 7 tools
 # from official upstreams into ~/.tools/ and builds the cybersec-kali Docker image.
 # Run on the host shell: bash scripts/provision_tools.sh
 set -u
@@ -222,10 +222,10 @@ EOF
   note "wrote inventory to $INV"
 }
 
-note "=== bounties-hunter provisioning start ==="
+note "=== redloom provisioning start ==="
 step_go_tools
 step_python_tools
 step_git_and_binary_tools
 step_kali_container
 write_inventory
-note "=== bounties-hunter provisioning complete ==="
+note "=== redloom provisioning complete ==="

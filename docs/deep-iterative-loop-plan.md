@@ -1,6 +1,6 @@
 # Deep Iterative Campaign Loop — Architecture & Mechanics
 
-Bounties Hunter executes multi-hour assessments through a **Karpathy-style bounded iterative loop** (`program.md` + `results.tsv` + Keep/Discard ratchet) designed to profile a target thoroughly, systematically cover every applicable attack surface, escalate test variations across tiers, and learn from every iteration without running infinitely.
+RedLoom executes multi-hour assessments through a **Karpathy-style bounded iterative loop** (`program.md` + `results.tsv` + Keep/Discard ratchet) designed to profile a target thoroughly, systematically cover every applicable attack surface, escalate test variations across tiers, and learn from every iteration without running infinitely.
 
 ---
 

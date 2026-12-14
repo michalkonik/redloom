@@ -1,4 +1,4 @@
-# Low-Level Architecture — Bounties Hunter
+# Low-Level Architecture — RedLoom
 
 This document details the internal state machines, Phase 0 profiling and outer/inner OODA execution sequences, Keep/Discard learning ratchet with typed negative constraints, `ResourceGuard` transitions, Startup Diagnostics loop, AI-orchestrated onboarding sequence, SQLite data model, REST/WebSocket API, and complete module map.
 

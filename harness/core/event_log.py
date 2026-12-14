@@ -1,4 +1,4 @@
-"""Structured, professional Event Log for bounties-hunter.
+"""Structured, professional Event Log for redloom.
 
 Records all significant lifecycle events, warnings, errors, and critical failures
 across runs in append-only JSONL (`events.jsonl`) with run session tracking so each

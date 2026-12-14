@@ -3,7 +3,7 @@
 Fetches a bug bounty program URL (supporting Hack.cert.pl, Intigriti, YesWeHack,
 HackenProof, HackerOne, Bugcrowd, and generic program pages, plus optional
 operator-attached policy text), extracts scope, financial reward qualification
-matrices, strict disqualification/legal guardrails, and recommended `bounties-hunter`
+matrices, strict disqualification/legal guardrails, and recommended `redloom`
 configuration, and persists `bounties/<slug>.md` inside the private vault repository
 (`michalkonik/bounties-hunter-vault`).
 """
@@ -241,7 +241,7 @@ async def fetch_bounty_page(url: str, *, timeout_s: float = 25.0) -> dict[str, A
                     "blocked_by_antibot": True,
                     "error": (
                         f"Page returned anti-bot/CAPTCHA challenge (HTTP {resp.status_code}). "
-                        "Bounties Hunter never bypasses CAPTCHAs — open the URL in your browser and "
+                        "RedLoom never bypasses CAPTCHAs — open the URL in your browser and "
                         "attach the saved program text via /create-bounty-document."
                     ),
                     "text": "",
@@ -280,7 +280,7 @@ async def fetch_bounty_page(url: str, *, timeout_s: float = 25.0) -> dict[str, A
                             "blocked_by_antibot": True,
                             "error": (
                                 "Rendered page returned an anti-bot/CAPTCHA challenge. "
-                                "Bounties Hunter never bypasses CAPTCHAs — open the URL in your browser and "
+                                "RedLoom never bypasses CAPTCHAs — open the URL in your browser and "
                                 "attach the saved program text via /create-bounty-document."
                             ),
                             "text": "",
@@ -1867,9 +1867,9 @@ class BountyProgramLibrary:
                 lines.append(f"- {rh}")
             lines.append("")
 
-        # Section 5: Recommended Bounties Hunter Configuration
+        # Section 5: Recommended RedLoom Configuration
         lines += [
-            "## 5. Recommended `bounties-hunter` Assessment Configuration",
+            "## 5. Recommended `redloom` Assessment Configuration",
             "",
             "- **Recommended Autonomy Mode:** `autonomous` (after Socratic pre-mission clarification of any unverified gaps)",
             f"- **Recommended Tools:** {', '.join(f'`{t}`' for t in rec_tools) or '`http_probe`, `surface_intel`, `auth_fuzz`, `nuclei`'}",

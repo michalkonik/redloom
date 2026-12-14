@@ -1,6 +1,6 @@
 ---
 name: run-nuclei
-description: Run Nuclei CVE, KEV, IoT, and misconfiguration templates behind bounties-hunter scope-guard with structured JSONL parsing. Input - allowlisted target URL/host and template tags.
+description: Run Nuclei CVE, KEV, IoT, and misconfiguration templates behind redloom scope-guard with structured JSONL parsing. Input - allowlisted target URL/host and template tags.
 ---
 # /run-nuclei
 - Always run with `-jsonl` so `NucleiAdapter` parses matches deterministically.

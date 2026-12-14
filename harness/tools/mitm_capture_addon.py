@@ -1,4 +1,4 @@
-"""Zero-external-dependency mitmproxy addon for Bounties Hunter (TASK-09).
+"""Zero-external-dependency mitmproxy addon for RedLoom (TASK-09).
 
 This module runs inside mitmdump's isolated virtualenv (e.g. ~/.tools/venvs/mitmproxy,
 which may use a different Python minor version than the harness .venv). Therefore it

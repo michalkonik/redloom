@@ -71,7 +71,7 @@ def resolve_cmd(tools_root: Path, tool_name: str, cmd: list[str], kind: str) -> 
 
 def solo_test_all(tools_root: Path, out_path: Path) -> tuple[int, int]:
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    lines = [f"=== bounties-hunter solo-test log {datetime.now(timezone.utc).isoformat()} ==="]
+    lines = [f"=== redloom solo-test log {datetime.now(timezone.utc).isoformat()} ==="]
     passed = 0
     missing_or_failed = 0
 

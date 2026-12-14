@@ -1,4 +1,4 @@
-"""Shared domain enums and structured models for bounties-hunter."""
+"""Shared domain enums and structured models for redloom."""
 
 from __future__ import annotations
 

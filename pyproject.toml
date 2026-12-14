@@ -3,11 +3,11 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "bounties-hunter"
+name = "redloom"
 version = "0.1.0"
 description = "Localhost-served, multi-hour, self-improving penetration testing and security assessment harness powered by local LLMs."
 readme = "README.md"
-license = {text = "MIT"}
+license = {text = "PolyForm-Noncommercial-1.0.0 OR Commercial"}
 requires-python = ">=3.11"
 dependencies = [
     "fastapi>=0.115.0",
@@ -26,6 +26,7 @@ dev = [
 ]
 
 [project.scripts]
+redloom = "harness.cli:main"
 harness = "harness.cli:main"
 
 [tool.setuptools.packages.find]

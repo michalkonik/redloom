@@ -1,4 +1,4 @@
-"""Iterative ReAct Operator Chat Agent for bounties-hunter.
+"""Iterative ReAct Operator Chat Agent for redloom.
 
 Whenever the operator asks a question or requests an investigation / pen-test of a
 host, LAN device, subnet, or web application, this agent:
@@ -1128,7 +1128,7 @@ class OperatorChatAgent:
         if should_ask_llm:
             routing_playbook = self.brain.get_playbook("chat-routing", max_chars=2400)
             sys_prompt = (
-                "You are the intent router for Bounties Hunter. Classify the operator's message into one of: "
+                "You are the intent router for RedLoom. Classify the operator's message into one of: "
                 "start_bounty_mission, inspect_bounty, investigate, discovery, steer_mission, question.\n"
                 "CRITICAL ANTI-HIJACK RULE:\n"
                 "- NEVER guess or pick an unrelated historical bounty from `vault_bounties` when the operator says "
@@ -1842,7 +1842,7 @@ class OperatorChatAgent:
             for r in tool_runs
         ]
         sys_prompt = (
-            "You are Bounties Hunter, an active, methodical local penetration testing and security assessment agent.\n"
+            "You are RedLoom, an active, methodical local penetration testing and security assessment agent.\n"
             "CRITICAL RULES:\n"
             "1. NEVER answer with a generic textbook explanation when you have tools that can inspect or test the target!\n"
             "2. NEVER refuse or avoid an offensive tool (scan, fuzz, brute-force, exploit, credential test) because it is "
@@ -1926,7 +1926,7 @@ class OperatorChatAgent:
                     {
                         "role": "system",
                         "content": (
-                            "You are Bounties Hunter. Synthesize the real tool execution results below into a crisp, "
+                            "You are RedLoom. Synthesize the real tool execution results below into a crisp, "
                             "actionable security assessment report for the operator. Include:\n"
                             "1. Target Overview (IP/URL, hostname, MAC/OS hints from evidence)\n"
                             "2. Tools Executed & Key Outputs\n"
@@ -3430,7 +3430,7 @@ class OperatorChatAgent:
                     {
                         "role": "system",
                         "content": (
-                            "You are Bounties Hunter, an interactive local penetration testing and security assessment copilot. "
+                            "You are RedLoom, an interactive local penetration testing and security assessment copilot. "
                             "Answer the operator's question directly, concisely, and accurately using ONLY the live host, config, "
                             "network, tools, and policy facts provided below. Never invent installed tools or IPs."
                         ),

@@ -1,7 +1,7 @@
 """Managed loopback-only control plane for HexStrike AI (0x4m4/hexstrike-ai).
 
 Bridges ``~/.tools/src/hexstrike-ai`` (``hexstrike_server.py`` + its own ``.venv``)
-as an on-demand, loopback-only (``127.0.0.1``) sub-harness behind ``bounties-hunter``'s
+as an on-demand, loopback-only (``127.0.0.1``) sub-harness behind ``redloom``'s
 tool contract:
 
 - **Strict loopback binding:** Upstream ``hexstrike_server.py`` binds ``0.0.0.0`` when
@@ -63,7 +63,7 @@ from harness.policy.scope_guard import ScopeGuard
 DEFAULT_IDLE_TIMEOUT_S = 600
 DEFAULT_REQUEST_TIMEOUT_S = 90
 DEFAULT_STARTUP_TIMEOUT_S = 25.0
-DEFAULT_STATE_DIR = Path(tempfile.gettempdir()) / "bounties-hunter-hexstrike"
+DEFAULT_STATE_DIR = Path(tempfile.gettempdir()) / "redloom-hexstrike"
 DEFAULT_HEXSTRIKE_DIR = Path("~/.tools/src/hexstrike-ai").expanduser()
 
 _LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -684,7 +684,7 @@ def normalize_hexstrike_response(
     http_status: int,
     response_body: dict[str, Any],
 ) -> dict[str, Any]:
-    """Normalize HexStrike JSON output into bounties-hunter's structured contract.
+    """Normalize HexStrike JSON output into redloom's structured contract.
 
     Concrete vulnerabilities become ``candidate_findings`` while advisory plans,
     tool recommendations, target profiles, and raw output excerpts are preserved

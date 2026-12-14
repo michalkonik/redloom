@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://local.bounties-hunter/schemas/allowlist.schema.json",
+  "$id": "https://local.redloom/schemas/allowlist.schema.json",
   "title": "Security Assessment Target Scope Allowlist",
   "type": "object",
   "required": ["mission_id", "owner_type", "non_destructive_only"],

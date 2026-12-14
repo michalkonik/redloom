@@ -1,7 +1,7 @@
 """Unified Catalog of All Accessible Tools, Secondary AI Harnesses, and Security Assessment Types.
 
 Provides the single source of truth for:
-1. Every tool and complex AI sub-harness accessible to Bounties Hunter (with `kind`,
+1. Every tool and complex AI sub-harness accessible to RedLoom (with `kind`,
    `is_ai_harness`, `specialization`, `description`, `category`, `ready`, and live status).
 2. Every security assessment / pen-test type the harness can execute, along with suitable
    targets, mapped tools/harnesses, and live interactive highlighting (`RUNNING`, `PLANNED`,
@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Any
 
 
-# Complete curated catalog of tools & complex AI sub-harnesses accessible to Bounties Hunter.
+# Complete curated catalog of tools & complex AI sub-harnesses accessible to RedLoom.
 # Each entry explicitly states whether it is a Complex AI Sub-Harness (`is_ai_harness=True`)
 # and its specialization, vs. a CLI security scanner or built-in native probe.
 TOOL_SPECS: tuple[dict[str, Any], ...] = (
@@ -595,7 +595,7 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
 )
 
 
-# Complete catalog of all security assessment / attack types Bounties Hunter can execute.
+# Complete catalog of all security assessment / attack types RedLoom can execute.
 ATTACK_TYPE_SPECS: tuple[dict[str, Any], ...] = (
     {
         "id": "deep_profiling_cve",

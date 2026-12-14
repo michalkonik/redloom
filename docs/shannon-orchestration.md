@@ -2,7 +2,7 @@
 
 [Shannon](https://github.com/KeygraphHQ/shannon) (AGPL-3.0, KeygraphHQ) is an open-source white-box AI pentester that analyzes source code to map attack paths and executes real exploits inside a Docker + Temporal worker pipeline ("No exploit, no report").
 
-Shannon complements black-box `strix` (`strixctl`) whenever `bounties-hunter` has **both** a live authorized target URL **and** a local source tree (such as a cloned open-source target, self-hosted component, or unpacked frontend `.js.map` sourcemap directory). See also the [Tools & Sub-Harnesses Reference](tools-and-subharnesses.md).
+Shannon complements black-box `strix` (`strixctl`) whenever `redloom` has **both** a live authorized target URL **and** a local source tree (such as a cloned open-source target, self-hosted component, or unpacked frontend `.js.map` sourcemap directory). See also the [Tools & Sub-Harnesses Reference](tools-and-subharnesses.md).
 
 ---
 

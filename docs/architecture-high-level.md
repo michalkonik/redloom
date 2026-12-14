@@ -1,6 +1,6 @@
-# High-Level Architecture — Bounties Hunter
+# High-Level Architecture — RedLoom
 
-This document describes the current system context, dual execution engines, trust boundaries, local LLM routing topology, host RAM protection model, operator autonomy & offensive-mode controls, and UI workspace architecture of **Bounties Hunter**.
+This document describes the current system context, dual execution engines, trust boundaries, local LLM routing topology, host RAM protection model, operator autonomy & offensive-mode controls, and UI workspace architecture of **RedLoom**.
 
 ---
 
@@ -116,7 +116,7 @@ flowchart TB
 
 ## 2. Dual Execution Engines
 
-Bounties Hunter combines two complementary agent loops that share `ScopeGuard`, `ResourceGuard`, `LlamaSwapRouter`, `AdapterRegistry`, and `TargetDossierStore`:
+RedLoom combines two complementary agent loops that share `ScopeGuard`, `ResourceGuard`, `LlamaSwapRouter`, `AdapterRegistry`, and `TargetDossierStore`:
 
 | Engine | Module | Trigger | Purpose & Horizon |
 |---|---|---|---|
@@ -184,7 +184,7 @@ On RAM-constrained multi-GPU workstations running `llama-swap` (e.g., 60 GB host
 flowchart LR
     subgraph HostRAM["Host System RAM Budget (Polled Every 5s by ResourceGuard)"]
         LlamaSwap["llama-swap (:8080)\nPrimary: qwen3.8-flash-next-uncensored\nUtility: gemma-4-26b-a4b-pool"]
-        HarnessProc["bounties-hunter Process (:8787)\nFastAPI + SQLite WAL + Context RAM"]
+        HarnessProc["redloom Process (:8787)\nFastAPI + SQLite WAL + Context RAM"]
         Containers["Tool Containers (cgroup capped)\ncybersec-kali: --memory 4g --pids-limit 256\nHeavy / Sub-Harnesses: --memory 6g"]
     end
 

@@ -4,8 +4,8 @@
 
 1. **Clone & install Python environment:**
    ```bash
-   git clone https://github.com/michalkonik/bounties-hunter.git
-   cd bounties-hunter
+   git clone https://github.com/michalkonik/redloom.git
+   cd redloom
    python3 -m venv .venv
    .venv/bin/pip install -e ".[dev]"
    ```

@@ -55,7 +55,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urljoin, urlparse
 
-USER_AGENT_NOTE = "bounties-hunter strixctl"
+USER_AGENT_NOTE = "redloom strixctl"
 DEFAULT_STRIX_BIN = "~/.tools/venvs/strix/bin/strix"
 DEFAULT_STRIX_LLM = "openai/qwen3.8-flash-next-uncensored-2"
 DEFAULT_LLM_API_BASE = "http://127.0.0.1:8080/v1"
@@ -692,7 +692,7 @@ def cmd_start(target: str, a: argparse.Namespace) -> int:
 
     # Tag containers with STRIX_RUN_ID so stop/timeout cleanly removes every sandbox container.
     child_env["STRIX_RUN_ID"] = run_id
-    child_env["STRIX_RUN_TYPE"] = "bounties-hunter"
+    child_env["STRIX_RUN_TYPE"] = "redloom"
     if a.mem_limit:
         child_env["STRIX_SANDBOX_MEM_LIMIT"] = a.mem_limit
     if a.sandbox_network:

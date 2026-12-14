@@ -1,4 +1,4 @@
-# Bounties Hunter — Local Loopback Benchmark Catalog (TASK-01)
+# RedLoom — Local Loopback Benchmark Catalog (TASK-01)
 #
 # Ground-truth targets for `harness bench` (TASK-02). EVERY url/health_url/port is
 # strictly loopback (127.0.0.1) so intentionally vulnerable targets never touch the LAN.

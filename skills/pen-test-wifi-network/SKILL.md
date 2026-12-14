@@ -1,6 +1,6 @@
 ---
 name: pen-test-wifi-network
-description: Authorized wireless penetration test (pen-test) assessing WPA2/WPA3-SAE/PMF/WPS posture and Guest/IoT VLAN isolation via bounties-hunter. Input - allowlisted SSID.
+description: Authorized wireless penetration test (pen-test) assessing WPA2/WPA3-SAE/PMF/WPS posture and Guest/IoT VLAN isolation via redloom. Input - allowlisted SSID.
 ---
 # /pen-test-wifi-network
 
