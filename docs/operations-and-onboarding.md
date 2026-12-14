@@ -47,7 +47,9 @@
 | `mission.min_tries_per_area` / `max_technique_tiers` | `3` / `4` | Per-area breadth-first coverage depth and escalating `TECHNIQUE_TIERS` cap. |
 | `mission.profiling_enabled` / `profiling_iterations` | `true` / `5` | Phase 0 `TargetProfiler` toggle and step budget. |
 | `mission.chat_max_iterations` | `30` | Maximum ReAct tool iterations per `OperatorChatAgent` investigation. |
-| `offensive.default_mode` | `posture` | `posture`, `aggressive`, or `full-spectrum` (switchable live in the UI). |
+| `logging.level` | `INFO` | Event log level (`INFO` normal runs / `DEBUG` dev & tuning); below-level records dropped at write time. |
+| `logging.console` / `logging.debug_detail_max_chars` | `true` / `4000` | Mirror kept events to stderr (`redloom` logger); clip cap for DEBUG detail strings. |
+| `offensive.default_mode` | `aggressive` | `posture`, `aggressive`, or `full-spectrum` (switchable live in the UI). |
 | `offensive.auto_discover_installed_tools` | `true` | Auto-registers 70+ installed security binaries from `~/.tools` and `PATH`. |
 | `resource_guard.*` | `4.5 / 2.5 / 0.45 GB` (`92 / 96.5 / 99.4%`) | `GREEN / YELLOW / ORANGE / RED` RAM watermarks with `2.0 GB` hysteresis and `120 s` cooldown. |
 
@@ -78,9 +80,11 @@ logging:
   debug_detail_max_chars: 4000 # per-field clip cap for DEBUG detail strings
 ```
 
-- **INFO (normal operation):** lifecycle, mission/iteration decisions (`ITERATION_EVALUATED`), every tool/attack run (`TOOL_START`, `TOOL_RESULT` with exit code, duration, error kind and finding/asset/endpoint counts), verifier outcomes (`FINDING_VERIFIED`), gate approvals, scope/RAM decisions, benchmark suite/target results (`BENCH_SUITE_START`, `BENCH_TARGET_RESULT`, `BENCH_SUITE_COMPLETE`), waves, checkpoints, self-reflections, and a **concise `LLM_DECISION` record for every LLM call** (role, model used, fallback flag, finish reason, token counts, JSON-parse state, 280-char decision excerpt).
-- **DEBUG (tuning/troubleshooting):** everything above plus `TOOL_RESULT_DETAIL` (argv, stdout/stderr tails, signals, artifact path), `VERIFY_CHECK` records, and a paired DEBUG `LLM_DECISION` detail record (full prompt messages, raw content, reasoning trace, parsed JSON — each string clipped to `debug_detail_max_chars`).
+- **INFO (normal operation):** lifecycle (`RUN_STARTED`/`RUN_STOPPED`), mission/iteration decisions (`ITERATION_EVALUATED`), every tool/attack run (`TOOL_START`, `TOOL_RESULT` with exit code, duration, error kind and finding/asset/endpoint counts), scope & RAM launch decisions (`SCOPE_BLOCKED`, `TOOL_DEFERRED_RAM`), verifier outcomes (`FINDING_VERIFIED`, `VERIFY_NO_FINDINGS` for auditable zero-finding passes), gate approvals, benchmark suite/target results (`BENCH_SUITE_START`, `BENCH_TARGET_RESULT`, `BENCH_SUITE_COMPLETE`), waves (`WAVE_SYNTHESIZED`), checkpoints, self-reflections, and a **concise `LLM_DECISION` record for every LLM call** (role, model used, fallback flag, finish reason, token counts, JSON-parse state, 280-char decision excerpt).
+- **DEBUG (tuning/troubleshooting):** everything above plus `TOOL_RESULT_DETAIL` (argv, stdout/stderr tails, signals, artifact path), `VERIFY_CHECK` records (per-verifier detail incl. finding titles and artifact hash target), and a paired DEBUG `LLM_DECISION` detail record (full prompt messages, raw content, reasoning trace, parsed JSON — each string clipped to `debug_detail_max_chars`).
 - **LLM decisions are written at BOTH levels:** the concise INFO record is always present so decision mining works in normal runs; DEBUG only adds the deep detail pair. Records below the configured level are dropped before write and before UI subscriber fan-out (no log-file growth, no websocket chatter). `read_events(min_severity=...)` remains available for retrospective filtering.
+- **Console mirror (`logging.console: true`, shipped default):** every kept record is also mirrored to stderr through the Python `redloom` logger (`[CATEGORY/EVENT_CODE] message`); dropped records never reach the console. `harness serve` additionally pins uvicorn's own `log_level` to `logging.level`. (Standalone subprocess tool scripts like `http_repeater` or `browser_crawler` keep their own stdout protocol — that output is captured as the tool artifact.)
+- **Secrets hygiene:** `Authorization`/`Cookie` headers and tool env overrides (`_extra_env_overrides`) are never logged; DEBUG detail strings are clipped via `EventLogger.clip()`.
 - Mining tip: `jq 'select(.event_code=="LLM_DECISION" and .severity=="INFO")' events.jsonl` gives the full decision ledger for harness-improvement analysis.
 
 ### Automatic Previous-Run Diagnostics (`StartupDiagnosticsAnalyzer`)

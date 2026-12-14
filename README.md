@@ -54,6 +54,7 @@ flowchart LR
 9. **Host RAM Watchdog (`ResourceGuard`), Startup Diagnostics & Local Benchmark Lab:**
    - `ResourceGuard` monitors `/proc/meminfo` across `GREEN`/`YELLOW`/`ORANGE`/`RED` watermarks with hysteresis to protect the host and local LLM server from OOM kills.
    - `StartupDiagnosticsAnalyzer` inspects the previous run in `events.jsonl` and proposes validated `config.yaml` fixes with automatic timestamped backups.
+   - Adjustable `logging.level` (`INFO` normal / `DEBUG` tuning) with write-time filtering; every tool run, verifier outcome, scope/RAM decision, and LLM decision is a structured `events.jsonl` record (LLM decisions always logged as concise INFO summaries plus optional DEBUG detail for offline harness mining).
    - `harness bench` evaluates empirical recall, false-positive rate (`0%` target), and TTFB against loopback-only `OWASP crAPI`, `OWASP Juice Shop`, and XBOW validation targets (`benchmarks/scoreboard.tsv`).
 
 ## Prerequisites
@@ -113,7 +114,7 @@ bash scripts/provision_tools.sh
 | **[High-Level Architecture](docs/architecture-high-level.md)** | System context, dual-engine design (`OperatorChatAgent` + `MissionOrchestrator`), trust boundaries, 3-mode Autonomy Slider, Offensive Capability Modes, and UI architecture. |
 | **[Low-Level Architecture](docs/architecture-low-level.md)** | Mission state machine, Phase 0 profiling + OODA sequence, Keep/Discard Learning Ratchet, `ResourceGuard`, Startup Diagnostics, SQLite ER schema, REST/WS API map, and module inventory. |
 | **[Tools & Sub-Harnesses Reference](docs/tools-and-subharnesses.md)** | Built-in Python probes, first-class adapters, orchestrated secondary harnesses, active 3-state health verification, verified host-wide auto-discovery, `cybersec-kali` containerization, and 19-area coverage mapping. |
-| **[Operations, Onboarding & Event Log Reference](docs/operations-and-onboarding.md)** | New-machine setup, `HostDoctor` 3-state diagnostics & refresh endpoints, previous-run `config.yaml` tuning, 14-verifier Dual-Proof matrix, and persistent mission artifacts. |
+| **[Operations, Onboarding & Event Log Reference](docs/operations-and-onboarding.md)** | New-machine setup, `HostDoctor` 3-state diagnostics & refresh endpoints, DEBUG/INFO log levels & LLM decision ledger, previous-run `config.yaml` tuning, 14-verifier Dual-Proof matrix, and persistent mission artifacts. |
 | **[Deep Iterative Assessment Loop](docs/deep-iterative-loop-plan.md)** | Bounded 50–60 iteration Karpathy-style campaign engine: Phase 0 `TargetProfiler`, 19-area `CoverageMatrix`, escalating `TECHNIQUE_TIERS`, `results.tsv`, and typed negative constraints. |
 | **[Tier-1 Attack Probes](docs/tier1-2026-ai-attacks.md)** | Built-in zero-dependency probes for surface exposure, side-door portals, and unbounded API/token exhaustion. |
 | **[Tier-2 Authenticated Logic Abuse & BOLA](docs/tier2-auth-fuzzing.md)** | Built-in `auth_fuzz` probes for two-identity bootstrap, GET-only BOLA differential oracle, mass assignment with read-back & restore, and checkout logic tampering. |

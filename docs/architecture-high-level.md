@@ -136,6 +136,7 @@ RedLoom combines two complementary agent loops that share `ScopeGuard`, `Resourc
 5. **Context Window as RAM:** Raw multi-kilobyte outputs stay on disk in `artifacts/` (hashed in `SHA256SUMS`). `ContextCompiler` rebuilds compact prompts from `program.md`, rolling `mission_brief`, `TargetProfile`, `CoverageMatrix` snapshot, top-K lessons, negative constraints, and open hypotheses within `<=60%` of the context window (`<=30%` under RAM pressure).
 6. **Binary-Availability Efficiency Gate:** `ToolAdapter.binary_available()` checks native binaries and inner `cybersec-kali` executables before planning, ensuring zero iterations are wasted on missing binaries while built-in Python probes (`http_probe`, `surface_intel`, `side_door_probe`, `api_exhaustion`, `auth_fuzz`) are always ready.
 7. **Self-Healing Startup Diagnostics & AI Onboarding:** On every launch, `StartupDiagnosticsAnalyzer` inspects the previous run in `events.jsonl` and proposes validated `config.yaml` patches. On a fresh host, `HostDoctor` + `OnboardingOrchestrator` guide AI-assisted setup and tool provisioning.
+8. **Adjustable DEBUG/INFO Observability (`logging` config section):** every check, event, test, attack, and result is emitted as a structured record; records below `logging.level` are dropped at write time (no file growth, no UI fan-out). `INFO` covers normal runs (tool start/result with exit codes and durations, scope/RAM gate decisions, verifier outcomes, ratchet decisions, benchmark results); `DEBUG` adds tool argv/stdout excerpts and full LLM prompt/response detail. **Every LLM decision is always logged at BOTH levels** — a concise INFO summary (always written, mineable for harness improvement) paired with a full DEBUG detail record when enabled.
 
 ---
 
@@ -207,4 +208,4 @@ The browser workspace (`harness/server/static/index.html`, `styles.css`, `app.js
   3. **Hypotheses:** Priority-ordered hypothesis queue with layer, tier, status, and attempts.
   4. **Try Ledger:** Streaming table of executed tries, outcomes, info-gain scores, and Keep/Discard ratchet decisions.
   5. **Findings:** Incremental per-target dossier cards (`TargetDossierStore`) documenting identity, verified Tier A/B findings, observed signals, open ports/services, discovered endpoints, and tools used, with live search and Markdown export.
-  6. **Event Log:** Filterable live operational stream backed by `events.jsonl` plus Startup Diagnostics banner with one-click backup-and-apply proposals.
+  6. **Event Log:** Filterable live operational stream backed by `events.jsonl` (honoring the `logging.level` DEBUG/INFO write-time filter) plus Startup Diagnostics banner with one-click backup-and-apply proposals.
