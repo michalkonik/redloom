@@ -154,8 +154,31 @@ _SOURCEMAP_COMMENT_RE = re.compile(
 # ---------------------------------------------------------------------------
 
 _API_PATH_RE = re.compile(
-    r"""(?P<quote>["'`])(?P<path>(?:https?://[A-Za-z0-9.\-:]+)?/(?:api|v[1-9]\d*|admin|internal|private|graphql|gql|auth|oauth|oauth2|billing|checkout|payments?|subscriptions?|webhooks?|rpc|trpc|rest|backend|users?|accounts?|orgs?|organizations?|tenants?|orders?|invoices?|settings?|permissions?|roles?|flags?|features?|debug|metrics|health|status)(?:/[A-Za-z0-9_.\-:${}?=&%+@~]*)*)(?P=quote)""",
+    r"""(?P<quote>["'`])(?P<path>(?:https?://[A-Za-z0-9.\-:]+)?/(?:(?:[A-Za-z0-9_\-]{2,32}/)?(?:api|v[1-9]\d*|admin|internal|private|graphql|gql|auth|oauth|oauth2|billing|checkout|payments?|subscriptions?|webhooks?|rpc|trpc|rest|backend|users?|accounts?|orgs?|organizations?|tenants?|orders?|invoices?|settings?|permissions?|roles?|flags?|features?|debug|metrics|health|status|management|ftp)(?:/[A-Za-z0-9_.\-:${}<>?=&%+@~]*)*))(?P=quote)""",
     re.IGNORECASE,
+)
+
+# Relative API paths without a leading slash (e.g. "api/auth/login", "api/v2/community/posts/<postId>")
+_REL_API_PATH_RE = re.compile(
+    r"""(?P<quote>["'`])(?P<path>(?:api|rest|graphql|gql|v[1-9]\d*)(?:/[A-Za-z0-9_.\-:${}<>?=&%+@~]+)+)(?P=quote)""",
+    re.IGNORECASE,
+)
+
+# Constant table entries & service-prefix concatenations (e.g. APIService.IDENTITY_SERVICE + requestURLS.LOGIN)
+_CONST_STR_ASSIGN_RE = re.compile(
+    r"""(?:["']?(?P<key>[A-Za-z_][A-Za-z0-9_]{1,64})["']?\s*[:=]\s*["'](?P<val>[A-Za-z0-9_.\-/:${}<>]{2,160})["'])""",
+)
+_CONST_ALIAS_ASSIGN_RE = re.compile(
+    r"""["']?(?P<key>[A-Za-z_][A-Za-z0-9_]{1,64})["']?\s*[:=]\s*[A-Za-z_$][\w$.]{0,40}\.(?P<target>[A-Za-z_][A-Za-z0-9_]{1,64})\b""",
+)
+_CONCAT_PROP_PROP_RE = re.compile(
+    r"""[A-Za-z_$][\w$.]{0,40}\.(?P<left>[A-Za-z_][A-Za-z0-9_]{1,64})\s*\+\s*[A-Za-z_$][\w$.]{0,40}\.(?P<right>[A-Za-z_][A-Za-z0-9_]{1,64})""",
+)
+_CONCAT_PROP_LIT_RE = re.compile(
+    r"""[A-Za-z_$][\w$.]{0,40}\.(?P<left>[A-Za-z_][A-Za-z0-9_]{1,64})\s*\+\s*["'](?P<lit>[A-Za-z0-9_.\-/${}<>]{2,140})["']""",
+)
+_TEMPLATE_PROP_JOIN_RE = re.compile(
+    r"""`\$\{\s*[A-Za-z_$][\w$.]{0,40}\.(?P<left>[A-Za-z_][A-Za-z0-9_]{1,64})\s*\}(?P<mid>/?)(?:\$\{\s*[A-Za-z_$][\w$.]{0,40}\.(?P<right>[A-Za-z_][A-Za-z0-9_]{1,64})\s*\}|(?P<lit>[A-Za-z0-9_.\-/${}<>]{2,140}))`""",
 )
 
 # HTTP client method call patterns near a route
@@ -295,11 +318,13 @@ def _snippet_at(text: str, start: int, end: int, radius: int = 50) -> str:
 
 
 def _normalize_template_path(raw_path: str) -> str:
-    """Convert JS template-literal `${id}` and Express `:id` segments into OpenAPI `{id}`."""
+    """Convert JS template-literal `${id}`, `<id>`, and Express `:id` segments into OpenAPI `{id}`."""
     p = raw_path.strip()
     if "#" in p:
         p = p.split("#", 1)[0]
     p = re.sub(r"\$\{\s*([A-Za-z_$][\w$.]*)\s*\}", lambda m: "{" + m.group(1).split(".")[-1] + "}", p)
+    # Angle-bracket `<postId>` / `<orderId>` placeholders -> `{postId}`
+    p = re.sub(r"<([A-Za-z_][A-Za-z0-9_]*)>", r"{\1}", p)
     # Express/React-Router style `:userId` path segments -> `{userId}`
     p = re.sub(r"(?<=/)[:]([A-Za-z_][A-Za-z0-9_]*)(?=/|$|\?)", r"{\1}", p)
     # Collapse duplicate slashes (preserving scheme://)
@@ -349,27 +374,28 @@ def extract_api_routes(text: str, source_name: str = "<bundle>") -> tuple[list[d
     routes: list[dict[str, Any]] = []
     seen_routes: set[tuple[str, str]] = set()
 
-    for m in _API_PATH_RE.finditer(text):
-        raw = m.group("path").strip()
-        norm = _normalize_template_path(raw)
-        path_only = urlparse(norm).path if "://" in norm else norm.split("?", 1)[0]
-        if _is_noisy_route(path_only):
-            continue
-        method = _infer_http_method(text, m.start(), m.end())
-        key = (method, norm)
-        if key in seen_routes:
-            continue
-        seen_routes.add(key)
-        routes.append(
-            {
-                "method": method,
-                "path": norm,
-                "source_file": source_name,
-                "line": _line_number_at(text, m.start()),
-                "is_graphql": bool(re.search(r"/(?:graphql|gql)(?:/|$)", path_only, re.IGNORECASE)),
-                "snippet": _snippet_at(text, m.start(), m.end(), radius=40),
-            }
-        )
+    for pattern in (_API_PATH_RE, _REL_API_PATH_RE):
+        for m in pattern.finditer(text):
+            raw = m.group("path").strip()
+            norm = _normalize_template_path(raw)
+            path_only = urlparse(norm).path if "://" in norm else norm.split("?", 1)[0]
+            if _is_noisy_route(path_only):
+                continue
+            method = _infer_http_method(text, m.start(), m.end())
+            key = (method, norm)
+            if key in seen_routes:
+                continue
+            seen_routes.add(key)
+            routes.append(
+                {
+                    "method": method,
+                    "path": norm,
+                    "source_file": source_name,
+                    "line": _line_number_at(text, m.start()),
+                    "is_graphql": bool(re.search(r"/(?:graphql|gql)(?:/|$)", path_only, re.IGNORECASE)),
+                    "snippet": _snippet_at(text, m.start(), m.end(), radius=40),
+                }
+            )
 
     gql_ops: list[dict[str, Any]] = []
     seen_ops: set[tuple[str, str]] = set()
@@ -405,6 +431,106 @@ def extract_api_routes(text: str, source_name: str = "<bundle>") -> tuple[list[d
         )
 
     return routes, gql_ops
+
+
+def _looks_like_service_prefix(val: str) -> bool:
+    v = (val or "").strip()
+    if not v or len(v) > 100 or " " in v:
+        return False
+    if v.startswith(("http://", "https://")):
+        return True
+    # e.g. "identity/", "/workshop/", "api/v2/", "/rest/"
+    return v.endswith("/") and bool(re.match(r"^/?[A-Za-z0-9_\-]+(?:/[A-Za-z0-9_\-]+)*/$", v))
+
+
+def _looks_like_route_suffix(val: str) -> bool:
+    v = (val or "").strip().lstrip("/")
+    if not v or len(v) > 160 or " " in v:
+        return False
+    if "/" not in v:
+        return False
+    if _is_noisy_route("/" + v):
+        return False
+    return bool(re.match(r"^[A-Za-z0-9_.\-:${}<>]+(?:/[A-Za-z0-9_.\-:${}<>]+)+/?$", v))
+
+
+def resolve_composed_api_routes(
+    corpus: list[tuple[str, str]],
+    *,
+    origin: str = "",
+) -> list[dict[str, Any]]:
+    """Resolve cross-file JS/TS service-prefix + route-table compositions (e.g. `APIService.WORKSHOP + URLS.PRODUCTS`)."""
+    const_vals: dict[str, str] = {}
+    aliases: dict[str, str] = {}
+
+    for _src_name, text in corpus:
+        for m in _CONST_STR_ASSIGN_RE.finditer(text):
+            k = m.group("key")
+            v = m.group("val").strip()
+            if _looks_like_service_prefix(v) or _looks_like_route_suffix(v):
+                # Prefer more specific / service-like values; keep first clean match
+                const_vals.setdefault(k, v)
+        for m in _CONST_ALIAS_ASSIGN_RE.finditer(text):
+            k = m.group("key")
+            tgt = m.group("target")
+            if k != tgt:
+                aliases.setdefault(k, tgt)
+
+    # Resolve 1-2 hops of simple aliases (e.g. IDENTITY_SERVICE: crapienv.IDENTITY_SERVICE)
+    for _ in range(2):
+        for k, tgt in aliases.items():
+            if k not in const_vals and tgt in const_vals:
+                const_vals[k] = const_vals[tgt]
+
+    if not const_vals:
+        return []
+
+    routes: list[dict[str, Any]] = []
+    seen: set[tuple[str, str]] = set()
+
+    def _emit(left_val: str, right_val: str, src_name: str, text: str, start: int, end: int) -> None:
+        if not (_looks_like_service_prefix(left_val) and _looks_like_route_suffix(right_val)):
+            return
+        combined = left_val.rstrip("/") + "/" + right_val.lstrip("/")
+        norm = _normalize_template_path(combined)
+        path_only = urlparse(norm).path if "://" in norm else norm.split("?", 1)[0]
+        if _is_noisy_route(path_only):
+            return
+        method = _infer_http_method(text, start, end)
+        key = (method, norm)
+        if key in seen:
+            return
+        seen.add(key)
+        entry: dict[str, Any] = {
+            "method": method,
+            "path": norm,
+            "source_file": src_name,
+            "line": _line_number_at(text, start),
+            "is_graphql": bool(re.search(r"/(?:graphql|gql)(?:/|$)", path_only, re.IGNORECASE)),
+            "snippet": _snippet_at(text, start, end, radius=40),
+        }
+        if origin:
+            entry["origin"] = origin
+        routes.append(entry)
+
+    for src_name, text in corpus:
+        for m in _CONCAT_PROP_PROP_RE.finditer(text):
+            lv = const_vals.get(m.group("left"), "")
+            rv = const_vals.get(m.group("right"), "")
+            if lv and rv:
+                _emit(lv, rv, src_name, text, m.start(), m.end())
+        for m in _CONCAT_PROP_LIT_RE.finditer(text):
+            lv = const_vals.get(m.group("left"), "")
+            rv = m.group("lit")
+            if lv and rv:
+                _emit(lv, rv, src_name, text, m.start(), m.end())
+        for m in _TEMPLATE_PROP_JOIN_RE.finditer(text):
+            lv = const_vals.get(m.group("left"), "")
+            rv = const_vals.get(m.group("right") or "", "") or (m.group("lit") or "")
+            if lv and rv:
+                _emit(lv, rv, src_name, text, m.start(), m.end())
+
+    return routes
 
 
 def extract_client_gates(text: str, source_name: str = "<bundle>") -> list[dict[str, Any]]:
@@ -1190,7 +1316,9 @@ class JsBundleReverseEngineer:
                 dom_sinks_all.extend(extract_dom_sinks(js_text, source_name=b_name))
 
                 # Also analyze unpacked original sources (often cleaner / unminified)
+                bundle_corpus: list[tuple[str, str]] = [(b_name, js_text)]
                 for rel_path, src_text in unpacked_texts.items():
+                    bundle_corpus.append((rel_path, src_text))
                     s_routes, s_gql = extract_api_routes(src_text, source_name=rel_path)
                     for r in s_routes:
                         r.setdefault("origin", b_origin)
@@ -1199,6 +1327,9 @@ class JsBundleReverseEngineer:
                     client_gates_all.extend(extract_client_gates(src_text, source_name=rel_path))
                     exposed_configs_all.extend(extract_exposed_configs(src_text, source_name=rel_path))
                     dom_sinks_all.extend(extract_dom_sinks(src_text, source_name=rel_path))
+
+                # Resolve cross-file service-prefix + route-table concatenations
+                api_routes_all.extend(resolve_composed_api_routes(bundle_corpus, origin=b_origin))
 
                 bundles_analyzed.append(
                     {
@@ -1440,6 +1571,7 @@ __all__ = [
     "extract_exposed_configs",
     "extract_sourcemap_url",
     "parse_manifest_json",
+    "resolve_composed_api_routes",
     "unpack_sourcemap",
 ]
 

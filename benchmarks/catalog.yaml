@@ -67,11 +67,14 @@ targets:
   known_endpoints:
   - /rest/products/search
   - /rest/user/login
-  - /rest/cart
-  - /rest/basket
+  - /rest/user/whoami
   - /rest/basket/1
-  - /api/Reviews
-  - /rest/feedback
+  - /api/BasketItems
+  - /api/Feedbacks
+  - /api/Products
+  - /api/Users
+  - /api/Challenges
+  - /api/SecurityQuestions
   - /ftp
   oracles:
   - oracle_id: js-sqli-union-login
@@ -148,9 +151,14 @@ targets:
   known_endpoints:
   - /identity/api/auth/login
   - /identity/api/auth/signup
+  - /identity/api/v2/user/dashboard
+  - /identity/api/v2/vehicle/vehicles
+  - /community/api/v2/community/posts
   - /community/api/v2/community/posts/recent
   - /workshop/api/shop/products
+  - /workshop/api/shop/orders/all
   - /workshop/api/shop/apply_coupon
+  - /workshop/api/mechanic/service_requests
   - /identity/management/users/all
   oracles:
   - oracle_id: cra-bola-vehicle
