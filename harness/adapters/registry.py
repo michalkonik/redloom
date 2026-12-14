@@ -11,6 +11,7 @@ from pathlib import Path
 
 from harness.adapters.auth import AuthFuzzAdapter
 from harness.adapters.base import GenericCliAdapter, ToolAdapter
+from harness.adapters.browser import BrowserCrawlerAdapter
 from harness.adapters.code_and_host import (
     DatabaseClientAdapter,
     GitleaksAdapter,
@@ -61,6 +62,7 @@ class AdapterRegistry:
             ReconWebAdapter(),
             SqlmapAdapter(),
             HttpProbeAdapter(),
+            BrowserCrawlerAdapter(),
             AuthFuzzAdapter(),
             JwtToolAdapter(),
             SchemathesisAdapter(),

@@ -1469,6 +1469,9 @@ function connectWS() {
       appendChat("system", p.content);
     }
     if (msg.type === "mode_changed") setMode(p.autonomy_mode, false);
+    if (msg.type === "session_broker_update") {
+      loadCapturedSessions();
+    }
     if (msg.type === "target_detected" && p.target) {
       setDetectedTarget(p.target);
       archState.core.target = p.target;
@@ -2147,6 +2150,167 @@ async function launchProfileRetest() {
   }
 }
 
+// --- Assisted Session Broker ("Login Once" — Account A / Account B) ---
+let activeAssistedLogin = null;
+
+function formatSessionExpiry(isoStr) {
+  if (!isoStr) return "no exp";
+  try {
+    const dt = new Date(isoStr);
+    if (Number.isNaN(dt.getTime())) return String(isoStr).slice(0, 16);
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${dt.getUTCFullYear()}-${pad(dt.getUTCMonth() + 1)}-${pad(dt.getUTCDate())} ${pad(dt.getUTCHours())}:${pad(dt.getUTCMinutes())}Z`;
+  } catch (_err) {
+    return String(isoStr).slice(0, 16);
+  }
+}
+
+function renderSessionBadge(elId, label, info) {
+  const el = document.getElementById(elId);
+  if (!el) return;
+  if (!info || !info.captured) {
+    el.className = "badge badge-muted session-badge";
+    el.textContent = `${label}: NONE`;
+    el.title = `${label} session not captured yet.`;
+    return;
+  }
+  const expText = formatSessionExpiry(info.expires_at);
+  if (info.is_expired) {
+    el.className = "badge badge-RED session-badge";
+    el.textContent = `${label}: EXPIRED (${expText})`;
+  } else {
+    el.className = "badge badge-GREEN session-badge";
+    el.textContent = `${label}: CAPTURED (${expText})`;
+  }
+  const parts = [
+    `${label} (${info.account_label})`,
+    `Origin: ${info.origin || "unknown"}`,
+    `Captured: ${info.captured_at || "unknown"}`,
+    `Expires: ${info.expires_at || "session / no expiry"}`,
+    `Cookies: ${info.cookie_count || 0}`,
+    `Auth header: ${info.has_auth_header ? "yes" : "no"}`,
+    `Storage state: ${info.has_storage_state ? "yes" : "no"}`,
+  ];
+  el.title = parts.join("\n");
+}
+
+function updateAssistedLoginButtons(activeLogins) {
+  const btnCapture = document.getElementById("btn-capture-session");
+  const btnCancel = document.getElementById("btn-cancel-login");
+  const sel = document.getElementById("session-account-select");
+  const active = Array.isArray(activeLogins) && activeLogins.length > 0 ? activeLogins[0] : null;
+  activeAssistedLogin = active;
+  if (btnCapture) {
+    btnCapture.disabled = !active;
+    btnCapture.textContent = active
+      ? `Capture Session (${active.account_label === "account_b" ? "B" : "A"})`
+      : "Capture Session";
+  }
+  if (btnCancel) {
+    btnCancel.style.display = active ? "inline-block" : "none";
+  }
+  if (active && sel && ["account_a", "account_b"].includes(active.account_label)) {
+    sel.value = active.account_label;
+  }
+}
+
+async function loadCapturedSessions() {
+  try {
+    const qs = currentMissionId ? `?mission_id=${encodeURIComponent(currentMissionId)}` : "";
+    const resp = await fetch(`/api/sessions/assisted-login/list${qs}`);
+    if (!resp.ok) return;
+    const data = await resp.json();
+    const accounts = data.accounts || {};
+    renderSessionBadge("session-badge-a", "Account A", accounts.account_a);
+    renderSessionBadge("session-badge-b", "Account B", accounts.account_b);
+    updateAssistedLoginButtons(data.active_logins || []);
+  } catch (_err) {
+    // ignore transient poll errors
+  }
+}
+
+async function startAssistedLogin() {
+  const sel = document.getElementById("session-account-select");
+  const accountLabel = sel ? sel.value : "account_a";
+  const detectedPill = document.getElementById("detected-target-pill");
+  const defaultTarget = (detectedPill && detectedPill.textContent ? detectedPill.textContent.trim() : "") || (archState && archState.core && archState.core.target) || "";
+  const targetUrl = window.prompt(
+    `Enter login URL for ${accountLabel === "account_b" ? "Account B" : "Account A"} (headed Chromium will open via mitmproxy):`,
+    defaultTarget
+  );
+  if (!targetUrl || !targetUrl.trim()) return;
+  try {
+    const resp = await fetch("/api/sessions/assisted-login/start", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        target_url: targetUrl.trim(),
+        account_label: accountLabel,
+        mission_id: currentMissionId || null,
+      }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      appendChat("error", "Login Once failed: " + (data.detail || resp.status));
+      return;
+    }
+    appendChat(
+      "system",
+      `Opened headed Chromium for **${accountLabel}** at \`${data.target_url}\` (proxy: \`${data.proxy_url || "direct"}\`). Sign in manually (including any 2FA/SSO/CAPTCHA), then click **Capture Session**.`
+    );
+    loadCapturedSessions();
+  } catch (err) {
+    appendChat("error", "Login Once request failed: " + String(err));
+  }
+}
+
+async function captureAssistedSession() {
+  const sel = document.getElementById("session-account-select");
+  const accountLabel = (activeAssistedLogin && activeAssistedLogin.account_label) || (sel ? sel.value : "account_a");
+  try {
+    const resp = await fetch("/api/sessions/assisted-login/capture", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        account_label: accountLabel,
+        mission_id: currentMissionId || (activeAssistedLogin && activeAssistedLogin.mission_id) || null,
+        session_id: (activeAssistedLogin && activeAssistedLogin.session_id) || null,
+      }),
+    });
+    const data = await resp.json();
+    if (!resp.ok) {
+      appendChat("error", "Capture Session failed: " + (data.detail || resp.status));
+      return;
+    }
+    appendChat(
+      "system",
+      `Captured **${data.account_label}** session (${data.cookie_count || 0} cookie(s), auth header: ${data.has_auth_header ? "yes" : "no"}, expires: ${formatSessionExpiry(data.expires_at)}) into 0600 Session Vault.`
+    );
+    loadCapturedSessions();
+  } catch (err) {
+    appendChat("error", "Capture Session request failed: " + String(err));
+  }
+}
+
+async function cancelAssistedLogin() {
+  const sel = document.getElementById("session-account-select");
+  const accountLabel = (activeAssistedLogin && activeAssistedLogin.account_label) || (sel ? sel.value : "account_a");
+  try {
+    await fetch("/api/sessions/assisted-login/cancel", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        account_label: accountLabel,
+        mission_id: currentMissionId || (activeAssistedLogin && activeAssistedLogin.mission_id) || null,
+        session_id: (activeAssistedLogin && activeAssistedLogin.session_id) || null,
+      }),
+    });
+    loadCapturedSessions();
+  } catch (_err) {
+    // ignore
+  }
+}
+
 initWorkspaceResizer();
 initChatScrollWatcher();
 loadHealth();
@@ -2159,8 +2323,10 @@ loadReports();
 loadModels();
 loadStartupDiagnostics();
 loadEvents();
+loadCapturedSessions();
 attachLatestMissionIfAny();
 connectWS();
 setInterval(loadHealth, 5000);
 setInterval(refreshMission, 4000);
+setInterval(loadCapturedSessions, 8000);
 setInterval(tickActivityTimers, 1000);

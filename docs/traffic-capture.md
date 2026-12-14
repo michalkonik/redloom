@@ -118,3 +118,33 @@ python -m harness.core.api_graph build --mission-id m-01 --mission-dir /tmp/m-01
 python -m harness.core.api_graph summary --mission-id m-01 --mission-dir /tmp/m-01
 python -m harness.core.api_graph export-openapi --mission-id m-01 --mission-dir /tmp/m-01
 ```
+
+---
+
+## Playwright Stateful SPA Crawler & "Login Once" Assisted Session Broker (`TASK-11`)
+
+`harness/tools/browser_crawler.py`, `harness/tools/_playwright_worker.py`, and `harness/adapters/browser.py` drive modern React/Next.js/Vue/Angular SPAs through `ProxyCaptureDaemon` (`mitmproxy`) and provide a clean operator-assisted dual-account login flow.
+
+### Capabilities
+
+- **Autonomous Headless SPA Crawler (`BrowserCrawler` / `BrowserCrawlerAdapter`):**
+  - Auto-resolves a Playwright-capable Python interpreter (`BH_PLAYWRIGHT_PYTHON`, current venv, `~/.tools/venvs/playwright`, or `~/.tools/venvs/theharvester`) and Chromium/Chrome executable (`BH_CHROME_BIN`, Playwright cache, or `/usr/bin/google-chrome`).
+  - Routes all browser traffic through `ProxyCaptureDaemon` (`ignore_https_errors=True` for MITM capture) and enforces `ScopeGuard` on navigations and out-of-scope write calls.
+  - Inspects accessibility-tree snapshots, clicks safe navigation tabs/menus/modals, submits safe read-only search/filter forms, records all loaded `<script>` URLs (for `TASK-12` `js_reverse.py`) and triggered XHR/Fetch/GraphQL requests, and refreshes `DirectedApiGraph` + `captured_openapi.json`.
+  - **Destructive-Action Guardrails:** Automatically skips buttons/links matching destructive patterns (`delete`, `remove`, `close account`, `purchase`, `transfer`, `withdraw`, `logout`, `sign out`, `revoke`, `purge`, etc.) and enforces page/click budgets and rate limits.
+- **Operator-Assisted Login ("Login Once") Session Broker (`AssistedSessionBroker`):**
+  - Exposed in the RedLoom Web UI (**Login Once** / **Capture Session** with live **Account A** and **Account B** status badges + expiry timestamps) and over FastAPI:
+    - `POST /api/sessions/assisted-login/start` — launches a headed Chromium window (auto-detecting X11/Wayland `DISPLAY` / `WAYLAND_DISPLAY`) routed through `mitmproxy` so the operator can sign in manually (respecting CAPTCHAs, 2FA, and SSO).
+    - `POST /api/sessions/assisted-login/capture` — exports Playwright `storage_state` (cookies + `localStorage` + `sessionStorage`) plus observed `Authorization` / CSRF headers into the `0600` Session Vault (`<mission_dir>/sessions.json`) tagged `account_a` or `account_b`, with computed expiry timestamp persisted in `session_vault_refs`.
+    - `POST /api/sessions/assisted-login/cancel` — cleanly closes an active login window without saving.
+    - `GET /api/sessions/assisted-login/list` (alias `GET /api/sessions/list`) — returns non-secret session status metadata (never raw tokens/cookies).
+- **Optional AI-Driven Browser Mode (`local-browser-agent`):**
+  - Deterministic Playwright crawling is the fast, zero-LLM-cost default (`--mode crawl`).
+  - When `michalkonik/local-browser-agent` is installed on the host, `BrowserCrawlerAdapter` also supports `--mode ai_agent --prompt "..."` for goal-directed multi-step visual UI workflows.
+
+### CLI
+
+```bash
+python -m harness.tools.browser_crawler crawl https://app.example.com \
+  --mission-id m-01 --mission-dir /tmp/m-01 --account account_a --max-pages 15
+```
