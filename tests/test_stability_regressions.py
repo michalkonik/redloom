@@ -274,6 +274,11 @@ async def test_flexible_chat_qa_discovery_and_auto_mission_start(tmp_path: Path)
             assert ans_data["detected_target"] == "http://127.0.0.1:8081"
             assert ans_data["mission_id"]
 
+            # Stop the auto-started mission explicitly so lifespan shutdown does not
+            # have to wait for the deep assessment loop to wind down.
+            r_stop = await client.post(f"/api/missions/{ans_data['mission_id']}/stop")
+            assert r_stop.status_code == 200
+
     await mock_client.aclose()
 
 
@@ -331,3 +336,57 @@ async def test_live_mode_switch_unblocks_pending_interactive_approval(tmp_path: 
     assert res2.decision == ApprovalStatus.APPROVED
 
 
+
+
+@pytest.mark.asyncio
+async def test_stagnation_escalation_cap_terminates_degenerate_mission(tmp_path: Path) -> None:
+    """Livelock guard: with degenerate (always-empty) tool output the stagnation
+    watchdog escalates at most `max_stagnation_escalations` times and then reports —
+    it must NOT spin escalate->reset->stagnate forever below the iteration floor."""
+    from harness.core.memory import PlaybookMemoryStore
+    from harness.core.orchestrator import MissionOrchestrator
+    from harness.models import Allowlist, AutonomyMode
+
+    cfg = HarnessConfig()
+    cfg.mission.profiling_enabled = False  # focus the test on the main loop watchdog
+
+    async def empty_executor(adapter, target: str, args: list[str], timeout_s: float):
+        return 0, json.dumps({"endpoints": [], "candidate_findings": []}), "", False
+
+    guard = ResourceGuard(ResourceGuardConfig(), memory_reader=lambda: (60.0, 30.0, 50.0))
+
+    async def mock_llm(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/models"):
+            return httpx.Response(200, json={"data": [{"id": "qwen3.8-flash-next-uncensored"}]})
+        return httpx.Response(
+            200,
+            json={"choices": [{"finish_reason": "stop", "message": {"content": "no new ideas to add"}}]},
+        )
+
+    mock_client = httpx.AsyncClient(transport=httpx.MockTransport(mock_llm), base_url="http://127.0.0.1:8080/v1")
+    router = LlamaSwapRouter(cfg.llm, http_client=mock_client)
+    allow = Allowlist(mission_id="m-livelock", urls=["http://127.0.0.1:8081"], max_rps=50.0)
+    orch = MissionOrchestrator(
+        mission_id="m-livelock",
+        prompt="/pen-test-app http://127.0.0.1:8081 degenerate-output mission",
+        target="http://127.0.0.1:8081",
+        allowlist=allow,
+        config=cfg,
+        mission_dir=tmp_path / "m-livelock",
+        autonomy_mode=AutonomyMode.AUTONOMOUS,
+        playbook_store=PlaybookMemoryStore(tmp_path / "pb-livelock.db"),
+        event_logger=EventLogger(tmp_path / "events.jsonl"),
+        custom_executor=empty_executor,
+        resource_guard=guard,
+        router=router,
+    )
+    try:
+        summary = await orch.run()  # no max_steps: termination must come from the cap
+    finally:
+        await mock_client.aclose()
+    assert summary["status"] == "COMPLETE"
+    # Bounded tries: seed backlog + (cap+1) stagnation windows of global_stagnation_tries each.
+    tries = orch.store.list_tries("m-livelock")
+    assert len(tries) <= 200, f"mission did not terminate promptly ({len(tries)} tries)"
+    cap_events = EventLogger(tmp_path / "events.jsonl").read_events(min_severity="WARNING")
+    assert any(e["event_code"] == "STAGNATION_ESCALATION_LIMIT" for e in cap_events)

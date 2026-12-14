@@ -112,6 +112,10 @@ class MissionConfig(BaseModel):
     max_hypothesis_attempts: int = 5
     max_synthesis_rounds: int = 15
     global_stagnation_tries: int = 25
+    # Livelock guard: cap on global-stagnation wave escalations. The escalate->
+    # reset->stagnate cycle must not spin forever below the iteration floor when
+    # tool/LLM output is degenerate (e.g. a broken model returning the same text).
+    max_stagnation_escalations: int = 3
     stop_on_objective_proof: bool = False
     stop_on_bounty_earned: bool = True
     # Deep iterative campaign loop (Karpathy-style research loop):
