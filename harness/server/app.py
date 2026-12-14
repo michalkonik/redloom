@@ -52,7 +52,8 @@ class StartMissionRequest(BaseModel):
     prompt: str
     target: str
     autonomy_mode: AutonomyMode = AutonomyMode.AUTONOMOUS
-    max_hours: float = 6.0
+    max_hours: float | None = None
+    max_iterations: int | None = None
     owner_type: str = "own_environment"
     written_authorization_ref: str = ""
     offensive_mode: str = "aggressive"  # kept for legacy API compat; operator prompt/bounty brief govern rules
@@ -73,7 +74,8 @@ class RetestProfileRequest(BaseModel):
     additional_info: str = ""
     autonomy_mode: AutonomyMode = AutonomyMode.AUTONOMOUS
     offensive_mode: str | None = None
-    max_hours: float = 6.0
+    max_hours: float | None = None
+    max_iterations: int | None = None
     max_steps: int | None = None
     extra_allowlist: list[str] = Field(default_factory=list)
     attachments: list[AttachmentPayload] = Field(default_factory=list)
@@ -117,6 +119,36 @@ class ChatMessageRequest(BaseModel):
     extra_allowlist: list[str] = Field(default_factory=list)
     offensive_mode: str | None = None  # legacy optional field; operator prompt/bounty brief govern rules
     attachments: list[AttachmentPayload] = Field(default_factory=list)
+    max_hours: float | None = None
+    max_iterations: int | None = None
+
+
+def _parse_explicit_limits(text: str) -> tuple[float | None, int | None]:
+    """Extract explicit operator time/iteration limits from natural-language prompt text."""
+    import re
+
+    t = (text or "").lower()
+    hours: float | None = None
+    iters: int | None = None
+
+    m_h = re.search(r"\b(?:max|limit|for|timeout|time\s*limit)\s*(?:of\s*)?(\d+(?:\.\d+)?)\s*(?:hours?|hrs?|h)\b", t)
+    if m_h:
+        val = float(m_h.group(1))
+        if val > 0:
+            hours = val
+    else:
+        m_m = re.search(r"\b(?:max|limit|for|timeout|time\s*limit)\s*(?:of\s*)?(\d+(?:\.\d+)?)\s*(?:minutes?|mins?|m)\b", t)
+        if m_m:
+            val = float(m_m.group(1))
+            if val > 0:
+                hours = round(val / 60.0, 4)
+
+    m_i = re.search(r"\b(?:max|limit|cap|stop\s+after)\s*(?:of\s*)?(\d+)\s*(?:iterations?|iters?|tries|steps)\b", t)
+    if m_i:
+        val_i = int(m_i.group(1))
+        if val_i > 0:
+            iters = val_i
+    return hours, iters
 
 
 class ModelAssignRequest(BaseModel):
@@ -569,7 +601,8 @@ def create_app(
             "tools_used": tool_counts,
             "iterations": orch.iterations_counted,
             "iteration_floor": rt.config.mission.min_iterations,
-            "iteration_ceiling": rt.config.mission.max_iterations,
+            "iteration_ceiling": orch.max_iterations,
+            **orch._limits_payload(),
             "wave": orch.current_wave,
             "coverage": orch.coverage.snapshot(orch.mission_id),
             "target_profile": profile_summary,
@@ -691,10 +724,15 @@ def create_app(
                     if not bounty_att
                     else f"/pen-test-app {turn.detected_target}\n\nOperator request: {base_operator_text}"
                 )
+                parsed_hours, parsed_iters = _parse_explicit_limits(base_operator_text)
+                eff_max_hours = req.max_hours if req.max_hours is not None else parsed_hours
+                eff_max_iters = req.max_iterations if req.max_iterations is not None else parsed_iters
                 start_req = StartMissionRequest(
                     prompt=mission_prompt,
                     target=turn.detected_target,
                     autonomy_mode=req.autonomy_mode,
+                    max_hours=eff_max_hours,
+                    max_iterations=eff_max_iters,
                     offensive_mode=eff_offensive,
                     written_authorization_ref="operator-chat-turn",
                     cidrs=list(dict.fromkeys(turn.detected_cidrs + extra_cidrs)),
@@ -941,6 +979,7 @@ def create_app(
             offensive_mode=(req.offensive_mode or rt.config.offensive.default_mode),
             written_authorization_ref="operator-retest-profile",
             max_hours=req.max_hours,
+            max_iterations=req.max_iterations,
             max_steps=req.max_steps,
             cidrs=extra_cidrs,
             hosts=extra_hosts,
@@ -1159,6 +1198,7 @@ def create_app(
                 mission_dir=rt.missions_dir / mission_id,
                 autonomy_mode=req.autonomy_mode,
                 max_hours=req.max_hours,
+                max_iterations=req.max_iterations,
                 router=rt.router,
                 playbook_store=rt.playbook_store,
                 event_logger=rt.event_logger,
@@ -1182,6 +1222,7 @@ def create_app(
             "mission_id": mission_id,
             "status": orch.status.value,
             "autonomy_mode": orch.gate.mode.value,
+            **orch._limits_payload(),
         }
 
     def _get_orch(mission_id: str) -> MissionOrchestrator:
@@ -1225,7 +1266,8 @@ def create_app(
             "mission_id": mission_id,
             "iterations": orch.iterations_counted,
             "iteration_floor": rt.config.mission.min_iterations,
-            "iteration_ceiling": rt.config.mission.max_iterations,
+            "iteration_ceiling": orch.max_iterations,
+            **orch._limits_payload(),
             "wave": orch.current_wave,
             **snap,
         }

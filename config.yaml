@@ -43,15 +43,16 @@ llm:
 
 mission:
   default_autonomy_mode: "autonomous"       # interactive | semi-autonomous | autonomous
-  default_max_hours: 6.0
+  default_max_hours: null                   # null = unlimited (keep testing until bounty earned or operator stops)
   compaction_interval_tries: 8
   max_hypothesis_attempts: 5
   max_synthesis_rounds: 15
   global_stagnation_tries: 25
   stop_on_objective_proof: false
-  # Karpathy-style bounded deep assessment loop (see program.md Section 7):
-  min_iterations: 50            # iteration floor before any stagnation exit is allowed
-  max_iterations: 120           # hard ceiling (never infinite; deep multi-wave + sub-harnesses)
+  stop_on_bounty_earned: true               # stop automatically once a qualifying bounty finding is proved
+  # Karpathy-style deep assessment loop (see program.md Section 7):
+  min_iterations: 50                        # minimum exploration floor before wave escalation settles
+  max_iterations: null                      # null = unlimited unless operator explicitly sets an iteration limit
   min_tries_per_area: 3         # coverage-matrix tries per area before "covered"
   max_technique_tiers: 4        # escalating tool/config genealogy tiers per area
   layer_stagnation_pivot_tries: 4   # pivot away from a layer after 4 straight discards

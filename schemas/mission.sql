@@ -12,7 +12,7 @@ CREATE TABLE IF NOT EXISTS missions (
     status TEXT NOT NULL DEFAULT 'INTAKE',
     started_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    max_hours REAL NOT NULL DEFAULT 6.0,
+    max_hours REAL NOT NULL DEFAULT 0.0,
     config_json TEXT NOT NULL DEFAULT '{}'
 );
 
