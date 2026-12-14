@@ -144,6 +144,51 @@ def test_bootstrap_requires_write_or_creds(tmp_path: Path) -> None:
     assert out["signals"]["reason"] == "write_not_allowed"
 
 
+def test_bootstrap_operator_password_login_failure_reports_requests(monkeypatch, tmp_path: Path) -> None:
+    """Operator password creds that fail to mint a token must report the login attempts
+    they actually made (regression: requests was hard-stuck at 0, which made the
+    reflector hallucinate 'credentials invalid or expired')."""
+    for v in ("BH_AUTH_TOKEN_A", "BH_AUTH_TOKEN_B"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("BH_AUTH_USER_A", "operator@example.com")
+    monkeypatch.setenv("BH_AUTH_PASS_A", "correct-but-sandbox-rejects-horse")
+    monkeypatch.setenv("BH_AUTH_LOGIN_URL", "/login/auth")  # single deterministic candidate
+    client = FakeClient({})  # everything 404s -> no credential minted, but requests ARE issued
+    out = __import__("harness.tools.tier2_auth", fromlist=["x"]).mode_bootstrap(
+        ORIGIN, client, timeout_s=5, deadline=_deadline(), state_file=str(tmp_path / "s.json"), allow_write=True)
+    sig = out["signals"]
+    assert sig["auth_mode"] == "unavailable"
+    assert sig["reason"] == "env_credentials_login_failed"
+    assert sig["requests"] > 0, "login attempts must be reported, not hard-zeroed"
+    assert client.calls, "a login POST must actually have been attempted"
+    assert "submitted" in sig["hint"] and "rejected" not in sig["hint"]
+
+
+def test_bootstrap_operator_password_no_login_endpoint_is_not_login_failed(monkeypatch, tmp_path: Path) -> None:
+    """With no reachable login candidate at all (0 requests), the signal must say the
+    login endpoint was unreachable, not that the password was rejected."""
+    for v in ("BH_AUTH_TOKEN_A", "BH_AUTH_TOKEN_B", "BH_AUTH_LOGIN_URL"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("BH_AUTH_USER_A", "operator@example.com")
+    monkeypatch.setenv("BH_AUTH_PASS_A", "whatever")
+    monkeypatch.setattr(__import__("harness.tools.tier2_auth", fromlist=["x"]), "LOGIN_VOCAB", [])
+    client = FakeClient({})
+    out = __import__("harness.tools.tier2_auth", fromlist=["x"]).mode_bootstrap(
+        ORIGIN, client, timeout_s=5, deadline=_deadline(), state_file=str(tmp_path / "s.json"), allow_write=True)
+    sig = out["signals"]
+    assert sig["auth_mode"] == "unavailable"
+    assert sig["requests"] == 0
+    assert sig["reason"] == "login_endpoint_unreachable"
+    assert client.calls == []
+
+
+def test_surface_gates_new_login_reason_as_auth_required() -> None:
+    from harness.adapters.surface import SurfaceIntelAdapter  # noqa: F401  (import smoke)
+    src = Path("harness/adapters/surface.py").read_text(encoding="utf-8")
+    assert "login_endpoint_unreachable" in src  # AUTH_REQUIRED gate includes the new reason
+
+
+
 def test_bootstrap_firebase_identitytoolkit_shape(tmp_path: Path) -> None:
     js = b'var cfg={apiKey:"AIzaSyDUMMYKEY_dummykey_dummykey99",projectId:"shop-123"};fetch("/api/health");'
     client = FakeClient({

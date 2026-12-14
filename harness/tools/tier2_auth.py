@@ -448,6 +448,7 @@ def mode_bootstrap(target: str, client, *, timeout_s: float, deadline: float, st
                 got = None
                 for p in ([login_url] if login_url else list(LOGIN_VOCAB[:4])):
                     got, _reason, _used = _try_auth_post(target, client, p, ident, deadline, pause)
+                    signals["requests"] = int(signals["requests"]) + int(_used)
                     if got:
                         got["obtained_via"] = "operator_env_login"
                         break
@@ -463,8 +464,21 @@ def mode_bootstrap(target: str, client, *, timeout_s: float, deadline: float, st
             signals["state_file"] = path
             return {"endpoints": endpoints, "params": params, "assets": assets, "candidate_findings": [], "signals": signals}
         signals["auth_mode"] = "unavailable"
-        signals["reason"] = "env_credentials_login_failed"
-        signals["hint"] = "operator-provided user/pass rejected by every login candidate"
+        if int(signals["requests"]) > 0:
+            signals["reason"] = "env_credentials_login_failed"
+            signals["hint"] = (
+                f"operator-provided user/pass was submitted across {int(signals['requests'])} login "
+                "attempt(s) but no candidate returned a usable token/cookie; the login flow may "
+                "require interactive, SSO/OIDC, or an out-of-scope login host (supply a session "
+                "token via BH_AUTH_TOKEN_A or set BH_AUTH_LOGIN_URL)"
+            )
+        else:
+            signals["reason"] = "login_endpoint_unreachable"
+            signals["hint"] = (
+                "no login endpoint was reachable for operator-provided credentials (0 requests "
+                "issued); the authentication host may be out of scope for this target - supply a "
+                "session token via BH_AUTH_TOKEN_A or set BH_AUTH_LOGIN_URL"
+            )
         return {"endpoints": endpoints, "params": params, "assets": assets, "candidate_findings": [], "signals": signals}
 
     if not allow_write:

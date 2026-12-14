@@ -160,7 +160,7 @@ class BuiltinProbeAdapter(ToolAdapter):
         auth_mode = str(signals.get("auth_mode") or "").strip().lower()
         if not err_kind and not candidates and not endpoints:
             if (
-                skip_reason in ("no_identity", "no_session", "missing_identity", "auth_required", "env_credentials_login_failed")
+                skip_reason in ("no_identity", "no_session", "missing_identity", "auth_required", "env_credentials_login_failed", "login_endpoint_unreachable")
                 or "login_failed" in skip_reason
                 or auth_mode == "unavailable"
             ):
