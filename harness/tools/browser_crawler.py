@@ -956,6 +956,7 @@ class BrowserCrawler:
                 "rate_limit_ms": int(rate_limit_ms),
                 "wait_after_action_ms": int(wait_after_action_ms),
                 "timeout_ms": int(timeout_ms),
+                "crawl_budget_s": max(15.0, float(process_timeout_s) - 15.0),
                 "headless": bool(headless),
                 "executable_path": str(browser_bin) if browser_bin else "",
                 "destructive_patterns": list(extra_destructive_patterns or []),

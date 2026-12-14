@@ -541,6 +541,31 @@ def _submit_safe_readonly_filters(
     return submitted
 
 
+def _dismiss_blocking_overlays(page: Any, *, wait_after_ms: int = 200) -> int:
+    """Click safe dismiss/close/accept buttons on modal or cookie overlays so background UI is clickable."""
+    dismissed = 0
+    selectors = (
+        '[aria-label*="close welcome" i]',
+        '[aria-label*="dismiss" i]',
+        '.cdk-overlay-container button[aria-label*="close" i]',
+        '[role="dialog"] button[aria-label*="close" i]',
+        '.cc-dismiss',
+        'button[aria-label*="cookie" i]',
+    )
+    for sel in selectors:
+        if dismissed >= 2:
+            break
+        try:
+            loc = page.locator(sel).first
+            if loc.is_visible(timeout=250):
+                loc.click(timeout=1000)
+                dismissed += 1
+                page.wait_for_timeout(min(wait_after_ms, 250))
+        except Exception:
+            continue
+    return dismissed
+
+
 def run_crawl(cfg: dict[str, Any]) -> dict[str, Any]:
     from playwright.sync_api import sync_playwright  # type: ignore[import-not-found]
 
@@ -554,6 +579,7 @@ def run_crawl(cfg: dict[str, Any]) -> dict[str, Any]:
     rate_limit_ms = max(0, int(cfg.get("rate_limit_ms") or 150))
     wait_after_action_ms = max(50, int(cfg.get("wait_after_action_ms") or 350))
     timeout_ms = max(2000, int(cfg.get("timeout_ms") or 15000))
+    crawl_budget_s = max(10.0, float(cfg.get("crawl_budget_s") or 120.0))
     headless = bool(cfg.get("headless", True))
     executable_path = str(cfg.get("executable_path") or "").strip() or None
     destructive_patterns = compile_destructive_patterns(cfg.get("destructive_patterns"))
@@ -677,6 +703,8 @@ def run_crawl(cfg: dict[str, Any]) -> dict[str, Any]:
                 errors.append(f"start_url_out_of_scope: {start_url}")
 
             while queue and len(visited_urls) < max_pages:
+                if (time.monotonic() - t0) >= crawl_budget_s:
+                    break
                 current_url = queue.popleft()
                 if current_url in visited_set:
                     continue
@@ -689,12 +717,14 @@ def run_crawl(cfg: dict[str, Any]) -> dict[str, Any]:
                 try:
                     page.goto(current_url, wait_until="domcontentloaded", timeout=timeout_ms)
                     try:
-                        page.wait_for_load_state("networkidle", timeout=min(4000, timeout_ms))
+                        page.wait_for_load_state("networkidle", timeout=min(1500, timeout_ms))
                     except Exception:
                         page.wait_for_timeout(250)
                 except Exception as exc:
                     errors.append(f"goto_failed:{current_url}:{type(exc).__name__}:{exc}")
                     continue
+
+                _dismiss_blocking_overlays(page, wait_after_ms=wait_after_action_ms)
 
                 landed_url = page.url or current_url
                 visited_set.add(current_url)
@@ -718,8 +748,13 @@ def run_crawl(cfg: dict[str, Any]) -> dict[str, Any]:
                 # Inspect and click safe interactive tabs/menus/modals/buttons first
                 candidates = _extract_interactive_candidates(page)
                 clicks_on_page = 0
+                attempts_on_page = 0
+                consecutive_failures = 0
+                max_attempts = max(max_clicks_per_page * 2, 10)
                 for cand in candidates:
-                    if clicks_on_page >= max_clicks_per_page:
+                    if clicks_on_page >= max_clicks_per_page or attempts_on_page >= max_attempts:
+                        break
+                    if (time.monotonic() - t0) >= crawl_budget_s or consecutive_failures >= 5:
                         break
                     label = str(cand.get("label") or "")
                     href = str(cand.get("href") or "")
@@ -745,12 +780,14 @@ def run_crawl(cfg: dict[str, Any]) -> dict[str, Any]:
                     crawl_id = str(cand.get("crawl_id") or "")
                     if not crawl_id:
                         continue
+                    attempts_on_page += 1
                     try:
                         loc = page.locator(f'[data-rl-crawl-id="{crawl_id}"]').first
-                        if not loc.is_visible(timeout=500):
+                        if not loc.is_visible(timeout=400):
                             continue
-                        loc.click(timeout=2500)
+                        loc.click(timeout=1200)
                         clicks_on_page += 1
+                        consecutive_failures = 0
                         clicked_elements.append(
                             {
                                 "url": landed_url,
@@ -760,7 +797,7 @@ def run_crawl(cfg: dict[str, Any]) -> dict[str, Any]:
                         )
                         page.wait_for_timeout(wait_after_action_ms)
                         try:
-                            page.wait_for_load_state("networkidle", timeout=1500)
+                            page.wait_for_load_state("networkidle", timeout=600)
                         except Exception:
                             pass
 
@@ -786,6 +823,7 @@ def run_crawl(cfg: dict[str, Any]) -> dict[str, Any]:
                             except Exception:
                                 break
                     except Exception:
+                        consecutive_failures += 1
                         continue
 
                 # Submit safe read-only filter/search forms after tab/modal clicks
