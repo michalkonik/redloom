@@ -65,7 +65,7 @@ class MissionStore:
         target: str,
         command_type: str = "freeform",
         autonomy_mode: str = "semi-autonomous",
-        max_hours: float = 6.0,
+        max_hours: float = 0.0,
         config: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         now = utc_now_iso()
@@ -310,6 +310,15 @@ class MissionStore:
                     (mission_id,),
                 ).fetchall()
             return [dict(r) for r in rows]
+
+    def clear_constraints_by_type(self, mission_id: str, constraint_type: str) -> int:
+        """Delete constraints of a given type (e.g. DEAD_VECTOR on wave reset). Returns deleted count."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                "DELETE FROM constraints WHERE mission_id = ? AND constraint_type = ?",
+                (mission_id, constraint_type),
+            )
+            return int(cur.rowcount or 0)
 
     # --- Command-hash dedup helpers (zero wasted iterations) ---
     def has_command_hash(self, mission_id: str, command_hash: str) -> bool:

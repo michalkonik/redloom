@@ -251,7 +251,7 @@ SECTION_7_TOOLS: tuple[ToolSpec, ...] = (
     ToolSpec("jwt_tool", "http_proxy", "git", "jwt_tool.py", "https://github.com/ticarpi/jwt_tool.git", probe_args=("--help",), src_entry="jwt_tool.py"),
     ToolSpec("testssl.sh", "tls", "git", "testssl.sh", "https://github.com/drwetter/testssl.sh.git", probe_args=("--version", "--help"), src_entry="testssl.sh", src_dir_aliases=("testssl",)),
     ToolSpec("routersploit", "router", "git", "rsf.py", "https://github.com/threat9/routersploit.git", probe_args=("--help",), src_entry="rsf.py"),
-    ToolSpec("stride-gpt", "threat_model", "git", "main.py", "https://github.com/mrwadams/stride-gpt.git", probe_args=("--help",), src_entry="main.py"),
+    ToolSpec("stride-gpt", "threat_model", "venv", "stride-gpt", "https://github.com/mrwadams/stride-gpt.git", probe_args=("--help",)),
     ToolSpec("shannon", "sub_harness", "git", "shannon", "https://github.com/KeygraphHQ/shannon.git", probe_args=("--help", "--version"), src_entry="shannon"),
     ToolSpec("hexstrike-ai", "mcp", "git", "hexstrike_server.py", "https://github.com/0x4m4/hexstrike-ai.git", probe_args=("--help",), src_entry="hexstrike_server.py"),
     ToolSpec("pskracker", "wifi", "git", "pskracker", "https://github.com/soxrok2212/PSKracker.git", optional=True, probe_args=("-h",), src_entry="src/pskracker"),

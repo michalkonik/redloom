@@ -91,6 +91,7 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
         ),
         "risk_level": "PASSIVE",
         "always_builtin": False,
+        "venv_dir": "venvs/stride-gpt",
         "src_dir": "src/stride-gpt",
         "attack_types": ["deep_profiling_cve", "business_logic_tier"],
     },

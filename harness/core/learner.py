@@ -103,11 +103,28 @@ class LearningRatchet:
             titles = ", ".join(f.title for f in verified_findings[:2])
             return f"KEEP: {result.tool_name} verified Tier B exposure on {component} ({titles})."
         if outcome == OutcomeClass.SIGNAL_GAIN:
+            sig = result.signals if isinstance(result.signals, dict) else {}
+            if sig.get("strix_started"):
+                return (
+                    f"KEEP: detached {result.tool_name} scan started on {component} "
+                    f"(run_id={sig['strix_started']}); poll with status/collect on later turns."
+                )
+            if sig.get("shannon_started"):
+                return (
+                    f"KEEP: detached {result.tool_name} scan started on {component} "
+                    f"(run_id={sig['shannon_started']}); poll with status/collect on later turns."
+                )
             return (
                 f"KEEP: {result.tool_name} on {component} unlocked {len(result.discovered_assets)} asset(s), "
                 f"{len(result.discovered_endpoints)} endpoint(s), {len(result.discovered_params)} param(s) in {result.duration_s:.1f}s."
             )
         if outcome == OutcomeClass.WAF_OR_RATE_LIMITED:
+            sig = result.signals if isinstance(result.signals, dict) else {}
+            if sig.get("waf_challenge"):
+                return (
+                    f"DISCARD: {result.tool_name} hit a WAF/bot-challenge (403 checkpoint) on {component}; "
+                    f"pivot to stealth, browser/session capture, or alternate endpoints instead of repeating raw HTTP probes."
+                )
             return f"DISCARD: {result.tool_name} triggered WAF/rate-limiting on {component}; use stealth/low-rate flags going forward."
         if outcome == OutcomeClass.TIMEOUT:
             return f"DISCARD: {result.tool_name} with args {result.args} timed out after {result.duration_s:.1f}s on {component}; scope templates/ports more tightly."
@@ -206,11 +223,18 @@ class LearningRatchet:
             if created_pm:
                 new_params += 1
 
+        async_launch_signal = 0
+        if isinstance(result.signals, dict) and (
+            result.signals.get("strix_started") or result.signals.get("shannon_started")
+        ):
+            async_launch_signal = 1
+
         new_signals_count = (
             new_assets
             + new_endpoints
             + new_params
             + len(verified_findings)
+            + async_launch_signal
         )
 
         outcome = self.classify_outcome(result, verified_findings, new_signals_count)

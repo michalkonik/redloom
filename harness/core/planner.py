@@ -507,6 +507,22 @@ class HypothesisPlanner:
                 ),
             )
             created.append(hid)
+        if not created:
+            for h in self.store.list_hypotheses(mission_id):
+                layer = str(h.get("layer") or "")
+                if not layer or layer in seen_layers or layer in dead:
+                    continue
+                seen_layers.add(layer)
+                hid = self.store.add_hypothesis(
+                    mission_id,
+                    title=f"Wave {wave} escalated re-test {layer} ({target})",
+                    component=str(h.get("component") or f"wave-{layer}"),
+                    layer=layer,
+                    priority=float(h.get("priority") or 70.0) + 1.0 * wave,
+                    tier=min(4, max(1, int(h.get("tier") or 1)) + 1),
+                    rationale=f"Wave {wave}: escalating {layer} to deeper techniques until bounty is earned.",
+                )
+                created.append(hid)
         return created
 
     async def synthesize_chaining_followups(

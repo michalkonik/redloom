@@ -76,9 +76,19 @@ class NmapAdapter(ToolAdapter):
         if "--host-timeout" not in cleaned:
             cleaned.extend(["--host-timeout", "65s"])
 
+        # Nmap rejects URL schemes (e.g. "https://example.com" -> "Unable to split netmask");
+        # extract the bare hostname/IP when a URL target is supplied.
+        nmap_target = target
+        if nmap_target and "://" in nmap_target:
+            from urllib.parse import urlparse
+
+            parsed_host = urlparse(nmap_target).hostname
+            if parsed_host:
+                nmap_target = parsed_host
+
         cmd = self.resolve_binary(tools_root) + cleaned
-        if target and target not in cleaned:
-            cmd.append(target)
+        if nmap_target and nmap_target not in cleaned and target not in cleaned:
+            cmd.append(nmap_target)
         env = dict(os.environ)
         if env_overrides:
             env.update(env_overrides)

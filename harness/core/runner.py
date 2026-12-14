@@ -57,6 +57,7 @@ class ToolRunner:
         custom_executor: ToolExecutorFn | None = None,
         on_heartbeat: Callable[[dict[str, Any]], Awaitable[None] | None] | None = None,
         replay_below_floor: Callable[[], bool] | None = None,
+        extra_env_overrides: dict[str, str] | None = None,
     ) -> None:
         self.config = config
         self.store = store
@@ -74,6 +75,11 @@ class ToolRunner:
         self._replay_below_floor = replay_below_floor
         self._replayed_hashes: set[str] = set()
         self._on_heartbeat = on_heartbeat
+        self._extra_env_overrides: dict[str, str] = dict(extra_env_overrides or {})
+
+    def set_extra_env_overrides(self, overrides: dict[str, str]) -> None:
+        """Update secret/session environment variables injected into tool subprocesses (never logged)."""
+        self._extra_env_overrides.update({str(k): str(v) for k, v in overrides.items() if v is not None and str(v) != ""})
 
     def reset_replay_allowance(self) -> None:
         """Re-arm one replay per command (called on each wave escalation)."""
@@ -93,13 +99,25 @@ class ToolRunner:
             "KALI_MEM_LIMIT": self.config.heavy_docker_mem_limit if adapter.is_heavy else self.config.docker_mem_limit,
             "KALI_PIDS_LIMIT": str(self.config.docker_pids_limit),
         }
+        if self._extra_env_overrides:
+            env_overrides.update(self._extra_env_overrides)
         if self.router is not None:
             role_key = getattr(adapter, "role_key", "orchestrator")
             env_overrides["OPENAI_API_BASE"] = self.router.config.base_url
             env_overrides["OPENAI_API_KEY"] = self.router.config.api_key
             env_overrides["HARNESS_LLM_MODEL"] = self.router.get_model_for_role(role_key)
 
-        cmd, env = adapter.build_command(target, args, tools_root=self.tools_root, env_overrides=env_overrides)
+        effective_args = list(args)
+        if (
+            adapter.name == "auth_fuzz"
+            and self.scope_guard.allowlist.allow_intrusive
+            and "--allow-write" not in effective_args
+        ):
+            # Operator authorized intrusive/aggressive testing in ScopeGuard; enable write modes
+            # (bootstrap, mass_assign, logic_abuse) so auth_fuzz doesn't no-op with write_not_allowed.
+            effective_args.append("--allow-write")
+
+        cmd, env = adapter.build_command(target, effective_args, tools_root=self.tools_root, env_overrides=env_overrides)
         child_id = f"child-{uuid.uuid4().hex[:8]}"
         try:
             proc = await asyncio.create_subprocess_exec(

@@ -104,17 +104,20 @@ class LLMConfig(BaseModel):
 
 class MissionConfig(BaseModel):
     default_autonomy_mode: str = "autonomous"
-    default_max_hours: float = 6.0
+    # None means unlimited: keep testing until a bounty is earned or the operator stops.
+    # Operators may explicitly set max_hours / max_iterations per mission or in config.yaml.
+    default_max_hours: float | None = None
     compaction_interval_tries: int = 8
     max_hypothesis_attempts: int = 5
     max_synthesis_rounds: int = 15
     global_stagnation_tries: int = 25
     stop_on_objective_proof: bool = False
-    # Deep iterative campaign loop (docs/deep-iterative-loop-plan.md, Karpathy-style
-    # bounded research loop): keep iterating until the floor is met, escalating tiers;
-    # max_iterations + wall-clock keep the loop bounded (never infinite).
+    stop_on_bounty_earned: bool = True
+    # Deep iterative campaign loop (Karpathy-style research loop):
+    # keep iterating and escalating waves until a bounty is earned unless the
+    # operator explicitly sets a time (max_hours) or iteration (max_iterations) limit.
     min_iterations: int = 50
-    max_iterations: int = 60
+    max_iterations: int | None = None
     min_tries_per_area: int = 3
     max_technique_tiers: int = 4
     layer_stagnation_pivot_tries: int = 4
@@ -127,9 +130,13 @@ class MissionConfig(BaseModel):
     def _check_iteration_bounds(self):
         if self.min_iterations < 1:
             raise ValueError("mission.min_iterations must be >= 1")
-        if self.max_iterations < self.min_iterations:
+        if self.max_iterations is not None and self.max_iterations < 1:
             raise ValueError(
-                f"mission.max_iterations ({self.max_iterations}) must be >= mission.min_iterations ({self.min_iterations})"
+                f"mission.max_iterations ({self.max_iterations}) must be >= 1 when set"
+            )
+        if self.default_max_hours is not None and self.default_max_hours <= 0:
+            raise ValueError(
+                f"mission.default_max_hours ({self.default_max_hours}) must be > 0 when set"
             )
         if self.profiling_iterations < 0:
             raise ValueError("mission.profiling_iterations must be >= 0")

@@ -410,7 +410,35 @@ class HttpProbeAdapter(ToolAdapter):
                 if data.get("status_code") == 429:
                     err_kind = "RATE_LIMITED"
                 elif data.get("status_code") in (401, 403) and not candidates:
-                    err_kind = "AUTH_REQUIRED"
+                    # Distinguish WAF / Bot-Challenge 403s (e.g. Vercel Security Checkpoint,
+                    # Cloudflare Turnstile/JS challenge, Akamai/AWS WAF) from real app auth walls.
+                    sig_blob = " ".join(
+                        str(signals.get(k) or "")
+                        for k in ("title", "waf_vendor", "body_excerpt", "server", "content_type")
+                    ).lower()
+                    raw_blob = f"{sig_blob} {stdout[:2000].lower()}"
+                    waf_markers = (
+                        "vercel security checkpoint",
+                        "x-vercel-mitigated",
+                        "just a moment",
+                        "attention required! | cloudflare",
+                        "cf-mitigated",
+                        "challenge-platform",
+                        "bot protection",
+                        "datadome",
+                        "incapsula",
+                        "imperva",
+                        "akamai",
+                        "aws waf",
+                        "perimeterx",
+                        "ddos-guard",
+                        "security checkpoint",
+                    )
+                    if data.get("status_code") == 403 and any(m in raw_blob for m in waf_markers):
+                        err_kind = "RATE_LIMITED"
+                        signals["waf_challenge"] = True
+                    else:
+                        err_kind = "AUTH_REQUIRED"
         except json.JSONDecodeError:
             pass
 

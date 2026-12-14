@@ -63,7 +63,10 @@ def _lab_executor(hits_after: int = 0):
 @pytest.mark.asyncio
 async def test_deep_loop_soak_floor_and_ceiling(tmp_path: Path) -> None:
     cfg = HarnessConfig()
-    assert cfg.mission.min_iterations == 50 and cfg.mission.max_iterations == 60  # contract guard
+    # Default config is unlimited (runs until bounty earned unless operator sets explicit limits)
+    assert cfg.mission.default_max_hours is None and cfg.mission.max_iterations is None
+    assert cfg.mission.min_iterations == 50
+    cfg.mission.max_iterations = 60  # explicit operator ceiling for bounded soak verification
 
     playbook = PlaybookMemoryStore(tmp_path / "playbook.db")
     ev = EventLogger(tmp_path / "events.jsonl")

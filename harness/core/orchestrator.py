@@ -64,6 +64,7 @@ class MissionOrchestrator:
         mission_dir: Path,
         autonomy_mode: AutonomyMode = AutonomyMode.SEMI_AUTONOMOUS,
         max_hours: float | None = None,
+        max_iterations: int | None = None,
         router: LlamaSwapRouter | None = None,
         playbook_store: PlaybookMemoryStore | None = None,
         event_logger: EventLogger | None = None,
@@ -84,7 +85,11 @@ class MissionOrchestrator:
         self.config = config
         self.mission_dir = Path(mission_dir)
         self.mission_dir.mkdir(parents=True, exist_ok=True)
-        self.max_hours = max_hours if max_hours is not None else config.mission.default_max_hours
+        raw_hours = max_hours if max_hours is not None else config.mission.default_max_hours
+        self.max_hours: float | None = float(raw_hours) if (raw_hours is not None and float(raw_hours) > 0) else None
+        raw_iters = max_iterations if max_iterations is not None else config.mission.max_iterations
+        self.max_iterations: int | None = int(raw_iters) if (raw_iters is not None and int(raw_iters) > 0) else None
+        self.explicit_max_steps: int | None = None
         self.on_ui_event = on_ui_event
         self.event_logger = event_logger
         self.profile_library = profile_library
@@ -159,7 +164,7 @@ class MissionOrchestrator:
             event_logger=event_logger,
             tools_root=config.paths.resolve_tools_root(),
             custom_executor=custom_executor,
-            replay_below_floor=lambda: self.current_wave > 1 and self.iterations_counted < self.config.mission.min_iterations,
+            replay_below_floor=lambda: self.current_wave > 1 and (self.max_iterations is None or self.iterations_counted < self.max_iterations),
             on_heartbeat=lambda hb: self._emit_ui("tool_heartbeat", hb),
         )
 
@@ -215,8 +220,14 @@ class MissionOrchestrator:
                 target=target,
                 command_type=cmd_type,
                 autonomy_mode=autonomy_mode.value,
-                max_hours=self.max_hours,
-                config={"allowlist": allowlist.model_dump()},
+                max_hours=self.max_hours or 0.0,
+                config={
+                    "allowlist": allowlist.model_dump(),
+                    "limits": {
+                        "max_hours": self.max_hours,
+                        "max_iterations": self.max_iterations,
+                    },
+                },
             )
             (self.mission_dir / "allowlist.json").write_text(
                 allowlist.model_dump_json(indent=2), encoding="utf-8"
@@ -261,6 +272,10 @@ class MissionOrchestrator:
         if ctx.bounty_id and not self.bounty_id:
             self.bounty_id = ctx.bounty_id
         self.bounty_context = ctx
+
+        # Inject operator-provided test account credentials from the bounty program brief
+        # into ToolRunner's subprocess environment (never logged to CLI args or artifacts).
+        self._sync_bounty_auth_env(ctx)
 
         # Enforce out-of-scope exclusions in ScopeGuard BEFORE any Phase-0 probe runs
         if ctx.out_of_scope_targets:
@@ -335,22 +350,65 @@ class MissionOrchestrator:
         }
         await self._emit_ui("activity_update", self.get_activity_snapshot())
 
+    def _sync_bounty_auth_env(self, ctx: BountyBriefContext | None) -> None:
+        """Pass operator-provided bounty test accounts into ToolRunner env vars (BH_AUTH_*)."""
+        accounts = (getattr(ctx, "test_accounts", None) or getattr(ctx, "accounts", None)) if ctx is not None else None
+        if not accounts:
+            return
+        env_map: dict[str, str] = {}
+        suffixes = ("A", "B")
+        for idx, acc in enumerate(accounts[:2]):
+            if not isinstance(acc, dict):
+                continue
+            suf = suffixes[idx]
+            user = str(acc.get("email") or acc.get("username") or "").strip()
+            pw = str(acc.get("password") or "").strip()
+            tok = str(acc.get("token") or "").strip()
+            if user:
+                env_map[f"BH_AUTH_USER_{suf}"] = user
+            if pw:
+                env_map[f"BH_AUTH_PASS_{suf}"] = pw
+            if tok:
+                env_map[f"BH_AUTH_TOKEN_{suf}"] = tok
+        if env_map:
+            self.runner.set_extra_env_overrides(env_map)
+
+    def _limits_payload(self) -> dict[str, Any]:
+        """Return explicit operator-set time/iteration limits for UI display (empty when unlimited)."""
+        parts: list[str] = []
+        if self.max_hours is not None and self.max_hours > 0:
+            hrs_str = f"{self.max_hours:g}h"
+            parts.append(hrs_str)
+        if self.max_iterations is not None and self.max_iterations > 0:
+            parts.append(f"{self.max_iterations} iters")
+        if self.explicit_max_steps is not None and self.explicit_max_steps > 0:
+            parts.append(f"{self.explicit_max_steps} steps")
+        return {
+            "max_hours": self.max_hours,
+            "max_iterations": self.max_iterations,
+            "max_steps": self.explicit_max_steps,
+            "has_limits": bool(parts),
+            "limits_label": " · ".join(parts),
+        }
+
     def get_activity_snapshot(self) -> dict[str, Any]:
         mission_elapsed = (
             round(max(0.0, time.monotonic() - self.started_monotonic), 1)
             if self.started_monotonic > 0
             else 0.0
         )
+        limits = self._limits_payload()
         return {
             **self.current_activity,
             "status": self.status.value,
             "step_num": self.step_num,
             "iterations": self.iterations_counted,
             "iteration_floor": self.config.mission.min_iterations,
-            "iteration_ceiling": self.config.mission.max_iterations,
+            "iteration_ceiling": self.max_iterations,
             "wave": self.current_wave,
             "phase_elapsed_s": round(max(0.0, time.monotonic() - self._activity_started_mono), 1),
             "mission_elapsed_s": mission_elapsed,
+            **limits,
         }
 
     # --- Live Operator Controls ---
@@ -534,7 +592,12 @@ class MissionOrchestrator:
         await self._set_activity("SELECTING_HYPOTHESIS", f"Starting campaign on {self.target} ({self.gate.mode.value} mode)...")
 
         steps_executed = 0
-        max_seconds = self.max_hours * 3600.0
+        self.explicit_max_steps = max_steps if (max_steps is not None and max_steps > 0) else None
+        max_seconds: float | None = (
+            self.max_hours * 3600.0
+            if (self.max_hours is not None and self.max_hours > 0)
+            else None
+        )
 
         try:
             return await self._run_loop(max_steps=max_steps, max_seconds=max_seconds)
@@ -1046,7 +1109,22 @@ class MissionOrchestrator:
         await self._emit_ui("wave_synthesized", {"wave": self.current_wave, "reason": reason, "hypothesis_ids": ids})
         return ids
 
-    async def _run_loop(self, *, max_steps: int | None, max_seconds: float) -> dict[str, Any]:
+    def _bounty_earned(self, verified: list[Any]) -> bool:
+        """Return True once a bounty-qualifying finding has been proved in this mission."""
+        if self.bounty_reports_created:
+            return True
+        has_bounty_program = bool(
+            self.bounty_report_library is not None
+            and self.bounty_context is not None
+            and self.bounty_context.has_bounty_rules
+        )
+        if not has_bounty_program and any(
+            getattr(getattr(f, "tier", None), "value", "") == "TIER_A" for f in (verified or [])
+        ):
+            return True
+        return False
+
+    async def _run_loop(self, *, max_steps: int | None, max_seconds: float | None) -> dict[str, Any]:
         steps_executed = 0
         waiting_for_ram = False
 
@@ -1059,8 +1137,12 @@ class MissionOrchestrator:
             if self._stop_requested:
                 break
 
-            if (time.monotonic() - self.started_monotonic) >= max_seconds:
-                self.store.add_chat_message(self.mission_id, "agent", "Wall-clock time budget reached; moving to reporting.")
+            if max_seconds is not None and (time.monotonic() - self.started_monotonic) >= max_seconds:
+                self.store.add_chat_message(
+                    self.mission_id,
+                    "agent",
+                    f"Operator-set wall-clock time limit ({self.max_hours:g}h) reached; moving to reporting.",
+                )
                 break
             if max_steps is not None and steps_executed >= max_steps:
                 break
@@ -1107,11 +1189,29 @@ class MissionOrchestrator:
                     new_ids = self.planner.synthesize_followup_hypotheses(self.mission_id, self.synthesis_rounds)
                     if new_ids:
                         continue
-                if hyp is None and self.iterations_counted < self.config.mission.min_iterations:
-                    # Strategy escalation (Karpathy loop): below the iteration floor the
-                    # queue never drains into "no issues found" — synthesize a new wave
-                    # from the target profile, top keeps, constraints, and under-covered layers.
-                    requeued = await self._escalate_wave(reason="queue drained below iteration floor")
+                if hyp is None and (
+                    self.max_iterations is None
+                    or self.iterations_counted < self.config.mission.min_iterations
+                ):
+                    # Strategy escalation (Karpathy loop): when unlimited (until bounty earned)
+                    # or below the iteration floor, synthesize a deeper wave rather than stopping.
+                    requeued = await self._escalate_wave(
+                        reason=(
+                            "queue drained — escalating wave until bounty is earned"
+                            if self.max_iterations is None
+                            else "queue drained below iteration floor"
+                        )
+                    )
+                    if not requeued:
+                        # All layers may have been marked DEAD_VECTOR in earlier waves;
+                        # reset stale DEAD_VECTOR locks so deeper tiers / sub-harnesses can run.
+                        cleared = self.store.clear_constraints_by_type(self.mission_id, "DEAD_VECTOR")
+                        self._layer_discard_streak.clear()
+                        self._layer_dup_streak.clear()
+                        if cleared > 0:
+                            requeued = await self._escalate_wave(
+                                reason=f"reset {cleared} exhausted layer(s) to try deeper techniques"
+                            )
                     if requeued:
                         self.global_zero_signal_streak = 0
                         continue
@@ -1182,6 +1282,14 @@ class MissionOrchestrator:
 
             # 5. EXECUTE (Inner Recovery Loop)
             self.step_num += 1
+            # Prevent spamming duplicate detached Strix launches while a run is already active
+            if (
+                action.tool in ("strixctl", "strix")
+                and self._detached_strix_started
+                and (not action.args or str(action.args[0]).strip().lower() == "start")
+            ):
+                action.args = ["status"]
+
             steps_executed += 1
             await self._set_activity(
                 "EXECUTING_TOOL",
@@ -1385,7 +1493,14 @@ class MissionOrchestrator:
             if self.iterations_counted % 5 == 0:
                 await self._emit_ui(
                     "coverage_update",
-                    {"mission_id": self.mission_id, "iterations": self.iterations_counted, **self.coverage.snapshot(self.mission_id)},
+                    {
+                        "mission_id": self.mission_id,
+                        "iterations": self.iterations_counted,
+                        "iteration_ceiling": self.max_iterations,
+                        "wave": self.current_wave,
+                        **self._limits_payload(),
+                        **self.coverage.snapshot(self.mission_id),
+                    },
                 )
             if proven:
                 self.store.update_hypothesis(hid, attempts=attempts, status="PROVEN")
@@ -1482,23 +1597,35 @@ class MissionOrchestrator:
                     )
 
             # 8. WATCHDOG
-            if self.config.mission.stop_on_objective_proof and any(
-                f.tier.value == "TIER_A" for f in verified
-            ):
-                break
-            if self.iterations_counted >= self.config.mission.max_iterations:
+            if (self.config.mission.stop_on_bounty_earned or self.config.mission.stop_on_objective_proof) and self._bounty_earned(verified):
                 self.store.add_chat_message(
                     self.mission_id,
                     "agent",
-                    f"Bounded-loop ceiling reached ({self.iterations_counted} iterations, max "
-                    f"{self.config.mission.max_iterations}); moving to reporting.",
+                    "Bounty earned! Qualifying verified finding(s) produced; moving to reporting.",
+                )
+                break
+            if self.max_iterations is not None and self.iterations_counted >= self.max_iterations:
+                self.store.add_chat_message(
+                    self.mission_id,
+                    "agent",
+                    f"Operator-set iteration limit reached ({self.iterations_counted}/{self.max_iterations}); moving to reporting.",
                 )
                 break
             if self.global_zero_signal_streak >= self.config.mission.global_stagnation_tries:
-                if self.iterations_counted < self.config.mission.min_iterations:
-                    # Strategy escalation instead of stopping: synthesize a better-informed
-                    # wave (never "no issues found" below the floor).
-                    requeued = await self._escalate_wave(reason=f"global stagnation at {self.global_zero_signal_streak} zero-signal tries")
+                if self.max_iterations is None or self.iterations_counted < self.config.mission.min_iterations:
+                    # Strategy escalation instead of stopping: when unlimited (until bounty earned)
+                    # or below the floor, synthesize a better-informed wave and keep hunting.
+                    requeued = await self._escalate_wave(
+                        reason=f"global stagnation at {self.global_zero_signal_streak} zero-signal tries — escalating wave"
+                    )
+                    if not requeued:
+                        cleared = self.store.clear_constraints_by_type(self.mission_id, "DEAD_VECTOR")
+                        self._layer_discard_streak.clear()
+                        self._layer_dup_streak.clear()
+                        if cleared > 0:
+                            requeued = await self._escalate_wave(
+                                reason=f"reset {cleared} DEAD_VECTOR layer(s) after stagnation"
+                            )
                     if requeued:
                         self.global_zero_signal_streak = 0
                         continue

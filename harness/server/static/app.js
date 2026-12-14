@@ -800,11 +800,35 @@ function updateActivityBar(act) {
   detail.title = liveActivity.detail || "";
   let stepText = `Step ${liveActivity.step_num || 0}`;
   if (liveActivity.iterations) {
-    const ceil = liveActivity.iteration_ceiling || "?";
+    const ceil = liveActivity.max_iterations || liveActivity.iteration_ceiling;
     const wave = liveActivity.wave || 1;
-    stepText += ` · Iter ${liveActivity.iterations}/${ceil} · Wave ${wave}`;
+    stepText += ceil ? ` · Iter ${liveActivity.iterations}/${ceil} · Wave ${wave}` : ` · Iter ${liveActivity.iterations} · Wave ${wave}`;
   }
   document.getElementById("activity-step").textContent = stepText;
+
+  // Display explicit operator-set time/iteration limitations when set (hidden when unlimited)
+  const limitsEl = document.getElementById("activity-limits");
+  if (limitsEl) {
+    const limitParts = [];
+    if (liveActivity.max_hours && Number(liveActivity.max_hours) > 0) {
+      limitParts.push(`${Number(liveActivity.max_hours)}h`);
+    }
+    const iterCap = liveActivity.max_iterations || liveActivity.iteration_ceiling;
+    if (iterCap && Number(iterCap) > 0) {
+      limitParts.push(`${Number(iterCap)} iters`);
+    }
+    if (liveActivity.max_steps && Number(liveActivity.max_steps) > 0) {
+      limitParts.push(`${Number(liveActivity.max_steps)} steps`);
+    }
+    const label = liveActivity.limits_label || limitParts.join(" · ");
+    if (label) {
+      limitsEl.textContent = `Limit: ${label}`;
+      limitsEl.style.display = "inline-flex";
+    } else {
+      limitsEl.textContent = "";
+      limitsEl.style.display = "none";
+    }
+  }
 
   // Update Pause / Resume / Stop button states clearly
   const isRunning = status === "RUNNING" || visual === "working" || visual === "waiting";
@@ -822,7 +846,11 @@ function tickActivityTimers() {
   const activeTick = ["PLANNING_LLM", "EXECUTING_TOOL", "EVALUATING", "SELECTING_HYPOTHESIS", "AWAITING_APPROVAL", "REPORTING", "RUNNING"].includes(phase);
   const delta = activeTick ? (Date.now() - liveActivity.synced_at_ms) / 1000 : 0;
   document.getElementById("activity-phase-timer").textContent = `Phase: ${fmtClock((liveActivity.phase_elapsed_s || 0) + delta)}`;
-  document.getElementById("activity-mission-timer").textContent = `Total: ${fmtClock((liveActivity.mission_elapsed_s || 0) + delta)}`;
+  const elapsedTotal = (liveActivity.mission_elapsed_s || 0) + delta;
+  const maxHrs = liveActivity.max_hours && Number(liveActivity.max_hours) > 0 ? Number(liveActivity.max_hours) : null;
+  document.getElementById("activity-mission-timer").textContent = maxHrs
+    ? `Total: ${fmtClock(elapsedTotal)} / ${fmtClock(maxHrs * 3600)}`
+    : `Total: ${fmtClock(elapsedTotal)}`;
 }
 
 function appendChat(role, text, extraHtml = "") {
@@ -884,7 +912,21 @@ function resetForNewMission() {
   setDetectedTarget("");
   document.getElementById("chat-stream").innerHTML =
     `<div class="msg system"><div class="msg-meta"><span>SYSTEM</span><span>${nowTimeStr()}</span></div><div>Ready for a new session. Ask anything about the host, tools, network, or name a target in chat.</div></div>`;
-  updateActivityBar({ phase: "IDLE", status: "IDLE", detail: "Ready. Ask a question or name a target in chat.", step_num: 0, phase_elapsed_s: 0, mission_elapsed_s: 0 });
+  updateActivityBar({
+    phase: "IDLE",
+    status: "IDLE",
+    detail: "Ready. Ask a question or name a target in chat.",
+    step_num: 0,
+    iterations: 0,
+    iteration_ceiling: null,
+    max_hours: null,
+    max_iterations: null,
+    max_steps: null,
+    has_limits: false,
+    limits_label: "",
+    phase_elapsed_s: 0,
+    mission_elapsed_s: 0,
+  });
 }
 
 async function sendPromptOrSteer() {
@@ -907,6 +949,11 @@ async function sendPromptOrSteer() {
     updateActivityBar({ phase: "PLANNING_LLM", status: "RUNNING", detail: "Processing your request with local AI / host tools..." });
   }
 
+  const rawMaxHours = (document.getElementById("limit-max-hours") || {}).value;
+  const rawMaxIters = (document.getElementById("limit-max-iters") || {}).value;
+  const parsedMaxHours = rawMaxHours && Number(rawMaxHours) > 0 ? Number(rawMaxHours) : null;
+  const parsedMaxIters = rawMaxIters && parseInt(rawMaxIters, 10) > 0 ? parseInt(rawMaxIters, 10) : null;
+
   try {
     const resp = await fetch("/api/chat", {
       method: "POST",
@@ -916,6 +963,8 @@ async function sendPromptOrSteer() {
         autonomy_mode: currentMode,
         mission_id: currentMissionId,
         attachments: attachmentsToSend,
+        ...(parsedMaxHours !== null ? { max_hours: parsedMaxHours } : {}),
+        ...(parsedMaxIters !== null ? { max_iterations: parsedMaxIters } : {}),
       }),
     });
     const rawBody = await resp.text();
@@ -1511,7 +1560,17 @@ function connectWS() {
     }
     if (msg.type === "coverage_update") {
       if (p.iterations) {
-        liveActivity = { ...liveActivity, iterations: p.iterations, iteration_ceiling: p.iteration_ceiling || liveActivity.iteration_ceiling, wave: p.wave || liveActivity.wave };
+        liveActivity = {
+          ...liveActivity,
+          iterations: p.iterations,
+          iteration_ceiling: p.iteration_ceiling ?? liveActivity.iteration_ceiling,
+          max_hours: p.max_hours ?? liveActivity.max_hours,
+          max_iterations: p.max_iterations ?? liveActivity.max_iterations,
+          max_steps: p.max_steps ?? liveActivity.max_steps,
+          has_limits: p.has_limits ?? liveActivity.has_limits,
+          limits_label: p.limits_label ?? liveActivity.limits_label,
+          wave: p.wave || liveActivity.wave,
+        };
         updateActivityBar({});
       }
     }
@@ -2044,6 +2103,10 @@ async function launchProfileRetest() {
   if (!activeProfileSlug) return;
   const additionalInfo = String((document.getElementById("retest-additional-info") || {}).value || "").trim();
   const autonomyMode = String((document.getElementById("retest-autonomy-mode") || {}).value || currentMode);
+  const rawRetestHours = (document.getElementById("retest-max-hours") || {}).value;
+  const rawRetestIters = (document.getElementById("retest-max-iters") || {}).value;
+  const retestMaxHours = rawRetestHours && Number(rawRetestHours) > 0 ? Number(rawRetestHours) : null;
+  const retestMaxIters = rawRetestIters && parseInt(rawRetestIters, 10) > 0 ? parseInt(rawRetestIters, 10) : null;
 
   try {
     const resp = await fetch(`/api/profiles/${encodeURIComponent(activeProfileSlug)}/retest`, {
@@ -2053,6 +2116,8 @@ async function launchProfileRetest() {
         additional_info: additionalInfo,
         autonomy_mode: autonomyMode,
         attachments: retestAttachments,
+        ...(retestMaxHours !== null ? { max_hours: retestMaxHours } : {}),
+        ...(retestMaxIters !== null ? { max_iterations: retestMaxIters } : {}),
       }),
     });
     const data = await resp.json();
