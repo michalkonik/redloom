@@ -80,6 +80,8 @@ class MissionOrchestrator:
         operator_attachments: list[dict[str, Any]] | None = None,
         additional_context: str = "",
         bounty_id: str = "",
+        http_required_headers: dict[str, str] | None = None,
+        http_program_key: str | None = None,
     ) -> None:
         self.mission_id = mission_id
         self.prompt = prompt
@@ -160,8 +162,22 @@ class MissionOrchestrator:
             self.store,
             router=router,
         )
+        # Per-mission compliance/egress override: a mission attached to a bounty program must
+        # carry THAT program's mandated HTTP headers (e.g. BP-0003 requires User-Agent
+        # 'decathlon-bug-bounty') and an egress namespace keyed to the program, without the
+        # operator editing the global config or restarting the server per program. Falls back to
+        # the global runner config when nothing is supplied, so standalone runs are unchanged.
+        runner_cfg = config.runner
+        _rc_update: dict[str, Any] = {}
+        if http_required_headers is not None:
+            _rc_update["http_required_headers"] = dict(http_required_headers)
+        _pgk = (http_program_key or "").strip() or (self.bounty_id or "")
+        if _pgk and _pgk != config.runner.http_program_key:
+            _rc_update["http_program_key"] = _pgk
+        if _rc_update:
+            runner_cfg = config.runner.model_copy(update=_rc_update)
         self.runner = ToolRunner(
-            config=config.runner,
+            config=runner_cfg,
             store=self.store,
             scope_guard=self.scope_guard,
             adapters=self.adapters,

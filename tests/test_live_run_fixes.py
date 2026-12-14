@@ -398,3 +398,52 @@ def test_compliance_env_empty_when_unset(tmp_path: Path) -> None:
     runner, _ = _runner(tmp_path, executor)
     runner.config.http_required_headers = {}
     assert runner._compliance_env() == {}
+
+
+# ---- Iteration 4 (BP-0003 DECATHLON prep): per-mission compliance override ----
+
+def _mk_orch(tmp_path: Path, *, bounty_id: str = "", headers: dict[str, str] | None = None,
+             program_key: str | None = None):
+    from harness.config import HarnessConfig
+    from harness.core.orchestrator import MissionOrchestrator
+    from harness.models import Allowlist
+    cfg = HarnessConfig()
+    cfg.runner.http_program_key = "default"
+    cfg.runner.http_required_headers = {}
+    allow = Allowlist(mission_id="m-ovr", urls=["https://www.decathlon.pl/"], max_rps=5.0)
+    return MissionOrchestrator(
+        mission_id="m-ovr",
+        prompt="/pen-test-web https://www.decathlon.pl/",
+        target="https://www.decathlon.pl/",
+        allowlist=allow,
+        config=cfg,
+        mission_dir=tmp_path / "m-ovr",
+        bounty_id=bounty_id,
+        http_required_headers=headers,
+        http_program_key=program_key,
+    )
+
+
+def test_per_mission_compliance_header_override(tmp_path: Path) -> None:
+    """A BP-0003 mission must emit the program's mandated User-Agent on EVERY request and
+    namespace its egress by program, WITHOUT editing the global config or restarting."""
+    orch = _mk_orch(tmp_path, bounty_id="BP-0003",
+                    headers={"User-Agent": "decathlon-bug-bounty"})
+    env = orch.runner._compliance_env()
+    assert env.get("REDLOOM_USER_AGENT") == "decathlon-bug-bounty"
+    assert json.loads(env["REDLOOM_HTTP_REQUIRED_HEADERS"]) == {"User-Agent": "decathlon-bug-bounty"}
+    # egress program-key auto-derived from bounty_id
+    assert orch.runner.config.http_program_key == "BP-0003"
+    # the shared egress policy also carries the required header (defence in depth)
+    assert orch.runner.http_service().policy.required_headers == {"User-Agent": "decathlon-bug-bounty"}
+
+
+def test_per_mission_program_key_explicit_and_no_op(tmp_path: Path) -> None:
+    # explicit program_key wins over bounty_id default
+    orch = _mk_orch(tmp_path, bounty_id="BP-0004", program_key="BP-CUSTOM",
+                    headers={"User-Agent": "x"})
+    assert orch.runner.config.http_program_key == "BP-CUSTOM"
+    # standalone run (no bounty, no headers): global runner config preserved unchanged
+    orch2 = _mk_orch(tmp_path)
+    assert orch2.runner.config.http_program_key == "default"
+    assert orch2.runner._compliance_env() == {}
