@@ -423,3 +423,203 @@ def test_reflector_uses_post_reflection_tries_and_deduplicates_manual_hypotheses
     assert len(report.hypotheses_added) == 1
     assert "SecretPass99!" not in report.operator_question
     assert REDACTED in report.operator_question
+
+
+def test_auth_fuzz_env_credentials_login_failed_classified_as_auth_required() -> None:
+    from harness.adapters.auth import AuthFuzzAdapter
+
+    payload = json.dumps(
+        {
+            "endpoints": [],
+            "params": [],
+            "assets": [],
+            "candidate_findings": [],
+            "signals": {
+                "mode": "bootstrap",
+                "requests": 0,
+                "auth_mode": "unavailable",
+                "reason": "env_credentials_login_failed",
+            },
+        }
+    )
+    res = AuthFuzzAdapter().parse_output(
+        target="https://allegro.pl.allegrosandbox.pl",
+        args=["--mode", "bootstrap"],
+        exit_code=0,
+        duration_s=1.0,
+        stdout=payload,
+        stderr="",
+    )
+    assert res.error_kind == "AUTH_REQUIRED"
+
+
+@pytest.mark.asyncio
+async def test_runner_dedups_canonical_sanitized_commands_across_invented_flags(tmp_path: Path) -> None:
+    mission_dir = tmp_path / "m-dedup"
+    store = MissionStore(mission_dir)
+    store.create_mission(
+        mission_id="m-dedup",
+        prompt="test",
+        target="https://example.test",
+        command_type="pen-test-app",
+        autonomy_mode="autonomous",
+        max_hours=1.0,
+        config={},
+    )
+    allow = Allowlist(
+        mission_id="m-dedup",
+        written_authorization_ref="test-ref",
+        urls=["https://example.test"],
+    )
+
+    async def fake_exec(adapter: ToolAdapter, target: str, args: list[str], timeout_s: float):
+        return 0, json.dumps({"endpoints": [], "signals": {"mode": "bootstrap", "auth_mode": "unavailable", "reason": "env_credentials_login_failed"}}), "", False
+
+    runner = ToolRunner(
+        adapters=AdapterRegistry(),
+        scope_guard=ScopeGuard(allow, AuditLogger(mission_dir / "audit.jsonl")),
+        resource_guard=ResourceGuard(ResourceGuardConfig()),
+        store=store,
+        evidence_store=EvidenceStore(mission_dir / "artifacts"),
+        config=RunnerConfig(max_retries=1),
+        custom_executor=fake_exec,
+    )
+    a1 = PlannedAction(
+        hypothesis_id=1,
+        component="auth",
+        tool="auth_fuzz",
+        target="https://example.test",
+        args=["--mode", "bootstrap", "--rate", "0.01"],
+        risk_level=RiskLevel.LOW,
+    )
+    res1, hash1, sp1 = await runner.execute("m-dedup", 1, a1)
+    assert sp1 is None
+    store.record_try(
+        mission_id="m-dedup",
+        step_num=1,
+        hypothesis_id=None,
+        component="auth",
+        tool_name="auth_fuzz",
+        command_hash=hash1,
+        args=a1.args,
+        duration_s=0.1,
+        exit_code=0,
+        outcome_class="AUTH_REQUIRED",
+        info_gain_score=0.0,
+        ratchet_decision="DISCARD",
+        lesson_learned="auth required",
+        artifact_path="",
+        summary={},
+    )
+
+    # Different LLM-invented flag (--rate 0.05) sanitizes to identical command -> must be DUPLICATE_TRY
+    a2 = PlannedAction(
+        hypothesis_id=2,
+        component="auth",
+        tool="auth_fuzz",
+        target="https://example.test",
+        args=["--mode", "bootstrap", "--rate", "0.05"],
+        risk_level=RiskLevel.LOW,
+    )
+    _res2, _hash2, sp2 = await runner.execute("m-dedup", 2, a2)
+    assert sp2 == "DUPLICATE_TRY"
+
+
+def test_reflector_skips_dead_vector_layers_and_backs_off(tmp_path: Path) -> None:
+    store = MissionStore(tmp_path / "m-dead")
+    store.create_mission(
+        mission_id="m-dead",
+        prompt="test",
+        target="https://example.test",
+        command_type="pen-test-app",
+        autonomy_mode="autonomous",
+        max_hours=1.0,
+        config={},
+    )
+    store.add_constraint(
+        "m-dead",
+        scope_key="*",
+        constraint_type="DEAD_VECTOR",
+        pattern="web_spa",
+        remediation="pivoted",
+    )
+    ref = MissionReflector(store)
+    report = ref._apply_reflection(
+        mission_id="m-dead",
+        step_num=10,
+        trigger_reason="test",
+        used_llm=True,
+        plan={
+            "is_productive": False,
+            "assessment": "Stalled",
+            "issues_detected": ["WAF"],
+            "new_hypotheses": [
+                {"title": "Another SPA crawl attempt", "layer": "web_spa", "priority": 100},
+                {"title": "Check TLS cipher posture", "layer": "tls", "priority": 80},
+            ],
+        },
+    )
+    assert len(report.hypotheses_added) == 1
+    assert ref._consecutive_unproductive == 1
+    # With backoff=2, periodic interval scales from 6 to 12 steps
+    ref._last_reflection_step = 10
+    for s in range(11, 17):
+        store.record_try(
+            mission_id="m-dead",
+            step_num=s,
+            hypothesis_id=None,
+            component="c",
+            tool_name="curl",
+            command_hash=f"h{s}",
+            args=[],
+            duration_s=0.1,
+            exit_code=0,
+            outcome_class="NO_SIGNAL",
+            info_gain_score=0.0,
+            ratchet_decision="DISCARD",
+            lesson_learned="discard",
+            artifact_path="",
+            summary={},
+        )
+    # 5 steps after step 10 (< min_anomaly_gap=6 and < effective_interval=12) -> must NOT fire yet
+    should, _ = ref.should_reflect(mission_id="m-dead", step_num=15, interval_tries=6)
+    assert should is False
+
+
+def test_strix_adapter_surfaces_failed_run_error_and_planner_wires_subharnesses() -> None:
+    from harness.adapters.strix import StrixCtlAdapter
+    from harness.core.planner import TECHNIQUE_TIERS
+
+    payload = json.dumps(
+        {
+            "endpoints": [],
+            "params": [],
+            "assets": [],
+            "candidate_findings": [],
+            "signals": {
+                "strix_status": "failed",
+                "run_id": "20261214-203719-3295608",
+                "elapsed_s": 65,
+                "exit_code": 1,
+                "strix_error": "LLM CONNECTION FAILED: Error code: 500 - upstream command exited prematurely",
+            },
+        }
+    )
+    res = StrixCtlAdapter().parse_output(
+        target="https://allegro.pl.allegrosandbox.pl",
+        args=["collect"],
+        exit_code=0,
+        duration_s=0.1,
+        stdout=payload,
+        stderr="",
+    )
+    assert res.error_kind == "TOOL_CRASH"
+    assert "LLM CONNECTION FAILED" in res.summary_text
+
+    assert "web_spa" in TECHNIQUE_TIERS
+    spa_tools = {t for t, *_ in TECHNIQUE_TIERS["web_spa"]}
+    assert "js_reverse" in spa_tools
+    api_tools = {t for t, *_ in TECHNIQUE_TIERS["api_surface"]}
+    assert "hexstrike_ai" in api_tools and "schemathesis" in api_tools
+    deep_tools = {t for t, *_ in TECHNIQUE_TIERS["deep_exploit"]}
+    assert {"strixctl", "hexstrike_ai", "shannonctl"}.issubset(deep_tools)

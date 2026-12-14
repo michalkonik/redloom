@@ -298,7 +298,16 @@ class ToolRunner:
         last_hash = compute_command_hash(action.tool, action.target, current_args)
 
         for attempt in range(1, (1 if adapter.name in ("http_replay", "poc_sandbox_exec") else self.config.max_retries) + 1):
-            last_hash = compute_command_hash(action.tool, action.target, current_args)
+            try:
+                built_cmd, _built_env = adapter.build_command(
+                    action.target,
+                    current_args,
+                    tools_root=self.tools_root,
+                )
+                canonical_args = built_cmd[1:] if len(built_cmd) > 1 else current_args
+            except Exception:
+                canonical_args = current_args
+            last_hash = compute_command_hash(adapter.name, action.target, canonical_args)
 
             # 1. Hard scope-guard + non-destructive check BEFORE anything else
             try:
@@ -317,7 +326,7 @@ class ToolRunner:
                         f"Scope-guard blocked {action.tool} on {action.target}: {exc}",
                         mission_id=mission_id,
                         component=action.component,
-                        details={"args": current_args, "risk_level": action.risk_level.value},
+                        details={"args": redact_cli_args(current_args), "risk_level": action.risk_level.value},
                     )
                 res = StructuredToolResult(
                     tool_name=action.tool,

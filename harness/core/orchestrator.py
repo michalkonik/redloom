@@ -1390,12 +1390,13 @@ class MissionOrchestrator:
 
             if special == "DUPLICATE_TRY":
                 attempts = int(hyp["attempts"]) + 1
+                self.global_zero_signal_streak += 1
                 self.store.update_hypothesis(hid, attempts=attempts, status="EXHAUSTED" if attempts >= int(hyp["max_attempts"]) else "PENDING")
                 self.store.add_lesson(
                     self.mission_id,
                     scope_key=action.component,
                     lesson_text=(
-                        f"Avoid repeating '{action.tool}' with args {action.args[:6]} on '{action.target}' "
+                        f"Avoid repeating '{action.tool}' with args {redact_cli_args(action.args)[:6]} on '{action.target}' "
                         f"({result.summary_text}); pivot to a different tool, endpoint, or technique."
                     ),
                 )

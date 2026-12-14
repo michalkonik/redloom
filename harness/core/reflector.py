@@ -166,6 +166,7 @@ class MissionReflector:
         self.window_tries = max(4, int(window_tries))
         self._asked_operator_keys: set[str] = set()
         self._last_reflection_step: int = 0
+        self._consecutive_unproductive: int = 0
 
     def should_reflect(
         self,
@@ -181,13 +182,18 @@ class MissionReflector:
         if len(tries) < 3:
             return False, ""
 
-        # Periodic reflection every N steps
-        if interval_tries > 0 and (step_num - self._last_reflection_step) >= interval_tries:
-            return True, f"periodic audit (every {interval_tries} steps)"
+        # Back off reflection frequency when consecutive audits find the same unrecoverable stall
+        backoff = min(4, 1 + self._consecutive_unproductive)
+        effective_interval = interval_tries * backoff if interval_tries > 0 else 0
+        min_anomaly_gap = 3 * backoff
+
+        # Periodic reflection every N steps (scaled by backoff)
+        if effective_interval > 0 and (step_num - self._last_reflection_step) >= effective_interval:
+            return True, f"periodic audit (every {effective_interval} steps)"
 
         # Anomaly-driven early reflection (only inspect tries AFTER the last reflection so
         # a single discard streak cannot re-trigger every 3 steps on stale history).
-        if (step_num - self._last_reflection_step) >= 3:
+        if (step_num - self._last_reflection_step) >= min_anomaly_gap:
             since_last = [t for t in tries if int(t.get("step_num") or 0) > self._last_reflection_step]
             recent = since_last[-4:]
             outcomes = [str(t.get("outcome_class") or "") for t in recent]
@@ -479,8 +485,13 @@ class MissionReflector:
                 self.store.update_hypothesis(hid, status="DISCARDED")
                 report.hypotheses_dropped.append(hid)
 
-        # 3. Queue smarter new hypotheses (bounded to 3; skip near-duplicates and manual-only actions)
+        # 3. Queue smarter new hypotheses (bounded to 3; skip dead layers, near-duplicates, and manual-only actions)
         existing_titles = {str(h.get("title") or "").strip().lower() for h in self.store.list_hypotheses(mission_id)}
+        dead_layers = {
+            str(c.get("pattern") or "").strip().lower()
+            for c in self.store.list_constraints(mission_id)
+            if str(c.get("constraint_type") or "") == "DEAD_VECTOR"
+        }
         for nh in (plan.get("new_hypotheses") or [])[:3]:
             if not isinstance(nh, dict):
                 continue
@@ -492,7 +503,12 @@ class MissionReflector:
                 priority = min(120.0, max(50.0, float(nh.get("priority") or 105.0)))
             except (TypeError, ValueError):
                 priority = 105.0
-            if not title or _MANUAL_ONLY_HYP_RE.search(title) or _is_near_duplicate_title(title, existing_titles):
+            if (
+                not title
+                or layer.lower() in dead_layers
+                or _MANUAL_ONLY_HYP_RE.search(title)
+                or _is_near_duplicate_title(title, existing_titles)
+            ):
                 continue
             existing_titles.add(title.lower())
             new_id = self.store.add_hypothesis(
@@ -520,5 +536,10 @@ class MissionReflector:
             if key not in self._asked_operator_keys:
                 self._asked_operator_keys.add(key)
                 report.operator_question = op_q
+
+        if report.is_productive:
+            self._consecutive_unproductive = 0
+        else:
+            self._consecutive_unproductive += 1
 
         return report

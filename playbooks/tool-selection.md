@@ -16,9 +16,8 @@ Use your own judgment to pick the **single highest-ROI tool, arguments, and targ
      - Database / query safety verification: `sqlmap` (read-only verification flags on discovered parameters)
      - Network, TLS & service inspection: `nmap`, `testssl`, `device_identity`, `netexec`, `smbmap`
      - Code, dependency & secret auditing (when local paths/repos or unpacked sourcemaps are in scope): `whitebox_audit` (unified `vulnhuntr` + `semgrep` emitting deduplicated `file:line` sinks & `shannon_handoff_targets`), `semgrep`, `gitleaks`, `trivy`
-3. **Stage 3 — Secondary Autonomous Harnesses (High-Leverage Deep Dives):**
-   - Secondary harnesses (`strix`, `shannon`, `hexstrike_ai`, `stride_gpt`, `vulnhuntr`, `promptfoo`, `garak`) consume more time and host RAM.
-   - Deploy them **strategically, not blindly**: wait until fast probes uncover a concrete lead (an interesting API surface, auth boundary, complex endpoint, cloned OSS repo, unpacked sourcemaps, or stalled high-value area), then direct the secondary harness at that exact lead.
+3. **Stage 3 — Secondary Autonomous Harnesses (Preferred for Complex Multi-Step Testing):**
+   - **Do NOT burn dozens of isolated `curl` or `http_probe` requests on complex web/API targets when specialist sub-harnesses are `READY`.** After initial Phase-0/Stage-1 orientation (or whenever simple probes hit a WAF/SPA wall), delegate complex multi-step workflows to the appropriate READY sub-harness (`hexstrike_ai`, `strixctl`, `shannonctl`, `js_reverse`, `schemathesis`, `autorize`).
    - **Choosing the Right Secondary Harness:**
      - Choose **`strix` (`strixctl`)** when testing a **black-box** live web/API target with no local source tree (browser + proxy sandbox).
      - Choose **`shannon` (`shannonctl`)** when you have **both** a live authorized target URL **and** local source code (`--repo-path <dir>` — e.g., cloned OSS repository, self-hosted component, or unpacked frontend `.js.map` sourcemap tree). Shannon traces code sinks across Injection, XSS, Authentication, Authorization, and SSRF and verifies exploits live.

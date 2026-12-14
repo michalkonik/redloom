@@ -80,10 +80,16 @@ TECHNIQUE_TIERS: dict[str, list[tuple[str, list[str], RiskLevel, str]]] = {
     ],
     "web_recon": [
         ("http_probe", ["--mode", "recon", "--depth", "1"], RiskLevel.LOW, "shallow route map"),
-        ("http_probe", ["--mode", "recon", "--depth", "2"], RiskLevel.LOW, "deep route map"),
+        ("hexstrike_ai", ["invoke", "analyze_target"], RiskLevel.LOW, "HexStrike AI target profiling & tech/route analysis"),
+        ("js_reverse", ["--max-bundles", "25"], RiskLevel.LOW, "static JS bundle & sourcemap route/API extraction"),
         ("http_probe", ["--mode", "recon", "--depth", "3", "--stealth"], RiskLevel.LOW, "stealth deeper crawl"),
         ("http_probe", ["--mode", "headers"], RiskLevel.PASSIVE, "header/fingerprint pass"),
-        ("http_probe", ["--mode", "recon", "--depth", "2", "--attempt", "2"], RiskLevel.LOW, "re-crawl with new params"),
+    ],
+    "web_spa": [
+        ("js_reverse", ["--max-bundles", "30"], RiskLevel.LOW, "static JS bundle & sourcemap reverse-engineering (WAF-safe)"),
+        ("browser_crawler", ["--max-pages", "6", "--max-clicks", "8"], RiskLevel.LOW, "Playwright stateful SPA crawl + XHR capture"),
+        ("hexstrike_ai", ["invoke", "analyze_target"], RiskLevel.LOW, "HexStrike AI SPA/frontend attack-surface workflow"),
+        ("js_reverse", ["--max-bundles", "40", "--rate-limit-ms", "250"], RiskLevel.LOW, "stealth JS bundle & API endpoint extraction"),
     ],
     "web_cve": [
         ("nuclei", ["-tags", "kev,misconfiguration", "-jsonl"], RiskLevel.LOW, "KEV + misconfig templates"),
@@ -95,11 +101,11 @@ TECHNIQUE_TIERS: dict[str, list[tuple[str, list[str], RiskLevel, str]]] = {
     ],
     "web_probe": [
         ("http_probe", ["--mode", "auth_diff"], RiskLevel.INTRUSIVE, "auth vs unauth response diff"),
+        ("hexstrike_ai", ["invoke", "business_logic_workflow"], RiskLevel.LOW, "HexStrike AI structured business-logic & auth workflow"),
+        ("autorize", [], RiskLevel.LOW, "automated multi-account authorization differential oracle"),
+        ("jwt_tool", [], RiskLevel.LOW, "JWT alg:none / kid / weak-secret audit"),
         ("http_probe", ["--mode", "idor_check"], RiskLevel.INTRUSIVE, "IDOR/BOLA object sequence test"),
-        ("http_probe", ["--mode", "idor_check", "--attempt", "2"], RiskLevel.INTRUSIVE, "IDOR on second object class"),
-        ("http_probe", ["--mode", "headers", "--attempt", "2"], RiskLevel.PASSIVE, "cookie/JWT/security-flag audit"),
-        ("http_probe", ["--mode", "auth_diff", "--attempt", "3"], RiskLevel.INTRUSIVE, "auth matrix on admin paths"),
-        ("http_probe", ["--mode", "idor_check", "--attempt", "3"], RiskLevel.INTRUSIVE, "mass-assignment/BOLA sweep"),
+        ("hexstrike_ai", ["invoke", "jwt_analyzer"], RiskLevel.LOW, "HexStrike AI JWT & session posture audit"),
     ],
     "web_sqli": [
         ("http_probe", ["--mode", "sqli_check", "--attempt", "1"], RiskLevel.INTRUSIVE, "boolean-based inference"),
@@ -108,10 +114,11 @@ TECHNIQUE_TIERS: dict[str, list[tuple[str, list[str], RiskLevel, str]]] = {
         ("http_probe", ["--mode", "sqli_check", "--attempt", "4", "--stealth"], RiskLevel.INTRUSIVE, "stacked + encoding bypass, low rate"),
     ],
     "api_surface": [
+        ("hexstrike_ai", ["invoke", "api_schema_analyzer"], RiskLevel.LOW, "HexStrike AI OpenAPI/Swagger/REST schema analysis"),
+        ("hexstrike_ai", ["invoke", "graphql_scanner"], RiskLevel.LOW, "HexStrike AI GraphQL introspection & schema audit"),
+        ("schemathesis", [], RiskLevel.LOW, "property-based OpenAPI/GraphQL fuzzing with strict RPS cap"),
+        ("js_reverse", ["--max-bundles", "25"], RiskLevel.LOW, "extract hidden REST/GraphQL endpoints from JS bundles"),
         ("http_probe", ["--mode", "api_enum", "--depth", "1"], RiskLevel.LOW, "openapi/swagger/api root discovery"),
-        ("http_probe", ["--mode", "api_enum", "--depth", "2"], RiskLevel.LOW, "versioned endpoint enumeration"),
-        ("http_probe", ["--mode", "graphql_introspection"], RiskLevel.LOW, "GraphQL introspection probe"),
-        ("http_probe", ["--mode", "api_enum", "--attempt", "2"], RiskLevel.INTRUSIVE, "internal/dev API + verbose error hunt"),
     ],
     "database": [
         ("db_client", ["--check-banner"], RiskLevel.INTRUSIVE, "banner + auth-required fingerprint"),
@@ -167,12 +174,14 @@ TECHNIQUE_TIERS: dict[str, list[tuple[str, list[str], RiskLevel, str]]] = {
         ("auth_fuzz", ["--mode", "logic_abuse", "--allow-write"], RiskLevel.INTRUSIVE, "coupon replay / checkout tampering with read-back proof"),
         ("auth_fuzz", ["--mode", "bola", "--stealth"], RiskLevel.LOW, "low-and-slow BOLA oracle under WAF observation"),
     ],
-    # --- Deep exploitation via detached Strix agent teams (external, orchestrated by strixctl) ---
+    # --- Deep exploitation via detached Strix/Shannon agent teams & HexStrike specialist workflows ---
     "deep_exploit": [
         ("strixctl", ["start"], RiskLevel.INTRUSIVE, "spawn detached Strix quick scan (docker sandbox, local router model, wall-clock capped)"),
+        ("hexstrike_ai", ["invoke", "vuln_hunting_workflow"], RiskLevel.LOW, "HexStrike AI multi-tool vulnerability hunting workflow"),
         ("strixctl", ["status"], RiskLevel.LOW, "poll the running Strix scan (liveness + wall-clock enforcement, no network)"),
         ("strixctl", ["collect"], RiskLevel.LOW, "ingest finished Strix run: PoC-backed findings -> TIER_A candidates"),
-        ("strixctl", ["stop"], RiskLevel.LOW, "cancel an overlong/obsolete Strix run"),
+        ("hexstrike_ai", ["invoke", "business_logic_workflow"], RiskLevel.LOW, "HexStrike AI business-logic & auth-bypass workflow"),
+        ("shannonctl", ["start"], RiskLevel.INTRUSIVE, "spawn detached Shannon white-box/gray-box exploit verification when source/sourcemaps are available"),
         ("strixctl", ["start", "--scan-mode", "standard", "--max-turns", "120", "--skills", "idor,mass_assignment"], RiskLevel.INTRUSIVE, "deeper Strix engagement after a lead was found (skills preloaded, more turns)"),
     ],
 }
@@ -987,7 +996,10 @@ class HypothesisPlanner:
                                 f"Offensive mode: {self.offensive_mode}. ScopeGuard enforces authorization boundaries. "
                                 "Your end goal is earning legitimate financial bug bounty rewards by selecting the optimal "
                                 "READY tool, script, or secondary harness from your Live Tool Catalog and chaining previous "
-                                "discoveries into deterministically verifiable qualifying findings.\n\n"
+                                "discoveries into deterministically verifiable qualifying findings. "
+                                "For complex multi-step testing (API/GraphQL/JWT/SPA/business-logic/deep exploitation), "
+                                "strongly prefer READY sub-harnesses (`hexstrike_ai`, `strixctl`, `shannonctl`, `js_reverse`, "
+                                "`schemathesis`, `autorize`) over repeating isolated `curl` or `http_probe` requests.\n\n"
                                 f"{playbooks_md}\n\n"
                                 "Output ONLY valid JSON matching the PlannedAction schema. Never repeat a prior command "
                                 "or violate any typed negative constraint."
