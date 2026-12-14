@@ -37,11 +37,14 @@ def _recon_actions(target: str, kind: str) -> list[tuple[str, str, list[str], Ri
 
     host = ScopeGuard._extract_host(target) or target
     if kind == "url":
+        # Run fast lightweight fingerprinting and route/header recon first, then
+        # static JS bundle analysis + deep_profiler so deep profiling benefits from
+        # the initial stack/endpoint context.
         actions = [
-            ("deep_profiler", "profile-deep-stack-cve", ["--timeout", "40"], RiskLevel.PASSIVE),
             ("httpx", "profile-web-fingerprint", ["-title", "-tech-detect", "-status-code", "-server", "-silent", "-json"], RiskLevel.LOW),
-            ("http_probe", "profile-web-recon", ["--mode", "recon", "--depth", "2"], RiskLevel.LOW),
             ("http_probe", "profile-web-headers", ["--mode", "headers"], RiskLevel.PASSIVE),
+            ("http_probe", "profile-web-recon", ["--mode", "recon", "--depth", "2"], RiskLevel.LOW),
+            ("deep_profiler", "profile-deep-stack-cve", ["--timeout", "40"], RiskLevel.PASSIVE),
         ]
         if target.lower().startswith("https://"):
             actions.append(("testssl", "profile-tls", ["--fast", "--protocols"], RiskLevel.PASSIVE))
@@ -316,6 +319,89 @@ class TargetProfiler:
         return fallback
 
     @staticmethod
+    def _mermaid_label(text: str, max_len: int = 44) -> str:
+        cleaned = str(text or "").replace('"', "'").replace("\n", " ").strip()
+        if len(cleaned) > max_len:
+            cleaned = cleaned[: max_len - 1] + "…"
+        return cleaned
+
+    @classmethod
+    def _render_mermaid_graph(cls, profile: dict[str, Any]) -> str:
+        """Build a compact Mermaid flowchart visualizing target ports, stack, and API/endpoint groups."""
+        target = cls._mermaid_label(str(profile.get("target") or "target"), max_len=48)
+        ports = profile.get("open_ports") or []
+        stack = list(profile.get("tech_stack") or [])[:8]
+        eps = list(profile.get("endpoint_samples") or [])
+        api_routes = list(profile.get("api_graph_routes") or [])
+
+        if not ports and not stack and not eps and not api_routes:
+            return ""
+
+        lines = [
+            "```mermaid",
+            "flowchart LR",
+            f'  T["{target}"]',
+        ]
+        node_idx = 0
+
+        if ports:
+            lines.append('  PORTS["Open Ports"]')
+            lines.append("  T --> PORTS")
+            for p in sorted(ports, key=lambda x: int(x.get("port", 0)))[:10]:
+                node_idx += 1
+                svc = p.get("service") or p.get("name") or "tcp"
+                ver = f" {p.get('version')}" if p.get("version") else ""
+                lbl = cls._mermaid_label(f"{p.get('port')}/{svc}{ver}")
+                lines.append(f'  P{node_idx}["{lbl}"]')
+                lines.append(f"  PORTS --> P{node_idx}")
+
+        if stack:
+            lines.append('  STACK["Tech Stack"]')
+            lines.append("  T --> STACK")
+            for s in stack:
+                node_idx += 1
+                lines.append(f'  S{node_idx}["{cls._mermaid_label(s)}"]')
+                lines.append(f"  STACK --> S{node_idx}")
+
+        # Prefer structured DirectedApiGraph routes when available; otherwise group sampled URLs by prefix.
+        if api_routes:
+            lines.append('  API["API Graph"]')
+            lines.append("  T --> API")
+            for r in api_routes[:15]:
+                node_idx += 1
+                if isinstance(r, dict):
+                    method = str(r.get("method") or "GET").upper()
+                    path = str(r.get("path_template") or r.get("path") or "/")
+                    auth = " [auth]" if r.get("auth_required") else ""
+                    lbl = cls._mermaid_label(f"{method} {path}{auth}", max_len=50)
+                else:
+                    lbl = cls._mermaid_label(str(r), max_len=50)
+                lines.append(f'  A{node_idx}["{lbl}"]')
+                lines.append(f"  API --> A{node_idx}")
+        elif eps:
+            from urllib.parse import urlparse
+
+            groups: dict[str, int] = {}
+            for e in eps:
+                parsed = urlparse(str(e))
+                path = parsed.path or "/"
+                parts = [seg for seg in path.split("/") if seg]
+                prefix = f"/{parts[0]}" if parts else "/"
+                if len(parts) >= 2 and parts[0] in ("api", "v1", "v2", "_next"):
+                    prefix = f"/{parts[0]}/{parts[1]}"
+                groups[prefix] = groups.get(prefix, 0) + 1
+            lines.append('  SURF["Discovered Surface"]')
+            lines.append("  T --> SURF")
+            for prefix, cnt in sorted(groups.items(), key=lambda kv: (-kv[1], kv[0]))[:12]:
+                node_idx += 1
+                lbl = cls._mermaid_label(f"{prefix} ({cnt})" if cnt > 1 else prefix)
+                lines.append(f'  E{node_idx}["{lbl}"]')
+                lines.append(f"  SURF --> E{node_idx}")
+
+        lines.append("```")
+        return "\n".join(lines)
+
+    @staticmethod
     def _render_markdown(profile: dict[str, Any]) -> str:
         ports = profile.get("open_ports") or []
         lines = [
@@ -331,6 +417,16 @@ class TargetProfiler:
             "",
             str(profile.get("narrative") or "").strip(),
             "",
+        ]
+        mermaid_block = TargetProfiler._render_mermaid_graph(profile)
+        if mermaid_block:
+            lines += [
+                "## Attack Surface & API Graph",
+                "",
+                mermaid_block,
+                "",
+            ]
+        lines += [
             "## Observed ports & services",
             "",
         ]

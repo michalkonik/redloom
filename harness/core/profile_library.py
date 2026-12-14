@@ -319,11 +319,46 @@ class ProfileLibrary:
             self._last_sync_error = (err or out)[:240]
             return {"ok": False, "error": self._last_sync_error, **self.get_repo_status()}
 
-    def sync_to_remote(self, slug: str = "", reason: str = "update profile") -> dict[str, Any]:
-        """Commit profile changes to the private GitHub repository and push to origin/main."""
+    def _last_remote_commit_date(self) -> str:
+        """Return YYYY-MM-DD (UTC) of the latest automated vault sync commit pushed to origin/main."""
+        rc, out, _ = self._run_git(["log", "-1", "--grep=^vault(", "--format=%cs", "origin/main"])
+        if rc == 0 and out.strip():
+            return out.strip()[:10]
+        rc2, out2, _ = self._run_git(["log", "-1", "--grep=^vault(", "--format=%cs", "HEAD"])
+        if rc2 == 0 and out2.strip():
+            return out2.strip()[:10]
+        return ""
+
+    def sync_to_remote(
+        self,
+        slug: str = "",
+        reason: str = "update profile",
+        *,
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Batch vault changes into at most ONE daily commit & push to origin/main.
+
+        Local files in ``profiles/``, ``bounties/``, and ``reports/`` are always written
+        immediately so the UI reflects the latest data in real time. Unless ``force=True``
+        is passed, git commit + push is performed at most once per calendar day (UTC) in
+        a single consolidated commit.
+        """
         if not self.repo_dir or not (self.repo_dir / ".git").exists():
             return {"ok": False, "status": "not_a_git_repo", **self.get_repo_status()}
         with self._git_lock:
+            today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+            if not force:
+                last_date = self._last_remote_commit_date()
+                if last_date == today:
+                    self._last_sync_status = "deferred_daily_sync"
+                    self._last_sync_error = ""
+                    return {
+                        "ok": True,
+                        "status": "deferred_daily_sync",
+                        "message": f"Local vault updated; remote already synced today ({today}). Next automatic push is tomorrow.",
+                        **self.get_repo_status(),
+                    }
+
             add_paths = [f"{d}/" for d in ("profiles", "bounties", "reports") if (self.repo_dir / d).exists()]
             if not add_paths:
                 return {"ok": False, "status": "nothing_to_stage", **self.get_repo_status()}
@@ -336,7 +371,11 @@ class ProfileLibrary:
             # Check if there is anything staged to commit
             rc_diff, _, _ = self._run_git(["diff", "--cached", "--quiet"])
             if rc_diff != 0:
-                msg = f"profile({slug or 'all'}): {reason[:80]}"
+                msg = (
+                    f"vault({today}): daily sync ({reason[:60]})"
+                    if not force
+                    else f"vault({slug or today}): {reason[:72]}"
+                )
                 rc_commit, out_c, err_c = self._run_git(["commit", "-m", msg])
                 if rc_commit != 0:
                     self._last_sync_status = "commit_failed"

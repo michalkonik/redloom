@@ -166,25 +166,58 @@ class BrowserCrawlerAdapter(ToolAdapter):
         xhrs = parsed.get("xhr_requests") or []
         skipped = parsed.get("skipped_destructive") or []
         api_graph = parsed.get("api_graph") or {}
+        a11y = parsed.get("a11y_summaries") or []
+
+        # Detect anti-bot / WAF challenge interstitials (Vercel Security Checkpoint, Cloudflare
+        # Turnstile / Managed Challenge, Akamai Bot Manager, etc.) so the orchestrator stops
+        # retrying headless Chromium and asks the operator for a real browser session handoff.
+        waf_markers = (
+            "/.well-known/vercel/security/",
+            "request-challenge",
+            "challenge.v2.min.js",
+            "cdn-cgi/challenge-platform",
+            "cf-turnstile",
+            "vercel security checkpoint",
+            "website owner? click here to fix",
+            "checking your browser",
+            "attention required! | cloudflare",
+        )
+        blob = json.dumps({"scripts": scripts, "xhrs": xhrs, "a11y": a11y}, default=str).lower()
+        waf_challenge = any(m in blob for m in waf_markers) or any(
+            isinstance(xr, dict) and int(xr.get("status") or 0) in (403, 429, 708) and "challenge" in str(xr.get("url") or "").lower()
+            for xr in xhrs
+        )
 
         discovered_endpoints: list[str] = []
         seen_ep: set[str] = set()
-        for xr in xhrs:
-            if isinstance(xr, dict):
-                ep = f"{xr.get('method', 'GET')} {xr.get('url', '')}".strip()
-                if ep and ep not in seen_ep:
-                    seen_ep.add(ep)
-                    discovered_endpoints.append(ep)
+        if not waf_challenge:
+            for xr in xhrs:
+                if isinstance(xr, dict):
+                    ep = f"{xr.get('method', 'GET')} {xr.get('url', '')}".strip()
+                    if ep and ep not in seen_ep:
+                        seen_ep.add(ep)
+                        discovered_endpoints.append(ep)
 
-        summary = (
-            f"SPA crawl visited {stats.get('pages_visited', len(visited))} page(s), "
-            f"captured {stats.get('xhr_captured', len(xhrs))} XHR/Fetch request(s), "
-            f"{stats.get('scripts_discovered', len(scripts))} script URL(s), "
-            f"clicked {stats.get('elements_clicked', 0)} safe element(s), "
-            f"skipped {stats.get('destructive_skipped', len(skipped))} destructive button(s)."
-        )
-        if api_graph.get("endpoints_upserted"):
-            summary += f" API graph: {api_graph['endpoints_upserted']} endpoint(s), {api_graph.get('identifiers_harvested', 0)} ID(s)."
+        if waf_challenge and not err_cls:
+            err_cls = "RATE_LIMITED"
+
+        if waf_challenge:
+            summary = (
+                f"SPA crawl blocked by anti-bot/WAF challenge on {target} "
+                f"(0 app routes reached; {len(xhrs)} challenge request(s) observed). "
+                "Headless browser cannot pass this checkpoint — import an authenticated browser session "
+                "via the Sessions UI or pivot to static JS bundle reverse-engineering (js_reverse)."
+            )
+        else:
+            summary = (
+                f"SPA crawl visited {stats.get('pages_visited', len(visited))} page(s), "
+                f"captured {stats.get('xhr_captured', len(xhrs))} XHR/Fetch request(s), "
+                f"{stats.get('scripts_discovered', len(scripts))} script URL(s), "
+                f"clicked {stats.get('elements_clicked', 0)} safe element(s), "
+                f"skipped {stats.get('destructive_skipped', len(skipped))} destructive button(s)."
+            )
+            if api_graph.get("endpoints_upserted"):
+                summary += f" API graph: {api_graph['endpoints_upserted']} endpoint(s), {api_graph.get('identifiers_harvested', 0)} ID(s)."
 
         return StructuredToolResult(
             tool_name=self.name,
@@ -205,5 +238,7 @@ class BrowserCrawlerAdapter(ToolAdapter):
                 "skipped_destructive": skipped[:50],
                 "api_graph": api_graph,
                 "errors": parsed.get("errors") or [],
+                "waf_challenge_detected": waf_challenge,
+                "operator_action_needed": "import_browser_session" if waf_challenge else "",
             },
         )

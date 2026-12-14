@@ -45,6 +45,7 @@ mission:
   default_autonomy_mode: "autonomous"       # interactive | semi-autonomous | autonomous
   default_max_hours: null                   # null = unlimited (keep testing until bounty earned or operator stops)
   compaction_interval_tries: 8
+  reflection_interval_tries: 6              # periodic LLM self-reflection & log audit interval (also triggers early on anomalies)
   max_hypothesis_attempts: 5
   max_synthesis_rounds: 15
   global_stagnation_tries: 25

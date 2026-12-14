@@ -153,6 +153,26 @@ class BuiltinProbeAdapter(ToolAdapter):
                 signals = dict(data.get("signals") or {})
         except json.JSONDecodeError:
             pass
+
+        # Classify missing-identity / unavailable-auth signals as AUTH_REQUIRED so the
+        # orchestrator stops retrying authenticated fuzzers without a session.
+        skip_reason = str(signals.get("logic_abuse_skipped") or signals.get("reason") or "").strip().lower()
+        auth_mode = str(signals.get("auth_mode") or "").strip().lower()
+        if not err_kind and not candidates and not endpoints:
+            if skip_reason in ("no_identity", "no_session", "missing_identity", "auth_required") or (
+                auth_mode == "unavailable" and skip_reason in ("no_identity", "write_not_allowed", "")
+            ):
+                err_kind = "AUTH_REQUIRED"
+            elif signals.get("waf_challenge_detected"):
+                err_kind = "RATE_LIMITED"
+
+        if err_kind == "AUTH_REQUIRED" and skip_reason:
+            summary_text = f"{self.name} on {target} skipped ({skip_reason}): authenticated session required before running this mode."
+        elif signals.get("waf_challenge_detected"):
+            summary_text = f"{self.name} on {target} blocked by WAF/anti-bot challenge."
+        else:
+            summary_text = f"{self.name} on {target}: {len(endpoints)} endpoint(s), {len(candidates)} candidate finding(s)."
+
         return StructuredToolResult(
             tool_name=self.name,
             target=target,
@@ -167,7 +187,7 @@ class BuiltinProbeAdapter(ToolAdapter):
             candidate_findings=candidates,
             signals=signals,
             error_kind=err_kind,
-            summary_text=f"{self.name} on {target}: {len(endpoints)} endpoint(s), {len(candidates)} candidate finding(s).",
+            summary_text=summary_text,
         )
 
 
