@@ -1902,6 +1902,22 @@ async function applyProposal(prop) {
   }
 }
 
+function renderLoggedEvent(ev) {
+  const severity = String(ev.severity || "INFO").toUpperCase();
+  const badges = { CRITICAL: "badge-RED", ERROR: "badge-ORANGE", WARNING: "badge-YELLOW" };
+  const identity = ev.event_id || [ev.timestamp, ev.event_code, ev.message].join("-");
+  pushActivityFeedItem({
+    ts: String(ev.timestamp || "").slice(11, 19) || nowTimeStr(),
+    kind: "event",
+    title: `${ev.event_code || "EVENT"}: ${ev.message || ""}`,
+    badge: severity,
+    badgeCls: badges[severity] || "badge-info",
+    statusCls: `sev-${severity}`,
+    details: ev.details ? JSON.stringify(ev.details, null, 2) : "",
+    dedupeKey: `ev-${identity}`,
+  });
+}
+
 async function loadEvents() {
   try {
     const sevEl = document.getElementById("event-sev-filter");
@@ -1919,20 +1935,7 @@ async function loadEvents() {
       cntEl.classList.toggle("alert", errCount > 0);
     }
 
-    // Merge into unified Activity Feed (deduped)
-    for (const ev of events.slice(-80)) {
-      const sevKey = String(ev.severity || "INFO").toUpperCase();
-      pushActivityFeedItem({
-        ts: String(ev.timestamp || "").slice(11, 19) || nowTimeStr(),
-        kind: "event",
-        title: `${ev.event_code || "EVENT"}: ${ev.message || ""}`,
-        badge: sevKey,
-        badgeCls: sevKey === "CRITICAL" ? "badge-RED" : sevKey === "ERROR" ? "badge-ORANGE" : sevKey === "WARNING" ? "badge-YELLOW" : "badge-info",
-        statusCls: `sev-${sevKey}`,
-        details: ev.details ? JSON.stringify(ev.details, null, 2) : "",
-        dedupeKey: `ev-${ev.timestamp || ""}-${ev.event_code || ""}-${String(ev.message || "").slice(0, 40)}`,
-      });
-    }
+    for (const ev of events.slice(-80)) renderLoggedEvent(ev);
   } catch (_err) {
     // ignore
   }
@@ -2292,9 +2295,26 @@ function connectWS() {
       updateActivityBar({ phase: "FAILED", status: "FAILED", detail: p.error });
     }
     if (msg.type === "mission_complete") {
-      appendChat("agent", `Mission ${p.status}: ${p.findings_count} verified finding(s) across ${p.tries_count} tries.`);
+      const reasons = {
+        operator_stop: "Operator requested a stop.",
+        server_shutdown: "Server shut down.",
+        stop_requested: "A stop was requested.",
+        time_limit: "Time limit reached.",
+        step_limit: "Step limit reached.",
+        iteration_limit: "Iteration limit reached.",
+        queue_exhausted: "The mission queue was empty.",
+        objective_met: "Mission objective met.",
+        stagnation: "The mission reached its no-progress threshold.",
+      };
+      const reason = reasons[p.termination_reason];
+      const summary = `Mission ${p.status}: ${p.findings_count} verified finding(s) across ${p.tries_count} tries.`;
+      appendChat("agent", reason ? `${summary} ${reason}` : summary);
       lastMissionSig = "";
       refreshMission();
+    }
+    if (msg.type === "event_log" && p.severity === "WARNING") {
+      const minimum = document.getElementById("event-sev-filter")?.value;
+      if (!minimum || minimum === "WARNING") renderLoggedEvent(p);
     }
     if (msg.type === "event_log" && (p.severity === "ERROR" || p.severity === "CRITICAL")) {
       if (p.severity === "CRITICAL" && !String(p.event_code || "").startsWith("RAM_")) {
@@ -2942,14 +2962,14 @@ async function startAssistedLogin() {
         mission_id: currentMissionId || null,
       }),
     });
-    const data = await resp.json();
     if (!resp.ok) {
+      const data = await resp.json().catch(() => ({}));
       appendChat("error", "Login Once failed: " + (data.detail || resp.status));
       return;
     }
     appendChat(
       "system",
-      `Opened headed Chromium for **${accountLabel}** at \`${data.target_url}\` (proxy: \`${data.proxy_url || "direct"}\`). Sign in manually (including any 2FA/SSO/CAPTCHA), then click **Capture Session**.`
+      `Opened the login window for **${accountLabel}**. Sign in there, then click **Capture Session**.`
     );
     loadCapturedSessions();
   } catch (err) {
@@ -2977,7 +2997,7 @@ async function captureAssistedSession() {
     }
     appendChat(
       "system",
-      `Captured **${data.account_label}** session (${data.cookie_count || 0} cookie(s), auth header: ${data.has_auth_header ? "yes" : "no"}, expires: ${formatSessionExpiry(data.expires_at)}) into 0600 Session Vault.`
+      `Session handoff completed for **${data.account_label}**.`
     );
     loadCapturedSessions();
   } catch (err) {
@@ -2989,7 +3009,7 @@ async function cancelAssistedLogin() {
   const sel = document.getElementById("session-account-select");
   const accountLabel = (activeAssistedLogin && activeAssistedLogin.account_label) || (sel ? sel.value : "account_a");
   try {
-    await fetch("/api/sessions/assisted-login/cancel", {
+    const resp = await fetch("/api/sessions/assisted-login/cancel", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -2998,9 +3018,13 @@ async function cancelAssistedLogin() {
         session_id: (activeAssistedLogin && activeAssistedLogin.session_id) || null,
       }),
     });
+    if (!resp.ok) {
+      appendChat("error", `Cancel assisted login failed (HTTP ${resp.status}).`);
+      return;
+    }
     loadCapturedSessions();
-  } catch (_err) {
-    // ignore
+  } catch (err) {
+    appendChat("error", "Cancel assisted login request failed: " + String(err));
   }
 }
 

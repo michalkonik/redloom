@@ -381,7 +381,7 @@ class HarnessRuntime:
         self.session_broker.shutdown_all()
         for orch in self.missions.values():
             orch.runner.close_http_tools()
-            orch.stop()
+            orch.stop(reason="server_shutdown")
         for task in self.mission_tasks.values():
             task.cancel()
         self.event_logger.mark_run_stopped("clean_shutdown")
@@ -1479,7 +1479,14 @@ def create_app(
     @app.post("/api/missions/{mission_id}/stop")
     async def stop_mission(mission_id: str):
         orch = _get_orch(mission_id)
-        orch.stop()
+        orch.stop(reason="operator_stop")
+        rt.event_logger.info(
+            EventCategory.SERVER,
+            "MISSION_STOP_REQUESTED",
+            "Operator requested mission stop.",
+            mission_id=mission_id,
+            component="server",
+        )
         return {"status": "STOPPING"}
 
     @app.post("/api/missions/{mission_id}/approvals/{approval_id}")
@@ -1519,6 +1526,17 @@ def create_app(
         effective_id = mid or "default"
         return effective_id, rt.runtime_dir / "missions" / effective_id, None
 
+    def _log_assisted_login(action: str, mission_id: str, status_code: int) -> None:
+        log = rt.event_logger.warning if status_code >= 400 else rt.event_logger.info
+        log(
+            EventCategory.SERVER,
+            "ASSISTED_LOGIN_REQUEST",
+            f"Assisted login {action} returned HTTP {status_code}.",
+            mission_id=mission_id,
+            component="session_broker",
+            details={"action": action, "status_code": status_code},
+        )
+
     @app.post("/api/sessions/assisted-login/start")
     async def start_assisted_login(req: AssistedLoginStartRequest):
         mid, m_dir, allowlist = _resolve_session_mission(req.mission_id)
@@ -1533,9 +1551,12 @@ def create_app(
                 headless=req.headless,
             )
         except ValueError as exc:
+            _log_assisted_login("start", mid, 400)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except Exception:
+            _log_assisted_login("start", mid, 500)
+            raise HTTPException(status_code=500, detail="The login window could not be opened.") from None
+        _log_assisted_login("start", mid, 200)
         await rt.hub.broadcast("session_broker_update", {"action": "start", **res})
         return res
 
@@ -1549,22 +1570,30 @@ def create_app(
                 mission_id=mid,
                 session_id=req.session_id,
             )
-        except LookupError as exc:
-            raise HTTPException(status_code=404, detail=str(exc)) from exc
-        except Exception as exc:
-            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        except LookupError:
+            _log_assisted_login("capture", mid, 404)
+            raise HTTPException(status_code=404, detail="No active assisted login was found.") from None
+        except Exception:
+            _log_assisted_login("capture", mid, 500)
+            raise HTTPException(status_code=500, detail="The assisted login handoff failed.") from None
+        _log_assisted_login("capture", mid, 200)
         await rt.hub.broadcast("session_broker_update", {"action": "capture", **res})
         return res
 
     @app.post("/api/sessions/assisted-login/cancel")
     async def cancel_assisted_login(req: AssistedLoginCancelRequest):
         mid, _m_dir, _allowlist = _resolve_session_mission(req.mission_id)
-        res = await asyncio.to_thread(
-            rt.session_broker.cancel,
-            account_label=req.account_label,
-            mission_id=mid,
-            session_id=req.session_id,
-        )
+        try:
+            res = await asyncio.to_thread(
+                rt.session_broker.cancel,
+                account_label=req.account_label,
+                mission_id=mid,
+                session_id=req.session_id,
+            )
+        except Exception:
+            _log_assisted_login("cancel", mid, 500)
+            raise HTTPException(status_code=500, detail="The assisted login could not be cancelled.") from None
+        _log_assisted_login("cancel", mid, 200)
         await rt.hub.broadcast("session_broker_update", {"action": "cancel", **res})
         return res
 
