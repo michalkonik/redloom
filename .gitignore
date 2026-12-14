@@ -36,6 +36,9 @@ config.yaml.bak.*
 
 # Local benchmark runtime state & pulled third-party challenge repos
 benchmarks/xbow/
+benchmarks/bountybench/
+benchmarks/cve-bench/
+benchmarks/cybench/
 benchmarks/keys/
 benchmarks/.runtime/
 

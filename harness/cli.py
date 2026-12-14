@@ -226,7 +226,7 @@ def main(argv: list[str] | None = None) -> int:
     p_scope.set_defaults(func=_cmd_verify_scope)
 
     p_bench = sub.add_parser("bench", help="Run ground-truth benchmark suites against loopback fixtures and score")
-    p_bench.add_argument("--suite", choices=["quick", "full"], default="quick")
+    p_bench.add_argument("--suite", choices=["quick", "full", "external", "reasoning"], default="quick")
     p_bench.add_argument("--dry-run", action="store_true", help="List planned targets without running the agent")
     p_bench.add_argument("--max-steps", type=int, default=None, help="Per-target orchestrator step cap")
     p_bench.add_argument("--max-hours", type=float, default=None, help="Per-target wall-clock cap (hours)")

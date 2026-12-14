@@ -48,7 +48,7 @@ def catalog():
 
 def test_catalog_loads_with_both_suites(catalog):
     assert catalog.schema_version == 1
-    assert set(catalog.suites) == {"quick", "full"}
+    assert {"quick", "full"} <= set(catalog.suites)
     quick_ids = {t.id for t in catalog.for_suite("quick")}
     assert quick_ids == {"juice-shop", "crapi"}
     full_ids = {t.id for t in catalog.for_suite("full")}
