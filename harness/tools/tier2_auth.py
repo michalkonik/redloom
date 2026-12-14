@@ -202,7 +202,10 @@ def _request_kwargs(ident: dict | None) -> dict:
 
 
 def _env_identity(prefix: str, override_token: str = "") -> dict | None:
-    token = os.environ.get(f"BH_AUTH_TOKEN_{prefix}", "").strip() or (override_token or "").strip()
+    # A freshly minted override (from refreshToken self-heal) WINS over a possibly-stale injected
+    # idToken env: the orchestrator freezes BH_AUTH_TOKEN_* for the whole mission, so after the ~1h
+    # JWT expiry only the refreshed value is actually valid.
+    token = (override_token or "").strip() or os.environ.get(f"BH_AUTH_TOKEN_{prefix}", "").strip()
     user = os.environ.get(f"BH_AUTH_USER_{prefix}", "").strip()
     pw = os.environ.get(f"BH_AUTH_PASS_{prefix}", "").strip()
     if token:
@@ -544,8 +547,6 @@ def mode_bootstrap(target: str, client, *, timeout_s: float, deadline: float, st
     minted_rt: dict[str, str] = {}
     if fb_key_env:
         for prefix in ("A", "B"):
-            if os.environ.get(f"BH_AUTH_TOKEN_{prefix}", "").strip():
-                continue
             rt = os.environ.get(f"BH_AUTH_REFRESH_TOKEN_{prefix}", "").strip() or str(
                 (state.get(f"identity_{prefix.lower()}") or {}).get("refresh_token", "") if isinstance(state, dict) else "")
             if not rt:
