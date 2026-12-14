@@ -447,3 +447,57 @@ def test_per_mission_program_key_explicit_and_no_op(tmp_path: Path) -> None:
     orch2 = _mk_orch(tmp_path)
     assert orch2.runner.config.http_program_key == "default"
     assert orch2.runner._compliance_env() == {}
+
+
+# --- 7. Orchestrator must prioritize the reward-qualifying layers (DECATHLON m-64654154) ---------
+# Root cause: reward-grid metadata stores the paid-for bug classes under ``qualifying_vulns``, but
+# build_bounty_context only read ``examples``/``description`` -> SQLi/XSS/IDOR/... never reached the
+# reward-alignment matcher -> the money layers got no priority lift and infra (network@coverage-seed
+# 95) starved them inside the bounded budget. Three coupled fixes, all asserted here.
+
+def _bp0003_like_meta() -> dict:
+    return {
+        "bounty_id": "bp-test",
+        "qualifying_findings": [
+            {"severity_or_category": "Critical", "reward_amount": "2500 EUR",
+             "qualifying_vulns": "Remote code execution (RCE), Code injections (SQLi, XXE), "
+                                 "Cross-Site Scripting (XSS), CSRF, Open redirect, Authentication "
+                                 "bypass, Business logic vulnerability, IDOR"},
+            {"severity_or_category": "Low", "reward_amount": "50 EUR",
+             "qualifying_vulns": "Open redirect, information disclosure"},
+        ],
+        "reward_table": [],
+    }
+
+
+def test_reward_grid_qualifying_vulns_reach_alignment_blob() -> None:
+    """Fix #1: bug classes living under qualifying_vulns must survive into the alignment blob."""
+    from harness.core.bounty_planner import build_bounty_context
+    ctx = build_bounty_context(bounty_meta=_bp0003_like_meta())
+    blob = " ".join(list(ctx.qualifying_findings or []) + [str(r) for r in (ctx.reward_table or [])]).lower()
+    for kw in ("sqli", "xss", "rce", "idor", "csrf", "open redirect", "business logic", "authentication"):
+        assert kw in blob, f"reward category {kw!r} dropped before the matcher"
+
+
+def test_reward_aligned_layers_outrank_infrastructure_on_url_targets() -> None:
+    """Fixes #2 + #3: aligned money layers carry a lift and beat pure infra on a web target."""
+    from harness.core.bounty_planner import AssessmentPlan, BountyPlanRefiner, build_bounty_context
+    ctx = build_bounty_context(bounty_meta=_bp0003_like_meta())
+    layers = BountyPlanRefiner(router=None)._build_draft_layers(
+        target_kind="url", initial_profile={}, bounty_ctx=ctx, existing_profile=None,
+        available_tools=set(), excluded_layers=set())
+    plan = AssessmentPlan(target="https://x.test/", target_kind="url", bounty_id="BP-TEST",
+                          prioritized_layers=layers)
+    ov = plan.layer_priority_overrides
+    # reward categories pulled the money layers INTO the plan and marked them aligned
+    aligned = {e["layer"] for e in layers if e.get("qualifying_alignment")}
+    assert {"auth_fuzz", "web_sqli", "web_xss"} <= aligned, sorted(aligned)
+    # aligned layers must carry a lift -> they strictly outrank demoted infra on a url target
+    for money in ("auth_fuzz", "web_sqli", "web_xss", "web_cve"):
+        assert money in ov, f"{money} missing from priority overrides"
+        assert ov[money] > ov["network"], f"{money}={ov[money]} still below network={ov['network']}"
+    # pure infra is pushed to the back for url targets; non-url targets are untouched
+    assert ov["network"] == 60.0
+    plan_ip = AssessmentPlan(target="10.0.0.0/24", target_kind="network", bounty_id="BP-TEST",
+                             prioritized_layers=layers)
+    assert "network" not in plan_ip.layer_priority_overrides

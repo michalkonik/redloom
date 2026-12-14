@@ -400,6 +400,19 @@ class MissionOrchestrator:
                 env_map[f"BH_AUTH_PASS_{suf}"] = pw
             if tok:
                 env_map[f"BH_AUTH_TOKEN_{suf}"] = tok
+            # Program-wide auth hints (same for both identities): a non-default login endpoint
+            # or a Firebase Identity Toolkit web API key. tier2_auth also mines JS for the
+            # key as a fallback, but an operator-supplied value is authoritative.
+            lu = str(acc.get("login_url") or "").strip()
+            fb = str(acc.get("firebase_key") or "").strip()
+            if lu:
+                env_map.setdefault("BH_AUTH_LOGIN_URL", lu)
+            if fb:
+                env_map.setdefault("BH_AUTH_FIREBASE_KEY", fb)
+        for _env_key, _attr in (("BH_AUTH_LOGIN_URL", "login_url"), ("BH_AUTH_FIREBASE_KEY", "firebase_key")):
+            _v = str(getattr(ctx, _attr, "") or "").strip()
+            if _v:
+                env_map.setdefault(_env_key, _v)
         if env_map:
             self.runner.set_extra_env_overrides(env_map)
 
