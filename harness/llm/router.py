@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -11,6 +12,15 @@ import httpx
 
 from harness.config import LLMConfig
 from harness.core.event_log import EventCategory, EventLogger
+
+# Mission context for the LLM decision ledger: router has no mission param on chat(),
+# so the orchestrator sets this once per mission run (asyncio tasks inherit the context).
+current_mission_id: ContextVar[str] = ContextVar("redloom_current_mission_id", default="")
+
+
+def set_mission_context(mission_id: str) -> None:
+    """Bind subsequent LLM decisions in this task/context to a mission id."""
+    current_mission_id.set(mission_id or "")
 
 
 VALID_ROLES: tuple[str, ...] = (
@@ -407,7 +417,7 @@ class LlamaSwapRouter:
         # Reasoning models (Qwen3/Gemma4) can exhaust small max_tokens inside reasoning_content
         # leaving content="" unless we disable thinking for strict JSON turns or give headroom.
         effective_max_tokens = max(max_tokens, 1024) if json_schema is not None else max_tokens
-        disable_thinking = json_schema is not None
+        disable_thinking = (json_schema is not None) or (role == "utility_compactor")
 
         data = await self._raw_chat(
             model=requested_model,
@@ -437,6 +447,7 @@ class LlamaSwapRouter:
                     EventCategory.LLM,
                     "LLM_REFUSAL_FALLBACK",
                     f"Model '{requested_model}' refused role '{role}'; falling back to uncensored '{fallback_model}'",
+                    mission_id=current_mission_id.get(),
                     component="llm_router",
                     details=refusal_info,
                     remediation_hint=f"Assign llm.roles.{role} directly to '{fallback_model}'.",
@@ -458,8 +469,9 @@ class LlamaSwapRouter:
         if json_schema is not None and parsed is None and reasoning:
             parsed = self.extract_json(reasoning)
 
-        # If thinking tokens consumed max_tokens (empty content + finish_reason == length), retry once with higher budget
-        if json_schema is not None and parsed is None and not content.strip() and finish_reason == "length":
+        # Truncated JSON (finish_reason == length): retry once with a higher budget. This covers
+        # both empty content (thinking tokens ate the budget) and content cut off mid-JSON.
+        if json_schema is not None and parsed is None and finish_reason == "length":
             data = await self._raw_chat(
                 model=used_model,
                 messages=messages,
@@ -469,14 +481,29 @@ class LlamaSwapRouter:
                 disable_thinking=True,
             )
             content, reasoning, finish_reason = self._extract_message_parts(data)
-            usage = data.get("usage") or {}
-            parsed = self.extract_json(content) or (self.extract_json(reasoning) if reasoning else None)
+            retry_usage = data.get("usage") or {}
+            usage = {
+                "prompt_tokens": int(usage.get("prompt_tokens", 0)) + int(retry_usage.get("prompt_tokens", 0)),
+                "completion_tokens": int(usage.get("completion_tokens", 0)) + int(retry_usage.get("completion_tokens", 0)),
+            }
+            parsed = self.extract_json(content)
+            if parsed is None and reasoning:
+                parsed = self.extract_json(reasoning)
+            if self._event_logger:
+                self._event_logger.info(
+                    EventCategory.LLM,
+                    "LLM_TRUNCATED_RETRY",
+                    f"Structured role '{role}' output truncated (finish_reason=length); retried with larger budget -> json={'parsed' if parsed is not None else 'unparsed'}",
+                    mission_id=current_mission_id.get(),
+                    component="llm_router",
+                )
 
         if json_schema is not None and parsed is None and self._event_logger:
             self._event_logger.warning(
                 EventCategory.LLM,
                 "LLM_MALFORMED_JSON",
                 f"Model '{used_model}' returned non-JSON output for structured role '{role}' (finish_reason={finish_reason}, reasoning_len={len(reasoning)})",
+                mission_id=current_mission_id.get(),
                 component="llm_router",
                 details={
                     "role": role,
@@ -546,6 +573,7 @@ class LlamaSwapRouter:
                 EventCategory.LLM,
                 "LLM_DECISION",
                 summary,
+                mission_id=current_mission_id.get(),
                 concise={
                     "role": role,
                     "requested_model": requested_model,

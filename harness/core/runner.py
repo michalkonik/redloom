@@ -16,6 +16,7 @@ from harness.adapters.registry import AdapterRegistry
 from harness.config import RunnerConfig
 from harness.core.event_log import EventCategory, EventLogger
 from harness.core.memory import MissionStore
+from harness.core.redaction import redact_cli_args, redact_secrets_in_text
 from harness.core.resource_guard import ResourceGuard
 from harness.core.verifiers import EvidenceStore
 from harness.llm.router import LlamaSwapRouter
@@ -38,6 +39,16 @@ def compute_command_hash(tool: str, target: str, args: list[str]) -> str:
         separators=(",", ":"),
     )
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()
+
+
+# 2026-12-14 live-run fix: a hard WAF checkpoint answers 403 to every probe; re-spawning a
+# browser every step just to be blocked again burns the loop. After this many consecutive
+# WAF/rate-limit verdicts for one tool+target, skip it fast for the cooldown window.
+WAF_COOLDOWN_AFTER_HITS = 3
+WAF_COOLDOWN_SECONDS = 300.0
+# Login/auth and replay flows must never be gated off by a cooldown: the harness has to keep
+# working across different apps even while one target has the operator blocked.
+COOLDOWN_EXEMPT_TOOLS = frozenset({"auth_fuzz", "http_replay", "poc_sandbox_exec", "session_vault"})
 
 
 class ToolRunner:
@@ -77,6 +88,9 @@ class ToolRunner:
         # command is a legitimate new experiment. reset_replay_allowance() re-arms it.
         self._replay_below_floor = replay_below_floor
         self._replayed_hashes: set[str] = set()
+        self._unavailable_tools: dict[str, str] = {}  # tool -> reason (missing binary); skips instead of re-crashing
+        self._waf_hits: dict[str, int] = {}  # tool|target -> consecutive WAF/rate-limit verdicts
+        self._waf_cooldown_until: dict[str, float] = {}  # tool|target -> monotonic deadline
         self._on_heartbeat = on_heartbeat
         self._extra_env_overrides: dict[str, str] = dict(extra_env_overrides or {})
 
@@ -286,10 +300,67 @@ class ToolRunner:
         """Run the inner 1..3 recovery loop.
 
         Returns (StructuredToolResult, command_hash, special_status)
-        where special_status is None, 'DUPLICATE_TRY', 'SCOPE_BLOCKED', or 'DEFERRED_RAM'.
+        where special_status is None, 'DUPLICATE_TRY', 'SCOPE_BLOCKED', 'TOOL_UNAVAILABLE', 'WAF_COOLDOWN', or 'DEFERRED_RAM'.
         """
         adapter = self.adapters.get(action.tool)
         current_args = list(action.args)
+        last_hash = compute_command_hash(action.tool, action.target, current_args)
+
+        # WAF cooldown: after repeated WAF/rate-limit verdicts on the same tool+target,
+        # short-circuit instead of spawning a fresh (often browser) process just to be 403'd again.
+        waf_key = f"{action.tool}|{action.target}"
+        cooldown_left = self._waf_cooldown_until.get(waf_key, 0.0) - time.monotonic() if action.tool not in COOLDOWN_EXEMPT_TOOLS else 0.0
+        if self._waf_cooldown_until.get(waf_key, 0.0) and cooldown_left <= 0:
+            # Cooldown expired: drop the gate and the per-target stealth pacing for this host.
+            self._waf_cooldown_until.pop(waf_key, None)
+            self._waf_hits[waf_key] = 0
+            self.scope_guard.clear_stealth_rate(action.target)
+        if cooldown_left > 0:
+            res = StructuredToolResult(
+                tool_name=action.tool,
+                target=action.target,
+                args=current_args,
+                exit_code=0,
+                duration_s=0.0,
+                error_kind="RATE_LIMITED",
+                summary_text=(
+                    f"Skipped: {action.tool} is in WAF/rate-limit cooldown on {action.target} "
+                    f"({int(cooldown_left)}s left); pivot to another layer or wait for the cooldown."
+                ),
+            )
+            res.signals["waf_cooldown_s"] = round(cooldown_left, 1)
+            if self.event_logger:
+                self.event_logger.info(
+                    EventCategory.TOOL,
+                    "TOOL_WAF_COOLDOWN_SKIP",
+                    f"{action.tool} skipped (WAF cooldown {int(cooldown_left)}s left on {action.target})",
+                    mission_id=mission_id,
+                    component=action.component,
+                )
+            return res, last_hash, "WAF_COOLDOWN"
+
+        known_missing = self._unavailable_tools.get(action.tool)
+        if known_missing is not None:
+            # Binary for this adapter was missing before; skip instead of re-crashing every step.
+            res = StructuredToolResult(
+                tool_name=action.tool,
+                target=action.target,
+                args=current_args,
+                exit_code=127,
+                duration_s=0.0,
+                raw_stderr=known_missing,
+                error_kind="TOOL_UNAVAILABLE",
+                summary_text=f"Skipped: {known_missing}",
+            )
+            if self.event_logger:
+                self.event_logger.info(
+                    EventCategory.TOOL,
+                    "TOOL_UNAVAILABLE_SKIP",
+                    f"{action.tool} skipped (unavailable: {known_missing})",
+                    mission_id=mission_id,
+                    component=action.component,
+                )
+            return res, last_hash, "TOOL_UNAVAILABLE"
         timeout_s = float(self.config.heavy_timeout_s if adapter.is_heavy else self.config.quick_timeout_s)
         repaired_once = False
         stealth_switched = False
@@ -297,7 +368,16 @@ class ToolRunner:
         last_hash = compute_command_hash(action.tool, action.target, current_args)
 
         for attempt in range(1, (1 if adapter.name in ("http_replay", "poc_sandbox_exec") else self.config.max_retries) + 1):
-            last_hash = compute_command_hash(action.tool, action.target, current_args)
+            try:
+                built_cmd, _built_env = adapter.build_command(
+                    action.target,
+                    current_args,
+                    tools_root=self.tools_root,
+                )
+                canonical_args = built_cmd[1:] if len(built_cmd) > 1 else current_args
+            except Exception:
+                canonical_args = current_args
+            last_hash = compute_command_hash(adapter.name, action.target, canonical_args)
 
             # 1. Hard scope-guard + non-destructive check BEFORE anything else
             try:
@@ -316,7 +396,7 @@ class ToolRunner:
                         f"Scope-guard blocked {action.tool} on {action.target}: {exc}",
                         mission_id=mission_id,
                         component=action.component,
-                        details={"args": current_args, "risk_level": action.risk_level.value},
+                        details={"args": redact_cli_args(current_args), "risk_level": action.risk_level.value},
                     )
                 res = StructuredToolResult(
                     tool_name=action.tool,
@@ -380,6 +460,7 @@ class ToolRunner:
 
             # 4. Execute tool with timeout
             t0 = time.monotonic()
+            safe_args = redact_cli_args(current_args)
             if self.event_logger:
                 self.event_logger.info(
                     EventCategory.TOOL,
@@ -387,12 +468,42 @@ class ToolRunner:
                     f"Step {step_num} attempt {attempt}: {action.tool} on {action.target}",
                     mission_id=mission_id,
                     component=action.component,
-                    details={"args": current_args, "timeout_s": timeout_s, "risk_level": action.risk_level.value},
+                    details={"args": safe_args, "timeout_s": timeout_s, "risk_level": action.risk_level.value},
                 )
             exit_code, stdout, stderr, timed_out = await self._exec_subprocess(
                 adapter, action.target, current_args, timeout_s
             )
             duration_s = max(0.01, time.monotonic() - t0)
+
+            # Missing binary (rc=127 from our FileNotFoundError path or a "command not found"
+            # wrapper): register the adapter as unavailable so later steps skip it fast.
+            if exit_code == 127 and not stdout and (
+                "Binary not found" in stderr or "command not found" in stderr.lower()
+            ):
+                self._unavailable_tools[action.tool] = f"binary missing: {stderr.strip()[:160]}"
+                if self.event_logger:
+                    self.event_logger.warning(
+                        EventCategory.TOOL,
+                        "TOOL_UNAVAILABLE",
+                        f"{action.tool} unavailable ({stderr.strip()[:160]}); skipping it for the rest of the run",
+                        mission_id=mission_id,
+                        component=action.component,
+                        remediation_hint=f"Install the required binary (e.g. via the tools installer) or remove {action.tool} from the adapter registry.",
+                    )
+                return (
+                    StructuredToolResult(
+                        tool_name=action.tool,
+                        target=action.target,
+                        args=current_args,
+                        exit_code=127,
+                        duration_s=duration_s,
+                        raw_stderr=stderr,
+                        error_kind="TOOL_UNAVAILABLE",
+                        summary_text=f"Tool unavailable: {stderr.strip()[:200]}",
+                    ),
+                    last_hash,
+                    "TOOL_UNAVAILABLE",
+                )
 
             parsed = adapter.parse_output(
                 target=action.target,
@@ -404,13 +515,35 @@ class ToolRunner:
                 timed_out=timed_out,
             )
 
-            # Offload raw output to disk + SHA256SUMS
+            # Offload raw output to disk + SHA256SUMS (with redacted CLI args in header)
             art_name = f"step{step_num:04d}_att{attempt}_{action.tool}.log"
-            raw_blob = f"# tool={action.tool} target={action.target} args={current_args} rc={exit_code}\n--- STDOUT ---\n{stdout}\n--- STDERR ---\n{stderr}\n"
+            raw_blob = f"# tool={action.tool} target={action.target} args={safe_args} rc={exit_code}\n--- STDOUT ---\n{stdout}\n--- STDERR ---\n{stderr}\n"
             art_path, art_sha = self.evidence_store.write_artifact(art_name, raw_blob)
             parsed.artifact_path = str(art_path)
             parsed.artifact_sha256 = art_sha
             last_result = parsed
+
+            if parsed.error_kind == "RATE_LIMITED":
+                hits = self._waf_hits.get(waf_key, 0) + 1
+                self._waf_hits[waf_key] = hits
+                if (
+                    action.tool not in COOLDOWN_EXEMPT_TOOLS
+                    and hits >= WAF_COOLDOWN_AFTER_HITS
+                    and self._waf_cooldown_until.get(waf_key, 0.0) <= time.monotonic()
+                ):
+                    self._waf_cooldown_until[waf_key] = time.monotonic() + WAF_COOLDOWN_SECONDS
+                    if self.event_logger:
+                        self.event_logger.warning(
+                            EventCategory.TOOL,
+                            "TOOL_WAF_COOLDOWN",
+                            f"{action.tool} blocked by WAF/rate-limit {hits}x since last clean result on {action.target}; cooling down {action.tool} for {int(WAF_COOLDOWN_SECONDS)}s",
+                            mission_id=mission_id,
+                            component=action.component,
+                            remediation_hint="Pivot to static JS bundle analysis (js_reverse) or import a browser session; repeated headless retries will keep hitting the checkpoint.",
+                        )
+            elif not parsed.error_kind:
+                self._waf_hits[waf_key] = 0
+                self.scope_guard.clear_stealth_rate(action.target)
 
             if self.event_logger:
                 el = self.event_logger
@@ -429,7 +562,7 @@ class ToolRunner:
                         "findings": len(parsed.candidate_findings),
                         "assets": len(parsed.discovered_assets),
                         "endpoints": len(parsed.discovered_endpoints),
-                        "summary": parsed.summary_text[:240],
+                        "summary": redact_secrets_in_text(parsed.summary_text)[:240],
                     },
                 )
                 el.debug(
@@ -439,7 +572,7 @@ class ToolRunner:
                     mission_id=mission_id,
                     component=action.component,
                     details={
-                        "args": current_args,
+                        "args": safe_args,
                         "stdout_tail": el.clip(stdout[-2000:]) if stdout else "",
                         "stderr_tail": el.clip(stderr[-2000:]) if stderr else "",
                         "signals": parsed.signals,
@@ -457,7 +590,7 @@ class ToolRunner:
                         self.event_logger.info(
                             EventCategory.TOOL,
                             "TOOL_SYNTAX_REPAIRED",
-                            f"Repaired {action.tool} flags: {current_args} -> {repaired}",
+                            f"Repaired {action.tool} flags: {redact_cli_args(current_args)} -> {redact_cli_args(repaired)}",
                             mission_id=mission_id,
                             component=action.component,
                         )
@@ -466,17 +599,20 @@ class ToolRunner:
 
             if parsed.error_kind == "RATE_LIMITED" and not stealth_switched and attempt < self.config.max_retries:
                 stealth_switched = True
-                self.scope_guard.rate_limiter.set_rate(self.config.stealth_rate_limit_rps)
-                current_args = adapter.to_stealth_args(current_args)
+                # Throttle ONLY this target; login/probe flows against other apps keep full speed.
+                self.scope_guard.apply_stealth_rate(action.target, self.config.stealth_rate_limit_rps)
+                stealth_args = adapter.to_stealth_args(current_args)
                 if self.event_logger:
                     self.event_logger.warning(
                         EventCategory.TOOL,
                         "TOOL_RATE_LIMITED",
-                        f"{action.tool} hit WAF/rate-limit on {action.target}; switching to stealth profile ({self.config.stealth_rate_limit_rps} rps)",
+                        f"{action.tool} hit WAF/rate-limit on {action.target}; stealth pacing {self.config.stealth_rate_limit_rps} rps for this target only",
                         mission_id=mission_id,
                         component=action.component,
                     )
-                continue
+                if stealth_args != current_args:
+                    current_args = stealth_args
+                    continue
 
             if parsed.error_kind == "TIMEOUT" and self.event_logger:
                 self.event_logger.warning(

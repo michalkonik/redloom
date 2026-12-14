@@ -766,6 +766,19 @@ def _report_status(target: str, a: argparse.Namespace, *, ingest: bool) -> int:
     }
     if state.get("failure_note"):
         signals["failure_note"] = state["failure_note"]
+    if status == "failed" or (state.get("exit_code") not in (None, 0)):
+        err_chunks: list[str] = []
+        for fname in ("strix.err", "strix.out"):
+            fpath = run_dir / fname
+            if fpath.is_file():
+                try:
+                    txt = fpath.read_text(encoding="utf-8", errors="replace").strip()
+                    if txt:
+                        err_chunks.append(txt[-600:])
+                except OSError:
+                    pass
+        if err_chunks:
+            signals["strix_error"] = "\n".join(err_chunks)[-700:]
     if ingest and (
         status in ("completed", "timeout", "stopped")
         or (status in ("failed", "running") and _has_artifacts(run_dir))

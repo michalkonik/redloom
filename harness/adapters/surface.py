@@ -159,8 +159,10 @@ class BuiltinProbeAdapter(ToolAdapter):
         skip_reason = str(signals.get("logic_abuse_skipped") or signals.get("reason") or "").strip().lower()
         auth_mode = str(signals.get("auth_mode") or "").strip().lower()
         if not err_kind and not candidates and not endpoints:
-            if skip_reason in ("no_identity", "no_session", "missing_identity", "auth_required") or (
-                auth_mode == "unavailable" and skip_reason in ("no_identity", "write_not_allowed", "")
+            if (
+                skip_reason in ("no_identity", "no_session", "missing_identity", "auth_required", "env_credentials_login_failed")
+                or "login_failed" in skip_reason
+                or auth_mode == "unavailable"
             ):
                 err_kind = "AUTH_REQUIRED"
             elif signals.get("waf_challenge_detected"):

@@ -7,6 +7,7 @@ from typing import Any
 
 from harness.core.event_log import EventCategory, EventLogger
 from harness.core.memory import MissionStore, PlaybookMemoryStore
+from harness.core.redaction import redact_cli_args, redact_secrets_in_text
 from harness.llm.router import LlamaSwapRouter
 from harness.models import (
     FindingTier,
@@ -62,6 +63,8 @@ class LearningRatchet:
         if result.error_kind == "AUTH_REQUIRED":
             return OutcomeClass.AUTH_REQUIRED
         if result.error_kind == "TOOL_CRASH":
+            return OutcomeClass.SYNTAX_OR_ENV_ERR
+        if result.error_kind == "TOOL_UNAVAILABLE":
             return OutcomeClass.SYNTAX_OR_ENV_ERR
         if new_signals_count > 0:
             return OutcomeClass.SIGNAL_GAIN
@@ -126,13 +129,14 @@ class LearningRatchet:
                     f"pivot to stealth, browser/session capture, or alternate endpoints instead of repeating raw HTTP probes."
                 )
             return f"DISCARD: {result.tool_name} triggered WAF/rate-limiting on {component}; use stealth/low-rate flags going forward."
+        safe_args = redact_cli_args(result.args)
         if outcome == OutcomeClass.TIMEOUT:
-            return f"DISCARD: {result.tool_name} with args {result.args} timed out after {result.duration_s:.1f}s on {component}; scope templates/ports more tightly."
+            return f"DISCARD: {result.tool_name} with args {safe_args} timed out after {result.duration_s:.1f}s on {component}; scope templates/ports more tightly."
         if outcome == OutcomeClass.AUTH_REQUIRED:
             return f"DISCARD: {component} requires authentication for {result.tool_name}; obtain credentials or test auth-bypass paths first."
         if outcome == OutcomeClass.SYNTAX_OR_ENV_ERR:
-            return f"DISCARD: {result.tool_name} failed (exit={result.exit_code}, {result.error_kind}) with args {result.args}; avoid these flags."
-        return f"DISCARD: {result.tool_name} yielded no new signal on {component} with args {result.args}; pivot to another vector."
+            return f"DISCARD: {result.tool_name} failed (exit={result.exit_code}, {result.error_kind}) with args {safe_args}; avoid these flags."
+        return f"DISCARD: {result.tool_name} yielded no new signal on {component} with args {safe_args}; pivot to another vector."
 
     async def distill_lesson(
         self,
@@ -158,16 +162,16 @@ class LearningRatchet:
                     {
                         "role": "user",
                         "content": (
-                            f"Component: {component}\nTool: {result.tool_name}\nArgs: {result.args}\n"
-                            f"Outcome: {outcome.value}\nDuration: {result.duration_s:.1f}s\nSummary: {result.summary_text}\n"
+                            f"Component: {component}\nTool: {result.tool_name}\nArgs: {redact_cli_args(result.args)}\n"
+                            f"Outcome: {outcome.value}\nDuration: {result.duration_s:.1f}s\nSummary: {redact_secrets_in_text(result.summary_text)}\n"
                             f"Verified findings: {[f.title for f in verified_findings]}"
                         ),
                     },
                 ],
                 temperature=0.1,
-                max_tokens=120,
+                max_tokens=256,
             )
-            text = resp.content.strip().replace("\n", " ")
+            text = redact_secrets_in_text(resp.content.strip().replace("\n", " "))
             if 15 <= len(text) <= 320 and not self.router.is_refusal(text):
                 return text
         except Exception:

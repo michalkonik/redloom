@@ -41,10 +41,10 @@ llm:
   # Operator-selectable per-component mapping (overridable live in the localhost UI)
   roles:
     orchestrator: "qwen3.8-flash-next-uncensored"
-    strix: "qwen3.8-flash-next-uncensored-2"
-    shannon: "qwen3.8-flash-next-uncensored-2"
-    stride_gpt: "qwen3.8-flash-next-uncensored-2"
-    vulnhuntr: "qwen3.8-flash-next-uncensored-2"
+    strix: "qwen3.8-flash-next-uncensored"
+    shannon: "qwen3.8-flash-next-uncensored"
+    stride_gpt: "qwen3.8-flash-next-uncensored"
+    vulnhuntr: "qwen3.8-flash-next-uncensored"
     utility_compactor: "qwen3.8-flash-next-uncensored"
   context_window_tokens: 65536
   max_context_ratio: 0.60

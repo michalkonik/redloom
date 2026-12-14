@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 import time
@@ -26,7 +27,7 @@ from urllib.parse import urljoin, urlparse
 
 import httpx
 
-USER_AGENT = "redloom-deep-profiler/1.0"
+USER_AGENT = os.environ.get("REDLOOM_USER_AGENT") or "redloom-deep-profiler/1.0"
 OSV_BATCH_URL = "https://api.osv.dev/v1/querybatch"
 OSV_VULN_URL = "https://api.osv.dev/v1/vulns/{vuln_id}"
 

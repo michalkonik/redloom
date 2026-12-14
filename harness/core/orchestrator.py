@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import time
@@ -30,11 +31,12 @@ from harness.core.memory import ContextCompiler, MissionStore, PlaybookMemorySto
 from harness.core.planner import HypothesisPlanner, detect_command_type
 from harness.core.profile_library import ProfileLibrary
 from harness.core.profiler import TargetProfiler
+from harness.core.redaction import redact_cli_args, redact_secrets_in_text
 from harness.core.reflector import MissionReflector
 from harness.core.resource_guard import MemorySnapshot, ResourceGuard
 from harness.core.runner import ToolExecutorFn, ToolRunner
 from harness.core.verifiers import DeterministicVerifier, EvidenceStore
-from harness.llm.router import LlamaSwapRouter
+from harness.llm.router import LlamaSwapRouter, set_mission_context
 from harness.models import (
     Allowlist,
     ApprovalStatus,
@@ -598,6 +600,7 @@ class MissionOrchestrator:
 
     async def run(self, *, max_steps: int | None = None) -> dict[str, Any]:
         """Run the outer OODA campaign loop until completion, budget exhaustion, or stop."""
+        set_mission_context(self.mission_id)  # bind LLM decision ledger entries to this mission
         self.started_monotonic = time.monotonic()
         self.status = MissionStatus.RUNNING
         self.store.update_mission(self.mission_id, status=self.status.value)
@@ -928,6 +931,7 @@ class MissionOrchestrator:
 
     def _record_ledger(self, *, hypothesis: dict[str, Any], action_tool: str, action_args: list[str], result: Any, eval_rep: Any) -> None:
         """Append one Karpathy-style results.tsv row per counted iteration."""
+        safe_variation = " ".join(redact_cli_args(action_args))[:60]
         self.ledger.append(
             iteration=self.iterations_counted,
             wave=self.current_wave,
@@ -935,12 +939,12 @@ class MissionOrchestrator:
             layer=str(hypothesis.get("layer") or ""),
             component=str(hypothesis.get("component") or ""),
             tool=action_tool,
-            variation=" ".join(action_args)[:60],
+            variation=safe_variation,
             outcome=eval_rep.outcome_class.value,
             info_gain=eval_rep.info_gain_score,
             decision=eval_rep.ratchet_decision.value,
             duration_s=float(getattr(result, "duration_s", 0.0) or 0.0),
-            lesson=eval_rep.lesson_learned or "",
+            lesson=redact_secrets_in_text(eval_rep.lesson_learned or ""),
         )
 
     def _absorb_iteration(
@@ -1387,12 +1391,13 @@ class MissionOrchestrator:
 
             if special == "DUPLICATE_TRY":
                 attempts = int(hyp["attempts"]) + 1
+                self.global_zero_signal_streak += 1
                 self.store.update_hypothesis(hid, attempts=attempts, status="EXHAUSTED" if attempts >= int(hyp["max_attempts"]) else "PENDING")
                 self.store.add_lesson(
                     self.mission_id,
                     scope_key=action.component,
                     lesson_text=(
-                        f"Avoid repeating '{action.tool}' with args {action.args[:6]} on '{action.target}' "
+                        f"Avoid repeating '{action.tool}' with args {redact_cli_args(action.args)[:6]} on '{action.target}' "
                         f"({result.summary_text}); pivot to a different tool, endpoint, or technique."
                     ),
                 )
@@ -1430,6 +1435,17 @@ class MissionOrchestrator:
             if special == "DEFERRED_RAM":
                 self.store.update_hypothesis(hid, status="PENDING")
                 await asyncio.sleep(0.05)
+                continue
+
+            if special in ("TOOL_UNAVAILABLE", "WAF_COOLDOWN"):
+                # Synthetic fast-skip: no process was spawned. Charge the hypothesis attempt
+                # (drives it toward EXHAUSTED so the planner moves on) but do NOT count a
+                # campaign iteration or register coverage for a skip that never touched the wire.
+                skip_attempts = int(hyp["attempts"]) + 1
+                self.store.update_hypothesis(
+                    hid, attempts=skip_attempts,
+                    status="EXHAUSTED" if skip_attempts >= int(hyp["max_attempts"]) else "PENDING",
+                )
                 continue
 
             # 6. DETERMINISTIC VERIFY + EVALUATE, LOG & LEARN (The Ratchet)

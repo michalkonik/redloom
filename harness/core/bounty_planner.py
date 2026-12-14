@@ -333,7 +333,14 @@ def build_bounty_context(
             if asset and asset not in ctx.out_of_scope_targets:
                 ctx.out_of_scope_targets.append(asset)
         for q in bounty_meta.get("qualifying_findings") or []:
-            s = str(q).strip()
+            if isinstance(q, dict):
+                sev = str(q.get("severity_or_category") or q.get("severity") or q.get("title") or "").strip()
+                rew = str(q.get("reward_amount") or q.get("reward") or "").strip()
+                ex = str(q.get("examples") or q.get("description") or "").strip()
+                parts = [p for p in (sev, rew, ex) if p]
+                s = " — ".join(parts) if parts else ""
+            else:
+                s = str(q).strip()
             if s and s not in ctx.qualifying_findings:
                 ctx.qualifying_findings.append(s)
         for nq in bounty_meta.get("non_qualifying") or []:
@@ -825,7 +832,7 @@ class BountyPlanRefiner:
             improvements.append("Staged `deep_exploit` after fast recon/auth/CVE layers so sub-harnesses receive concrete leads.")
 
         # Mutation 4: WAF-aware ordering
-        waf = str(initial_profile.get("waf") or "").strip()
+        waf = str(initial_profile.get("waf") or initial_profile.get("waf_vendor") or "").strip()
         if waf and round_num == 2:
             critique.append(f"Target is protected by WAF ({waf}); noisy brute-force scans risk blocking or rate-limit penalties.")
             improvements.append(f"Prioritized low-noise logic/auth probes (`auth_fuzz`, `surface_exposure`, `side_door`) ahead of high-volume fuzzers due to {waf}.")
@@ -1157,7 +1164,7 @@ class BountyPlanRefiner:
                 "had_existing_profile": existing_profile is not None,
                 "phase0_tech_stack": list(initial_profile.get("tech_stack") or [])[:12],
                 "phase0_open_ports": list(initial_profile.get("open_ports") or [])[:12],
-                "phase0_waf": str(initial_profile.get("waf") or ""),
+                "phase0_waf": str(initial_profile.get("waf") or initial_profile.get("waf_vendor") or ""),
             },
             prioritized_layers=best_layers,
             selected_tools=selected_tools,

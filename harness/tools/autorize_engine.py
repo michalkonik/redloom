@@ -75,7 +75,7 @@ from harness.tools.tier2_auth import (
     _origin,
 )
 
-USER_AGENT = "redloom-autorize-engine/0.1"
+USER_AGENT = os.environ.get("REDLOOM_USER_AGENT") or "redloom-autorize-engine/0.1"
 MAX_BODY_EXCERPT = 8192
 DEFAULT_RPS = 2.0
 DEFAULT_BUDGET_S = 120.0

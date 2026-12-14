@@ -7,6 +7,7 @@ import os
 import sys
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from harness.adapters.base import ToolAdapter
 from harness.models import RiskLevel, StructuredToolResult
@@ -65,6 +66,8 @@ class BrowserCrawlerAdapter(ToolAdapter):
     ) -> tuple[list[str], dict[str, str]]:
         mode = "crawl"
         ai_prompt = ""
+        crawl_target = target
+        base_host = (urlparse(target).hostname or "").lower() if "://" in target else ""
         clean: list[str] = []
         i = 0
         while i < len(args):
@@ -83,7 +86,14 @@ class BrowserCrawlerAdapter(ToolAdapter):
                 i += 2
                 continue
             if low in ("--url", "--target", "-u"):
-                i += 2 if (i + 1 < len(args) and not str(args[i + 1]).startswith("-")) else 1
+                if i + 1 < len(args) and not str(args[i + 1]).startswith("-"):
+                    cand_url = str(args[i + 1]).strip()
+                    cand_host = (urlparse(cand_url).hostname or "").lower() if "://" in cand_url else ""
+                    if cand_url.startswith(("http://", "https://")) and (not base_host or cand_host == base_host):
+                        crawl_target = cand_url
+                    i += 2
+                else:
+                    i += 1
                 continue
             if low in self.ALLOWED_BOOL_FLAGS:
                 if low not in clean:
@@ -112,12 +122,12 @@ class BrowserCrawlerAdapter(ToolAdapter):
             lba_dir = resolve_local_browser_agent_dir()
             if lba_dir is not None:
                 lba_py = lba_dir / ".venv" / "bin" / "python"
-                task_text = ai_prompt or f"Explore {target} safely, map navigation routes and visible forms, and report discovered flows."
-                cmd = [str(lba_py), "-m", "browser_agent", "run", "--url", target, "--human", "auto", task_text]
+                task_text = ai_prompt or f"Explore {crawl_target} safely, map navigation routes and visible forms, and report discovered flows."
+                cmd = [str(lba_py), "-m", "browser_agent", "run", "--url", crawl_target, "--human", "auto", task_text]
                 env["PYTHONPATH"] = str(lba_dir) + (f":{env['PYTHONPATH']}" if env.get("PYTHONPATH") else "")
                 return cmd, env
 
-        cmd = [sys.executable, "-m", "harness.tools.browser_crawler", "crawl", target, *clean]
+        cmd = [sys.executable, "-m", "harness.tools.browser_crawler", "crawl", crawl_target, *clean]
         return cmd, env
 
     def parse_output(
@@ -181,6 +191,11 @@ class BrowserCrawlerAdapter(ToolAdapter):
             "website owner? click here to fix",
             "checking your browser",
             "attention required! | cloudflare",
+            "datadome",
+            "captcha-delivery.com",
+            "wdctx",
+            "no-js-code",
+            "you have been blocked",  # Allegro anti-bot block page
         )
         blob = json.dumps({"scripts": scripts, "xhrs": xhrs, "a11y": a11y}, default=str).lower()
         waf_challenge = any(m in blob for m in waf_markers) or any(
@@ -238,6 +253,7 @@ class BrowserCrawlerAdapter(ToolAdapter):
                 "skipped_destructive": skipped[:50],
                 "api_graph": api_graph,
                 "errors": parsed.get("errors") or [],
+                "waf_challenge": waf_challenge,
                 "waf_challenge_detected": waf_challenge,
                 "operator_action_needed": "import_browser_session" if waf_challenge else "",
             },

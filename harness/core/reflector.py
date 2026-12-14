@@ -24,7 +24,36 @@ from pathlib import Path
 from typing import Any
 
 from harness.core.memory import MissionStore
+from harness.core.redaction import redact_secrets_in_text
 from harness.llm.router import LlamaSwapRouter
+
+_MANUAL_ONLY_HYP_RE = re.compile(
+    r"\bmanual\s+(?:session\s+import|login|credential\s+verification|browser\s+login|operator\s+action)\b"
+    r"|\bvia\s+operator\b",
+    re.IGNORECASE,
+)
+
+
+def _title_tokens(title: str) -> set[str]:
+    return {t for t in re.findall(r"[a-z0-9]{3,}", title.lower()) if t not in {"the", "and", "for", "with", "via", "from"}}
+
+
+def _is_near_duplicate_title(candidate: str, existing_titles: set[str]) -> bool:
+    cand_low = candidate.strip().lower()
+    if not cand_low or cand_low in existing_titles:
+        return True
+    cand_toks = _title_tokens(cand_low)
+    if not cand_toks:
+        return False
+    for ex in existing_titles:
+        ex_toks = _title_tokens(ex)
+        if not ex_toks:
+            continue
+        inter = len(cand_toks & ex_toks)
+        union = len(cand_toks | ex_toks)
+        if union > 0 and (inter / union) >= 0.55:
+            return True
+    return False
 
 
 REFLECTION_SCHEMA: dict[str, Any] = {
@@ -137,6 +166,7 @@ class MissionReflector:
         self.window_tries = max(4, int(window_tries))
         self._asked_operator_keys: set[str] = set()
         self._last_reflection_step: int = 0
+        self._consecutive_unproductive: int = 0
 
     def should_reflect(
         self,
@@ -152,13 +182,20 @@ class MissionReflector:
         if len(tries) < 3:
             return False, ""
 
-        # Periodic reflection every N steps
-        if interval_tries > 0 and (step_num - self._last_reflection_step) >= interval_tries:
-            return True, f"periodic audit (every {interval_tries} steps)"
+        # Back off reflection frequency when consecutive audits find the same unrecoverable stall
+        backoff = min(4, 1 + self._consecutive_unproductive)
+        effective_interval = interval_tries * backoff if interval_tries > 0 else 0
+        min_anomaly_gap = 3 * backoff
 
-        # Anomaly-driven early reflection (at least 3 steps since last reflection)
-        if (step_num - self._last_reflection_step) >= 3:
-            recent = tries[-4:]
+        # Periodic reflection every N steps (scaled by backoff)
+        if effective_interval > 0 and (step_num - self._last_reflection_step) >= effective_interval:
+            return True, f"periodic audit (every {effective_interval} steps)"
+
+        # Anomaly-driven early reflection (only inspect tries AFTER the last reflection so
+        # a single discard streak cannot re-trigger every 3 steps on stale history).
+        if (step_num - self._last_reflection_step) >= min_anomaly_gap:
+            since_last = [t for t in tries if int(t.get("step_num") or 0) > self._last_reflection_step]
+            recent = since_last[-4:]
             outcomes = [str(t.get("outcome_class") or "") for t in recent]
             decisions = [str(t.get("ratchet_decision") or "") for t in recent]
             exit_codes = [int(t.get("exit_code") or 0) for t in recent]
@@ -257,8 +294,18 @@ class MissionReflector:
             r
             for r in recent
             if r.get("outcome") == "WAF_OR_RATE_LIMITED"
-            or "security checkpoint" in str(r.get("log_excerpt") or "").lower()
-            or "request-challenge" in str(r.get("log_excerpt") or "").lower()
+            or any(
+                m in str(r.get("log_excerpt") or "").lower()
+                for m in (
+                    "security checkpoint",
+                    "request-challenge",
+                    "datadome",
+                    "wdctx=",
+                    "captcha-delivery.com",
+                    "http/2 429",
+                    "http/1.1 429",
+                )
+            )
         ]
         syntax_crashes = [r for r in recent if int(r.get("rc") or 0) == 2]
 
@@ -356,10 +403,12 @@ class MissionReflector:
                                 "Cloudflare Turnstile), missing auth sessions (`no_identity`), tools crashing with bad flags (`rc=2`), "
                                 "irrelevant scans (e.g. router/IoT/PHP checks on a Next.js app), or fake third-party SDK URLs.\n"
                                 "3. Recommend concrete course corrections: tools to pause, unproductive hypothesis IDs to drop, "
-                                "up to 3 smarter new hypotheses (e.g. `web_spa` for `js_reverse`, `auth_fuzz`, `web_api`), "
+                                "up to 3 smarter new hypotheses (e.g. `web_spa` for `js_reverse`, `auth_fuzz`, `web_api`) that can be executed "
+                                "by automated tools (NEVER queue manual-operator-only tasks like 'Manual Session Import' as hypotheses), "
                                 "and concise strategic lessons.\n"
                                 "4. Set `operator_question` ONLY if human intervention is genuinely needed right now "
-                                "(e.g. anti-bot challenge blocking headless login so the operator should import a session via Sessions UI).\n"
+                                "(e.g. anti-bot challenge blocking headless login so the operator should import a session via Sessions UI). "
+                                "Never echo plaintext passwords or secrets in `operator_question`.\n"
                                 "Output ONLY valid JSON matching the schema."
                             ),
                         },
@@ -402,8 +451,8 @@ class MissionReflector:
             step_num=step_num,
             trigger_reason=trigger_reason,
             is_productive=bool(plan.get("is_productive", True)),
-            assessment=str(plan.get("assessment") or "").strip()[:800],
-            issues_detected=[str(x).strip()[:240] for x in (plan.get("issues_detected") or []) if str(x).strip()][:8],
+            assessment=redact_secrets_in_text(str(plan.get("assessment") or "").strip())[:800],
+            issues_detected=[redact_secrets_in_text(str(x).strip())[:240] for x in (plan.get("issues_detected") or []) if str(x).strip()][:8],
             used_llm=used_llm,
         )
 
@@ -436,20 +485,30 @@ class MissionReflector:
                 self.store.update_hypothesis(hid, status="DISCARDED")
                 report.hypotheses_dropped.append(hid)
 
-        # 3. Queue smarter new hypotheses (bounded to 3)
+        # 3. Queue smarter new hypotheses (bounded to 3; skip dead layers, near-duplicates, and manual-only actions)
         existing_titles = {str(h.get("title") or "").strip().lower() for h in self.store.list_hypotheses(mission_id)}
+        dead_layers = {
+            str(c.get("pattern") or "").strip().lower()
+            for c in self.store.list_constraints(mission_id)
+            if str(c.get("constraint_type") or "") == "DEAD_VECTOR"
+        }
         for nh in (plan.get("new_hypotheses") or [])[:3]:
             if not isinstance(nh, dict):
                 continue
-            title = str(nh.get("title") or "").strip()[:160]
+            title = redact_secrets_in_text(str(nh.get("title") or "").strip())[:160]
             layer = str(nh.get("layer") or "web_recon").strip()
             component = str(nh.get("component") or f"reflector-{layer}").strip()[:64]
-            rationale = str(nh.get("rationale") or "Queued by self-reflection log audit.").strip()[:400]
+            rationale = redact_secrets_in_text(str(nh.get("rationale") or "Queued by self-reflection log audit.").strip())[:400]
             try:
                 priority = min(120.0, max(50.0, float(nh.get("priority") or 105.0)))
             except (TypeError, ValueError):
                 priority = 105.0
-            if not title or title.lower() in existing_titles:
+            if (
+                not title
+                or layer.lower() in dead_layers
+                or _MANUAL_ONLY_HYP_RE.search(title)
+                or _is_near_duplicate_title(title, existing_titles)
+            ):
                 continue
             existing_titles.add(title.lower())
             new_id = self.store.add_hypothesis(
@@ -465,17 +524,22 @@ class MissionReflector:
 
         # 4. Record strategic lessons
         for lesson in (plan.get("strategic_lessons") or [])[:5]:
-            txt = str(lesson).strip()[:300]
+            txt = redact_secrets_in_text(str(lesson).strip())[:300]
             if txt:
                 self.store.add_lesson(mission_id, scope_key="*", lesson_text=f"[Reflection] {txt}")
                 report.lessons_added.append(txt)
 
         # 5. Deduplicated operator question when human action is genuinely required
-        op_q = str(plan.get("operator_question") or "").strip()[:500]
+        op_q = redact_secrets_in_text(str(plan.get("operator_question") or "").strip())[:500]
         if op_q:
             key = re.sub(r"\W+", "", op_q.lower())[:60]
             if key not in self._asked_operator_keys:
                 self._asked_operator_keys.add(key)
                 report.operator_question = op_q
+
+        if report.is_productive:
+            self._consecutive_unproductive = 0
+        else:
+            self._consecutive_unproductive += 1
 
         return report

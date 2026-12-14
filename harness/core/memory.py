@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from harness.config import REPO_ROOT
+from harness.core.redaction import redact_cli_args, redact_secrets_in_text
 from harness.models import utc_now_iso
 
 
@@ -495,6 +496,8 @@ class MissionStore:
         summary: dict[str, Any],
     ) -> int:
         now = utc_now_iso()
+        safe_args = redact_cli_args(args)
+        safe_lesson = redact_secrets_in_text(lesson_learned)
         with self._connect() as conn:
             cur = conn.execute(
                 """
@@ -512,13 +515,13 @@ class MissionStore:
                     component,
                     tool_name,
                     command_hash,
-                    json.dumps(args),
+                    json.dumps(safe_args),
                     round(duration_s, 3),
                     exit_code,
                     outcome_class,
                     round(info_gain_score, 4),
                     ratchet_decision,
-                    lesson_learned,
+                    safe_lesson,
                     artifact_path,
                     json.dumps(summary),
                     now,
@@ -534,13 +537,13 @@ class MissionStore:
             "component": component,
             "tool_name": tool_name,
             "command_hash": command_hash,
-            "args": args,
+            "args": safe_args,
             "duration_s": round(duration_s, 3),
             "exit_code": exit_code,
             "outcome_class": outcome_class,
             "info_gain_score": round(info_gain_score, 4),
             "ratchet_decision": ratchet_decision,
-            "lesson_learned": lesson_learned,
+            "lesson_learned": safe_lesson,
             "artifact_path": artifact_path,
             "created_at": now,
         }

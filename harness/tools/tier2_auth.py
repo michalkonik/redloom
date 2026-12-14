@@ -48,7 +48,7 @@ from harness.tools.tier1_surface import (
 
 import httpx
 
-USER_AGENT = "redloom-tier2-auth/0.1"
+USER_AGENT = os.environ.get("REDLOOM_USER_AGENT") or "redloom-tier2-auth/0.1"
 
 # ---------------------------------------------------------------- vocabulary
 

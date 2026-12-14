@@ -23,7 +23,7 @@ from pathlib import Path
 
 from harness.adapters.surface import BuiltinProbeAdapter
 from harness.core.host_doctor import probe_executable
-from harness.models import RiskLevel
+from harness.models import RiskLevel, StructuredToolResult
 from harness.tools.strixctl import (
     DEFAULT_LLM_API_BASE,
     DEFAULT_LLM_API_KEY,
@@ -189,3 +189,31 @@ class StrixCtlAdapter(BuiltinProbeAdapter):
                 env["BH_STRIX_BIN"] = str(resolved)
 
         return cmd, env
+
+    def parse_output(
+        self,
+        *,
+        target: str,
+        args: list[str],
+        exit_code: int,
+        duration_s: float,
+        stdout: str,
+        stderr: str,
+        timed_out: bool = False,
+    ) -> StructuredToolResult:
+        res = super().parse_output(
+            target=target,
+            args=args,
+            exit_code=exit_code,
+            duration_s=duration_s,
+            stdout=stdout,
+            stderr=stderr,
+            timed_out=timed_out,
+        )
+        sigs = res.signals if isinstance(res.signals, dict) else {}
+        if sigs.get("strix_status") == "failed" and not res.candidate_findings:
+            res.error_kind = "TOOL_CRASH"
+            err_msg = str(sigs.get("strix_error") or sigs.get("failure_note") or "").strip().replace("\n", " ")[:240]
+            if err_msg:
+                res.summary_text = f"strixctl run {sigs.get('run_id', '')} failed (exit={sigs.get('exit_code')}): {err_msg}"
+        return res
