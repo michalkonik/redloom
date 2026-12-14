@@ -205,6 +205,8 @@ class TargetProfiler:
                 if ep and ep not in endpoints:
                     endpoints.append(str(ep))
             sigs = result.signals if isinstance(result.signals, dict) else {}
+            if sigs.get("waf") and str(sigs["waf"]).strip() and str(sigs["waf"]).strip() not in tech_stack:
+                tech_stack.append(str(sigs["waf"]).strip())
             for pkg in sigs.get("packages") or []:
                 if isinstance(pkg, dict) and pkg not in packages:
                     packages.append(pkg)

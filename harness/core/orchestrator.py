@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import os
 import re
 import time
@@ -30,6 +31,7 @@ from harness.core.memory import ContextCompiler, MissionStore, PlaybookMemorySto
 from harness.core.planner import HypothesisPlanner, detect_command_type
 from harness.core.profile_library import ProfileLibrary
 from harness.core.profiler import TargetProfiler
+from harness.core.redaction import redact_cli_args, redact_secrets_in_text
 from harness.core.reflector import MissionReflector
 from harness.core.resource_guard import MemorySnapshot, ResourceGuard
 from harness.core.runner import ToolExecutorFn, ToolRunner
@@ -928,6 +930,7 @@ class MissionOrchestrator:
 
     def _record_ledger(self, *, hypothesis: dict[str, Any], action_tool: str, action_args: list[str], result: Any, eval_rep: Any) -> None:
         """Append one Karpathy-style results.tsv row per counted iteration."""
+        safe_variation = " ".join(redact_cli_args(action_args))[:60]
         self.ledger.append(
             iteration=self.iterations_counted,
             wave=self.current_wave,
@@ -935,12 +938,12 @@ class MissionOrchestrator:
             layer=str(hypothesis.get("layer") or ""),
             component=str(hypothesis.get("component") or ""),
             tool=action_tool,
-            variation=" ".join(action_args)[:60],
+            variation=safe_variation,
             outcome=eval_rep.outcome_class.value,
             info_gain=eval_rep.info_gain_score,
             decision=eval_rep.ratchet_decision.value,
             duration_s=float(getattr(result, "duration_s", 0.0) or 0.0),
-            lesson=eval_rep.lesson_learned or "",
+            lesson=redact_secrets_in_text(eval_rep.lesson_learned or ""),
         )
 
     def _absorb_iteration(

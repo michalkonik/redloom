@@ -16,6 +16,7 @@ from harness.adapters.registry import AdapterRegistry
 from harness.config import RunnerConfig
 from harness.core.event_log import EventCategory, EventLogger
 from harness.core.memory import MissionStore
+from harness.core.redaction import redact_cli_args, redact_secrets_in_text
 from harness.core.resource_guard import ResourceGuard
 from harness.core.verifiers import EvidenceStore
 from harness.llm.router import LlamaSwapRouter
@@ -380,6 +381,7 @@ class ToolRunner:
 
             # 4. Execute tool with timeout
             t0 = time.monotonic()
+            safe_args = redact_cli_args(current_args)
             if self.event_logger:
                 self.event_logger.info(
                     EventCategory.TOOL,
@@ -387,7 +389,7 @@ class ToolRunner:
                     f"Step {step_num} attempt {attempt}: {action.tool} on {action.target}",
                     mission_id=mission_id,
                     component=action.component,
-                    details={"args": current_args, "timeout_s": timeout_s, "risk_level": action.risk_level.value},
+                    details={"args": safe_args, "timeout_s": timeout_s, "risk_level": action.risk_level.value},
                 )
             exit_code, stdout, stderr, timed_out = await self._exec_subprocess(
                 adapter, action.target, current_args, timeout_s
@@ -404,9 +406,9 @@ class ToolRunner:
                 timed_out=timed_out,
             )
 
-            # Offload raw output to disk + SHA256SUMS
+            # Offload raw output to disk + SHA256SUMS (with redacted CLI args in header)
             art_name = f"step{step_num:04d}_att{attempt}_{action.tool}.log"
-            raw_blob = f"# tool={action.tool} target={action.target} args={current_args} rc={exit_code}\n--- STDOUT ---\n{stdout}\n--- STDERR ---\n{stderr}\n"
+            raw_blob = f"# tool={action.tool} target={action.target} args={safe_args} rc={exit_code}\n--- STDOUT ---\n{stdout}\n--- STDERR ---\n{stderr}\n"
             art_path, art_sha = self.evidence_store.write_artifact(art_name, raw_blob)
             parsed.artifact_path = str(art_path)
             parsed.artifact_sha256 = art_sha
@@ -429,7 +431,7 @@ class ToolRunner:
                         "findings": len(parsed.candidate_findings),
                         "assets": len(parsed.discovered_assets),
                         "endpoints": len(parsed.discovered_endpoints),
-                        "summary": parsed.summary_text[:240],
+                        "summary": redact_secrets_in_text(parsed.summary_text)[:240],
                     },
                 )
                 el.debug(
@@ -439,7 +441,7 @@ class ToolRunner:
                     mission_id=mission_id,
                     component=action.component,
                     details={
-                        "args": current_args,
+                        "args": safe_args,
                         "stdout_tail": el.clip(stdout[-2000:]) if stdout else "",
                         "stderr_tail": el.clip(stderr[-2000:]) if stderr else "",
                         "signals": parsed.signals,
@@ -457,7 +459,7 @@ class ToolRunner:
                         self.event_logger.info(
                             EventCategory.TOOL,
                             "TOOL_SYNTAX_REPAIRED",
-                            f"Repaired {action.tool} flags: {current_args} -> {repaired}",
+                            f"Repaired {action.tool} flags: {redact_cli_args(current_args)} -> {redact_cli_args(repaired)}",
                             mission_id=mission_id,
                             component=action.component,
                         )
@@ -467,7 +469,7 @@ class ToolRunner:
             if parsed.error_kind == "RATE_LIMITED" and not stealth_switched and attempt < self.config.max_retries:
                 stealth_switched = True
                 self.scope_guard.rate_limiter.set_rate(self.config.stealth_rate_limit_rps)
-                current_args = adapter.to_stealth_args(current_args)
+                stealth_args = adapter.to_stealth_args(current_args)
                 if self.event_logger:
                     self.event_logger.warning(
                         EventCategory.TOOL,
@@ -476,7 +478,9 @@ class ToolRunner:
                         mission_id=mission_id,
                         component=action.component,
                     )
-                continue
+                if stealth_args != current_args:
+                    current_args = stealth_args
+                    continue
 
             if parsed.error_kind == "TIMEOUT" and self.event_logger:
                 self.event_logger.warning(

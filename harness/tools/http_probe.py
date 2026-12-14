@@ -31,6 +31,7 @@ def run_probe(
     data: str | None = None,
     path: str = "",
     extra_endpoints: list[str] | None = None,
+    stealth: bool = False,
 ) -> dict:
     if path:
         parsed_u = urlparse(url)
@@ -45,7 +46,17 @@ def run_probe(
     req_method = (method or "GET").strip().upper()
     if req_method not in ("GET", "HEAD", "OPTIONS", "POST"):
         req_method = "GET"
-    req_headers: dict[str, str] = {"User-Agent": "redloom-probe/0.1"}
+    if stealth:
+        req_headers: dict[str, str] = {
+            "User-Agent": (
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+                "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+            ),
+            "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language": "en-US,en;q=0.9",
+        }
+    else:
+        req_headers = {"User-Agent": "redloom-probe/0.1"}
     for raw_hdr in headers or []:
         if ":" in raw_hdr:
             k, v = raw_hdr.split(":", 1)
@@ -94,12 +105,12 @@ def run_probe(
         # Check robots.txt for additional declared paths (passive recon)
         if mode == "recon" and req_method == "GET":
             try:
-                rob = client.get(urljoin(f"{parsed_base.scheme}://{parsed_base.netloc}", "/robots.txt"))
+                rob = client.get(urljoin(f"{parsed_base.scheme}://{parsed_base.netloc}", "/robots.txt"), headers=req_headers)
                 if rob.status_code == 200 and "disallow" in rob.text.lower():
                     for line in rob.text.splitlines():
                         if line.lower().startswith("disallow:"):
-                            rpath = line.split(":", 1)[1].strip()
-                            if rpath.startswith("/") and len(rpath) > 1:
+                            rpath = line.split(":", 1)[1].split("#", 1)[0].strip().rstrip("$")
+                            if rpath.startswith("/") and len(rpath) > 1 and "*" not in rpath:
                                 endpoints.add(urljoin(f"{parsed_base.scheme}://{parsed_base.netloc}", rpath))
             except Exception:
                 pass
@@ -226,6 +237,7 @@ def main(argv: list[str] | None = None) -> int:
             data=args.data,
             path=args.path,
             extra_endpoints=extra_eps or None,
+            stealth=bool(args.stealth),
         )
         print(json.dumps(result))
         return 0

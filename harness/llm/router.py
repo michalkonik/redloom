@@ -407,7 +407,7 @@ class LlamaSwapRouter:
         # Reasoning models (Qwen3/Gemma4) can exhaust small max_tokens inside reasoning_content
         # leaving content="" unless we disable thinking for strict JSON turns or give headroom.
         effective_max_tokens = max(max_tokens, 1024) if json_schema is not None else max_tokens
-        disable_thinking = json_schema is not None
+        disable_thinking = (json_schema is not None) or (role == "utility_compactor")
 
         data = await self._raw_chat(
             model=requested_model,
@@ -458,8 +458,8 @@ class LlamaSwapRouter:
         if json_schema is not None and parsed is None and reasoning:
             parsed = self.extract_json(reasoning)
 
-        # If thinking tokens consumed max_tokens (empty content + finish_reason == length), retry once with higher budget
-        if json_schema is not None and parsed is None and not content.strip() and finish_reason == "length":
+        # If output was truncated at max_tokens (empty or partial JSON + finish_reason == length), retry once with higher budget
+        if json_schema is not None and parsed is None and finish_reason == "length":
             data = await self._raw_chat(
                 model=used_model,
                 messages=messages,

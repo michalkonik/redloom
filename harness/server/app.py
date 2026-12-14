@@ -9,6 +9,7 @@ import uuid
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from fastapi import Request, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
@@ -1274,8 +1275,20 @@ def create_app(
     @app.post("/api/missions")
     async def create_and_start_mission(req: StartMissionRequest):
         mission_id = f"m-{uuid.uuid4().hex[:8]}"
-        hosts = list(req.hosts)
-        urls = list(req.urls)
+        hosts: list[str] = []
+        urls = list(dict.fromkeys(u.strip() for u in req.urls if u.strip()))
+        for raw_h in req.hosts:
+            item = raw_h.strip()
+            if not item:
+                continue
+            if item.startswith(("http://", "https://")):
+                if item not in urls:
+                    urls.append(item)
+                parsed_host = (urlparse(item).hostname or "").strip().lower()
+                if parsed_host and parsed_host not in hosts:
+                    hosts.append(parsed_host)
+            elif item not in hosts:
+                hosts.append(item)
         if req.target.startswith(("http://", "https://")) and req.target not in urls:
             urls.append(req.target)
         elif not req.cidrs and not req.domains and not req.ssids and not req.local_paths and req.target not in hosts:

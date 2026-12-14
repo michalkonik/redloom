@@ -21,7 +21,12 @@ SYNTAX_ERR_PATTERNS = (
 )
 # Hard rate-limit / active WAF block patterns (valid even on exit_code=0)
 HARD_RATE_LIMIT_PATTERNS = (
-    re.compile(r"\bhttp[/\s]+429\b|status[_ ]code[\":\s]+429\b|too many requests|access denied by waf|blocked by firewall|cf-mitigated", re.IGNORECASE),
+    re.compile(
+        r"\bhttp(?:/\d(?:\.\d)?)?\s+429\b|status[_ ]code[\":\s]+429\b|too many requests"
+        r"|access denied by waf|blocked by firewall|cf-mitigated|x-datadome|captcha-delivery\.com"
+        r"|set-cookie:\s*wdctx=",
+        re.IGNORECASE,
+    ),
 )
 # Soft rate-limit / WAF patterns (only meaningful when tool exited non-zero)
 RATE_LIMIT_PATTERNS = (

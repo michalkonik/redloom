@@ -181,11 +181,103 @@ class ReconWebAdapter(ToolAdapter):
         timed_out: bool = False,
     ) -> StructuredToolResult:
         err_kind = self.classify_error(exit_code, stdout, stderr, timed_out=timed_out)
-        urls = sorted(set(self.URL_RE.findall(stdout)))
-        params = sorted(set(self.PARAM_RE.findall(stdout)))
+        urls_set: set[str] = set()
+        params_set: set[str] = set(self.PARAM_RE.findall(stdout))
         assets: list[dict[str, Any]] = []
+        seen_asset_ids: set[str] = set()
+        detected_tech: list[str] = []
+        waf_vendor = ""
+        status_codes: list[int] = []
+        waf_keywords = (
+            "datadome",
+            "cloudflare",
+            "akamai",
+            "aws waf",
+            "imperva",
+            "incapsula",
+            "sucuri",
+            "perimeterx",
+            "vercel",
+            "ddos-guard",
+            "wallarm",
+            "modsecurity",
+            "f5 big-ip",
+            "barracuda",
+            "fortiweb",
+        )
+
+        # Parse JSONL output from `httpx -json` so tech/WAF/IP/status_code are preserved
+        for raw_line in stdout.splitlines():
+            line = raw_line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            u = str(obj.get("url") or obj.get("input") or "").strip()
+            if u.startswith(("http://", "https://")):
+                urls_set.add(u)
+            sc = obj.get("status_code")
+            if isinstance(sc, int):
+                status_codes.append(sc)
+            raw_tech = obj.get("tech") or obj.get("technologies") or []
+            tech_list = [str(t).strip() for t in raw_tech if str(t).strip()]
+            for t in tech_list:
+                if t not in detected_tech:
+                    detected_tech.append(t)
+                if not waf_vendor and any(wk in t.lower() for wk in waf_keywords):
+                    waf_vendor = t
+            ip_v4 = ""
+            ip_v6 = ""
+            a_recs = obj.get("a") or []
+            aaaa_recs = obj.get("aaaa") or []
+            if isinstance(a_recs, list) and a_recs:
+                ip_v4 = str(a_recs[0])
+            elif obj.get("host_ip") and ":" not in str(obj.get("host_ip")):
+                ip_v4 = str(obj.get("host_ip"))
+            if isinstance(aaaa_recs, list) and aaaa_recs:
+                ip_v6 = str(aaaa_recs[0])
+            ports_list: list[dict[str, Any]] = []
+            if obj.get("port"):
+                try:
+                    ports_list.append({"port": int(obj["port"]), "service": str(obj.get("scheme") or "http")})
+                except (TypeError, ValueError):
+                    pass
+            asset_id = u or target
+            if asset_id and asset_id not in seen_asset_ids:
+                seen_asset_ids.add(asset_id)
+                assets.append(
+                    {
+                        "type": "web_endpoint",
+                        "identifier": asset_id,
+                        "ip_v4": ip_v4,
+                        "ip_v6": ip_v6,
+                        "ports": ports_list,
+                        "tech_stack": tech_list,
+                    }
+                )
+
+        # Fallback regex extraction for non-JSON lines
+        for u in self.URL_RE.findall(stdout):
+            urls_set.add(u)
+        urls = sorted(urls_set)
+        params = sorted(params_set)
         for u in urls[:50]:
-            assets.append({"type": "web_endpoint", "identifier": u, "ports": [], "tech_stack": []})
+            if u not in seen_asset_ids:
+                seen_asset_ids.add(u)
+                assets.append({"type": "web_endpoint", "identifier": u, "ports": [], "tech_stack": []})
+
+        signals: dict[str, Any] = {"urls_found": len(urls), "params_found": len(params)}
+        if detected_tech:
+            signals["tech"] = detected_tech
+        if waf_vendor:
+            signals["waf"] = waf_vendor
+        if status_codes:
+            signals["status_codes"] = status_codes
+
         return StructuredToolResult(
             tool_name=self.name,
             target=target,
@@ -197,7 +289,7 @@ class ReconWebAdapter(ToolAdapter):
             discovered_assets=assets,
             discovered_endpoints=urls,
             discovered_params=params,
-            signals={"urls_found": len(urls), "params_found": len(params)},
+            signals=signals,
             error_kind=err_kind,
             summary_text=f"{self.name} discovered {len(urls)} endpoint(s) and {len(params)} parameter(s).",
         )
@@ -302,6 +394,12 @@ class HttpProbeAdapter(ToolAdapter):
 
     def binary_available(self, tools_root: Path | None = None) -> bool:
         return True  # runs on the harness interpreter itself; always available.
+
+    def to_stealth_args(self, args: list[str]) -> list[str]:
+        out = list(args)
+        if "--stealth" not in out:
+            out.append("--stealth")
+        return out
 
     _VALUE_FLAGS = frozenset(
         {"--mode", "--depth", "--attempt", "--step", "--timeout", "--method", "--header", "-H", "--data", "--body", "-d", "--path", "--endpoints"}

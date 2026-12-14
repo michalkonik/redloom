@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import ipaddress
 import re
 from typing import Any
+from urllib.parse import urlparse
 
 from harness.adapters.base import ToolAdapter
 from harness.models import RiskLevel, StructuredToolResult
@@ -151,12 +153,30 @@ class NmapAdapter(ToolAdapter):
 
         assets = []
         if ports:
+            # Resolve valid IPv4/IPv6 from target or nmap report line; never put a URL in ip_v6.
+            ip_v4 = ""
+            ip_v6 = ""
+            candidates_ip: list[str] = []
+            host_only = urlparse(target).hostname if "://" in target else target
+            if host_only:
+                candidates_ip.append(host_only.strip("[]"))
+            for m_ip in re.finditer(r"Nmap scan report for [^\n]*?\(([^)\s]+)\)", stdout):
+                candidates_ip.append(m_ip.group(1).strip("[]"))
+            for raw_ip in candidates_ip:
+                try:
+                    addr = ipaddress.ip_address(raw_ip)
+                except ValueError:
+                    continue
+                if addr.version == 4 and not ip_v4:
+                    ip_v4 = str(addr)
+                elif addr.version == 6 and not ip_v6:
+                    ip_v6 = str(addr)
             assets.append(
                 {
                     "type": "host",
                     "identifier": target,
-                    "ip_v4": target if ":" not in target and re.match(r"^\d+\.\d+\.\d+\.\d+$", target) else "",
-                    "ip_v6": target if ":" in target else "",
+                    "ip_v4": ip_v4,
+                    "ip_v6": ip_v6,
                     "ports": ports,
                     "tech_stack": sorted(set(tech_stack)),
                 }

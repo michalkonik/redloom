@@ -89,7 +89,26 @@ _AUTH_SURFACE_MARKERS = (
     "/wp-login", "/xmlrpc.php", "/.well-known/openid-configuration",
 )
 
-_WAF_MARKERS = ("cloudflare", "akamai", "aws waf", "mod_security", "modsecurity", "imperva", "incapsula", "sucuri", "fastly", "wallarm", "dotdefender")
+_WAF_MARKERS = (
+    "cloudflare",
+    "akamai",
+    "aws waf",
+    "mod_security",
+    "modsecurity",
+    "imperva",
+    "incapsula",
+    "sucuri",
+    "fastly",
+    "wallarm",
+    "dotdefender",
+    "datadome",
+    "perimeterx",
+    "vercel",
+    "ddos-guard",
+    "f5 big-ip",
+    "barracuda",
+    "fortiweb",
+)
 
 RESULTS_TSV_NAME = "results.tsv"
 TARGET_PROFILE_JSON = "target_profile.json"
@@ -284,6 +303,7 @@ class TargetProfile:
             "auth_surfaces": self.auth_surfaces,
             "waf_detected": self.waf_detected,
             "waf_vendor": self.waf_vendor,
+            "waf": self.waf_vendor,
             "tls_notes": self.tls_notes,
             "notes": self.notes,
             "narrative": self.narrative,
@@ -298,6 +318,12 @@ class TargetProfile:
         self.path.write_text(json.dumps(self.to_dict(), indent=2), encoding="utf-8")
 
     def mark_profiled(self, *, steps_used: int = 0) -> None:
+        if not self.waf_detected and self.technologies:
+            for tag in self.technologies:
+                low = tag.lower()
+                if any(m in low for m in _WAF_MARKERS):
+                    self.waf_detected, self.waf_vendor = True, tag
+                    break
         self.profiled = True
         self.profiling_steps = steps_used or self.profiling_steps
         self.generated_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
