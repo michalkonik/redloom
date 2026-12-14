@@ -53,12 +53,14 @@ Tokens are never emitted (fingerprints only).
 from __future__ import annotations
 
 import argparse
+import contextvars
 import hashlib
 import json
 import os
 import re
 import sys
 import time
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -271,11 +273,13 @@ def _send(client: httpx.Client, method: str, url: str, headers: dict[str, str], 
     budget.pace()
     try:
         t0 = time.monotonic()
+        client.cookies.clear()  # A response cannot authenticate B/anonymous.
         resp = client.request(
             method.upper(), url,
             headers=headers,
             content=body.encode("utf-8", "replace") if body else None,
         )
+        client.cookies.clear()
         text = resp.text or ""
         return {
             "status": int(resp.status_code),
@@ -451,11 +455,13 @@ def classify_variant(
 
 # Path of the current template is needed by the privileged-path heuristic in the
 # anonymous branch without threading it through every call — set at run time.
-_CURRENT_TEMPLATE_PATH = "/"
+_CURRENT_TEMPLATE_CONTEXT: contextvars.ContextVar[str] = contextvars.ContextVar(
+    "current_template_path", default="/"
+)
 
 
 def _variant_path(_variant: str) -> str:
-    return _CURRENT_TEMPLATE_PATH
+    return _CURRENT_TEMPLATE_CONTEXT.get()
 
 
 # ---------------------------------------------------------------- identities
@@ -480,33 +486,14 @@ def _vault_identity(mission_dir: Path | None, label: str, origin: str) -> dict[s
     """Flat identity from the TASK-11 session vault (`<mission_dir>/sessions.json`)."""
     if not mission_dir:
         return None
-    vault = mission_dir / "sessions.json"
+    from harness.tools.http_repeater import resolve_session
+    from harness.core.http_experiments import ExperimentError
     try:
-        data = json.loads(vault.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+        headers, _, _ = resolve_session(mission_dir, label, origin + "/")
+    except (ExperimentError, ValueError):
         return None
-    acct = (data.get("accounts") or {}).get(label)
-    if not isinstance(acct, dict):
-        return None
-    ident: dict[str, Any] = {"kind": "vault", "obtained_via": "session_vault"}
-    headers = {str(k): str(v) for k, v in (acct.get("headers") or {}).items() if k and v}
-    cookies = acct.get("cookies") or {}
-    if isinstance(acct.get("storage_state"), dict):
-        for c in acct["storage_state"].get("cookies") or []:
-            name = str(c.get("name") or "")
-            if name and not ident.get("cookie"):
-                ident["cookie"] = f"{name}={c.get('value', '')}"
-        for entry in acct["storage_state"].get("origins") or []:
-            for ls in entry.get("localStorage") or []:
-                if re.search(r"token|jwt|auth", str(ls.get("key") or ""), re.IGNORECASE) and not ident.get("token"):
-                    ident["token"] = str(ls.get("value") or "")
-    if cookies and not ident.get("cookie"):
-        ident["cookie"] = "; ".join(f"{k}={v}" for k, v in cookies.items())
-    if headers:
-        ident["headers"] = headers
-    if not (ident.get("token") or ident.get("cookie") or headers):
-        return None
-    return ident
+    return {"kind": "vault", "obtained_via": "session_vault", "headers": dict(headers),
+            "_vault_dir": str(mission_dir), "_vault_label": label}
 
 
 def load_identities(args: argparse.Namespace, origin: str, mission_dir: Path | None) -> dict[str, dict[str, Any] | None]:
@@ -600,7 +587,7 @@ def load_templates(args: argparse.Namespace, origin: str, store: Any, mission_id
             out_of_scope += 1
             continue
         template = {**t, "method": method, "url": url}
-        key = endpoint_template_for(template)
+        key = json.dumps([method, url, t.get("body"), t.get("account_label")], sort_keys=True)
         if key in seen_t:
             continue
         if method in WRITE_METHODS and not args.allow_write:
@@ -609,7 +596,7 @@ def load_templates(args: argparse.Namespace, origin: str, store: Any, mission_id
             template["method"] = "GET"
             template["write_template"] = method
             template["original_body"] = t.get("body") or ""
-            key_get = endpoint_template_for(template)
+            key_get = json.dumps(["GET", url, t.get("body"), t.get("account_label")], sort_keys=True)
             if key_get in seen_t:
                 continue
             seen_t.add(key_get)
@@ -677,9 +664,10 @@ def _write_artifact(mission_dir: Path | None, template: dict[str, Any], variant:
     adir = _artifact_dir(mission_dir)
     if not adir:
         return ""
-    key = hashlib.sha1(f"{endpoint_template_for(template)}|{variant}".encode()).hexdigest()[:16]
+    key = uuid.uuid4().hex
     path = adir / f"{key}.json"
     payload = {
+        "format_version": 2,
         "endpoint_template": endpoint_template_for(template),
         "variant": variant,
         "request": {**request, "headers": _redacted_headers(request.get("headers") or {})},
@@ -693,7 +681,9 @@ def _write_artifact(mission_dir: Path | None, template: dict[str, Any], variant:
         },
     }
     try:
-        path.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+        from harness.tools.http_repeater import atomic_json
+        from harness.core.http_experiments import sanitized
+        atomic_json(path, sanitized(payload))
         return f"artifact:artifacts/authz/{path.name}"
     except OSError:
         return ""
@@ -794,7 +784,6 @@ def _candidate(template: dict[str, Any], variant: str, cls: str, baseline: dict[
 
 
 def run_matrix(args: argparse.Namespace) -> dict[str, Any]:
-    global _CURRENT_TEMPLATE_PATH
     origin = _origin(args.target)
     mission_dir = Path(args.mission_dir).expanduser() if args.mission_dir else None
     store = None
@@ -837,12 +826,16 @@ def run_matrix(args: argparse.Namespace) -> dict[str, Any]:
     if not templates:
         return {"endpoints": [], "params": [], "assets": [], "candidate_findings": [], "signals": signals}
 
+    from harness.tools.authz_replay_transport import CURRENT_SERVICE
+    if CURRENT_SERVICE.get() is not None and args.allow_write:
+        return {"endpoints": [], "params": [], "assets": [], "candidate_findings": [],
+                "signals": {"error_kind": "STATEFUL_SEQUENCE_UNSUPPORTED", "reason": "Shared matrix write sequences need reserved cleanup; use explicit replay on disposable fixtures"}}
     canary_value = (args.canary_value or "").strip()
 
     candidates: dict[str, CandidateFinding] = {}
     endpoints_seen: set[str] = set()
     params_seen: set[str] = set()
-    client = client_holder["client"] = httpx.Client(timeout=args.timeout, verify=False, follow_redirects=False)
+    client = _build_client(args)
     started = time.monotonic()
 
     if not canary_value and args.allow_write:
@@ -856,7 +849,7 @@ def run_matrix(args: argparse.Namespace) -> dict[str, Any]:
         for template in templates:
             if guard.tripped or not budget.allow():
                 break
-            _CURRENT_TEMPLATE_PATH = urlparse(str(template["url"])).path
+            _CURRENT_TEMPLATE_CONTEXT.set(urlparse(str(template["url"])).path)
             tmethod = str(template["method"]).upper()
             tpath = urlparse(str(template["url"])).path
             endpoints_seen.add(str(template["url"]))
@@ -894,7 +887,7 @@ def run_matrix(args: argparse.Namespace) -> dict[str, Any]:
                     anon_status = int(anon_resp.get("status") or 0)
                     anon_protected = anon_status in (401, 403) or _is_login_redirect(anon_resp)
                     verdict, confirmed, tokens, diff = classify_variant("anon", baseline, anon_resp, anon_protected=False, canary_value=canary_value)
-                    _CURRENT_TEMPLATE_PATH = tpath
+                    _CURRENT_TEMPLATE_CONTEXT.set(tpath)
                     evidence_ids = _evidence(args, store, mission_id, template, "anon", anon_resp, baseline)
                     _record(signals, template, "anon", baseline, anon_resp, verdict, diff, evidence_ids, confirmed, tokens, candidates, args, store, mission_id, anon_status,
                             sent={"method": anon_method, "url": str(template["url"]), "headers": _render_headers(template, None)})
@@ -914,7 +907,7 @@ def run_matrix(args: argparse.Namespace) -> dict[str, Any]:
                 guard.record(int(resp.get("status") or 0), str(resp.get("location") or ""), uses_identity=variant not in ("anon", "xorig_anon", "xrew_anon"))
                 verdict, confirmed, tokens, diff = classify_variant(variant, baseline, resp, anon_protected=anon_protected, canary_value=canary_value)
                 evidence_ids = _evidence(args, store, mission_id, template, variant, resp, baseline)
-                _record(signals, template, variant, baseline, resp, verdict, diff, evidence_ids, confirmed, tokens, candidates, args, store, mission_id, anon_status, sent={"method": method, "url": url, "headers": headers})
+                _record(signals, template, variant, baseline, resp, verdict, diff, evidence_ids, confirmed, tokens, candidates, args, store, mission_id, anon_status, sent={"method": method, "url": url, "headers": headers, "body": body})
 
             if guard.tripped:
                 break
@@ -995,7 +988,13 @@ def run_matrix(args: argparse.Namespace) -> dict[str, Any]:
     }
 
 
-client_holder: dict[str, httpx.Client] = {}
+def _build_client(args):
+    from harness.tools.authz_replay_transport import CURRENT_SERVICE, AuthzReplayTransport
+    service = CURRENT_SERVICE.get()
+    if service is not None:
+        return httpx.Client(transport=AuthzReplayTransport(service, args.allow_write), timeout=args.timeout,
+                            trust_env=False, follow_redirects=False)
+    return httpx.Client(timeout=args.timeout, verify=True, trust_env=False, follow_redirects=False)
 
 
 def _evidence(args: argparse.Namespace, store: Any, mission_id: str, template: dict[str, Any], variant: str, resp: dict[str, Any], baseline: dict[str, Any]) -> list[str]:
@@ -1045,7 +1044,8 @@ def _record(
     if verdict in ("ALLOW", "PENDING"):
         sent_req = {"method": (sent or {}).get("method") or variant,
                     "url": str((sent or {}).get("url") or template["url"]),
-                    "headers": dict((sent or {}).get("headers") or {})}
+                    "headers": dict((sent or {}).get("headers") or {}),
+                    "body": (sent or {}).get("body"), "auth_slot": "anonymous" if variant in ("anon", "xorig_anon", "xrew_anon") else ("account_a" if variant == "ma_self" else "account_b")}
         art = _write_artifact(Path(args.mission_dir).expanduser() if args.mission_dir else None, template, variant, sent_req, resp, baseline)
         if art:
             evidence_ids.append(art)
@@ -1189,8 +1189,8 @@ def mode_recheck(args: argparse.Namespace) -> dict[str, Any]:
     origin = _origin(args.target)
     identities = load_identities(args, origin, Path(args.mission_dir).expanduser())
     budget = RateBudget(args.rps, args.budget_s, args.max_requests)
-    client = httpx.Client(timeout=args.timeout, verify=False, follow_redirects=False)
-    counts = {"ALLOW": 0, "DENY": 0, "PENDING": 0, "still_pending": 0}
+    client = _build_client(args)
+    counts = {"ALLOW": 0, "DENY": 0, "PENDING": 0, "still_pending": 0, "needs_recapture": 0}
     findings: list[dict[str, Any]] = []
     try:
         for row in pending:
@@ -1212,26 +1212,40 @@ def mode_recheck(args: argparse.Namespace) -> dict[str, Any]:
                 except (OSError, json.JSONDecodeError):
                     artifact = {}
             url = str(artifact.get("request", {}).get("url") or "")
-            if not url:
-                method, _, path = row["endpoint_template"].partition(" ")
-                url = origin + (path or "/")
-            if not art_path and "{" in urlparse(url).path:
-                # No artifact and the template path has unresolved object-id placeholders:
-                # the exact request cannot be reconstructed -> keep the row honestly PENDING.
-                counts["PENDING"] += 1
-                counts["still_pending"] += 1
-                continue
             variant = str(row["variant"])
             cls_name = str(row.get("class") or "")
-            anon = variant in ("anon", "xorig_anon", "xrew_anon")
-            ident = None if anon else (identities["b"] if ("b" in variant or variant.startswith("path") or variant in ("method_swap", "method_override")) else identities["a"])
+            # Exact-manifest replay (spec §2): only the persisted original request may be
+            # retried. Rows whose artifacts cannot prove the exact request become
+            # NEEDS_RECAPTURE instead of silently retrying a different request.
+            req = artifact.get("request") if isinstance(artifact.get("request"), dict) else {}
+            method = str(req.get("method") or "").upper()
+            slot = str(req.get("auth_slot") or "")
+            url = str(req.get("url") or url)
+            exact = (bool(art_path) and int(artifact.get("format_version") or 0) >= 2 and bool(url)
+                     and method in ("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS")
+                     and slot in ("account_a", "account_b", "anonymous"))
+            if not exact:
+                counts["PENDING"] += 1
+                counts["still_pending"] += 1
+                counts["needs_recapture"] += 1
+                store.upsert_authz_matrix_row(
+                    args.mission_id, endpoint_template=row["endpoint_template"], variant=variant,
+                    baseline_status=int(row["baseline_status"] or 0), replay_status=0, verdict="PENDING",
+                    diff_summary="needs_recapture: artifact lacks the exact request; nothing was re-sent",
+                    evidence_ids=([f"authz_matrix:{row['id']}"] + ([f"artifact:{art_path}"] if art_path else [])),
+                    cls=cls_name, confidence="pending")
+                continue
             headers: dict[str, str] = {"User-Agent": USER_AGENT}
-            headers.update(_identity_headers(ident))
+            if slot == "account_a":
+                headers.update(_identity_headers(identities["a"]))
+            elif slot == "account_b":
+                headers.update(_identity_headers(identities["b"]))
             if variant == "xorig_anon":
                 headers["X-Original-URL"] = urlparse(url).path
             if variant == "xrew_anon":
                 headers["X-Rewrite-URL"] = urlparse(url).path
-            replay = _send(client, "GET", url if not variant.startswith("path") else url, headers, None, budget)
+            body = req.get("body")
+            replay = _send(client, method, url, headers, str(body) if body else None, budget)
             baseline = {"status": int(row["baseline_status"] or 0), "body": str(artifact.get("baseline", {}).get("body_excerpt") or "")}
             if variant == "anon":
                 anon_protected = False
@@ -1327,16 +1341,59 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _wire_http_service(args: argparse.Namespace) -> dict[str, Any]:
+    """TASK-15 shared transport: when the server enables http_replay, every send from this
+    process goes through the egress policy, the cross-process budget broker and immutable
+    replay evidence. Direct sends happen only when the mode is explicitly disabled."""
+    from harness.tools.authz_replay_transport import CURRENT_SERVICE
+
+    if os.environ.get("REDLOOM_HTTP_REPLAY_ENABLED") != "1":
+        return {"transport": "direct", "reason": "http_replay_disabled"}
+    if args.mode == "status":
+        return {"transport": "http_replay", "note": "read_only_mode"}
+    from harness.core.http_experiments import ExperimentError
+    if not args.mission_dir or not args.mission_id:
+        raise ExperimentError("INTEGRATION_UNAVAILABLE", "http_replay-enabled autorize runs require --mission-dir and --mission-id")
+    from harness.tools.http_repeater import service_from_mission
+
+    service = service_from_mission(
+        Path(args.mission_dir).expanduser().resolve(), args.mission_id, enabled=True,
+        program_key=os.environ.get("REDLOOM_HTTP_PROGRAM_KEY", "default"),
+        program_writes=os.environ.get("REDLOOM_HTTP_PROGRAM_WRITES") == "1",
+        mission_writes=os.environ.get("REDLOOM_HTTP_MISSION_WRITES") == "1")
+    CURRENT_SERVICE.set(service)
+    return {"transport": "http_replay"}
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    if args.mode == "status":
-        result = mode_status(args)
-    elif args.mode == "recheck":
-        result = mode_recheck(args)
-    else:
-        result = run_matrix(args)
+    try:
+        wiring = _wire_http_service(args)
+    except Exception as exc:  # explicit INTEGRATION_UNAVAILABLE, never a silent downgrade
+        wiring = {"transport": "integration_unavailable",
+                  "error_kind": getattr(exc, "kind", None) or "INTEGRATION_UNAVAILABLE",
+                  "error": str(exc)[:200]}
+    if wiring.get("error_kind"):
+        print(json.dumps({"endpoints": [], "params": [], "assets": [], "candidate_findings": [],
+                          "signals": {"mode": args.mode, **wiring}}, indent=2, ensure_ascii=False, default=str))
+        return 2
+    try:
+        if args.mode == "status":
+            result = mode_status(args)
+        elif args.mode == "recheck":
+            result = mode_recheck(args)
+        else:
+            result = run_matrix(args)
+    finally:
+        from harness.tools.authz_replay_transport import CURRENT_SERVICE
+        service = CURRENT_SERVICE.get()
+        if service is not None:
+            service.close()
+            CURRENT_SERVICE.set(None)
     if isinstance(result.get("signals", {}).get("variants_run"), set):
         result["signals"]["variants_run"] = sorted(result["signals"]["variants_run"])
+    if isinstance(result.get("signals"), dict):
+        result["signals"]["transport"] = wiring["transport"]
     print(json.dumps(result, indent=2, ensure_ascii=False, default=str))
     return 0
 

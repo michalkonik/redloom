@@ -9,7 +9,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
+from fastapi import Request, FastAPI, HTTPException, Query, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, PlainTextResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -373,6 +373,7 @@ class HarnessRuntime:
         await self.resource_guard.stop_background_loop()
         self.session_broker.shutdown_all()
         for orch in self.missions.values():
+            orch.runner.close_http_tools()
             orch.stop()
         for task in self.mission_tasks.values():
             task.cancel()
@@ -1305,6 +1306,74 @@ def create_app(
         if orch is None:
             raise HTTPException(status_code=404, detail=f"Mission '{mission_id}' not found")
         return orch
+
+    # TASK-15 routes retain mission ownership and use the runner's persistent service.
+    from harness.core.http_experiments import ReplayManifest, ExperimentError, sanitized
+    from harness.tools.poc_sandbox import SandboxSpec
+    from harness.server.http_tools import local_mutation
+
+    @app.get("/repeater")
+    async def repeater_workspace():
+        return FileResponse(STATIC_DIR / "repeater.html")
+
+    @app.get("/api/missions/{mission_id}/captures")
+    async def list_replay_captures(mission_id: str, limit: int = Query(default=100, ge=1, le=500), offset: int = Query(default=0, ge=0)):
+        orch = _get_orch(mission_id)
+        return {"captures": sanitized(orch.store.list_captured_traffic(mission_id, limit=limit, offset=offset))}
+
+    @app.post("/api/missions/{mission_id}/replays")
+    async def replay_request(mission_id: str, request: Request):
+        local_mutation(request)
+        raw = await request.body()
+        if len(raw) > 262144:
+            raise HTTPException(413, "Manifest too large")
+        try:
+            manifest = ReplayManifest.model_validate_json(raw)
+            return await asyncio.to_thread(_get_orch(mission_id).runner.http_service().replay, manifest)
+        except (ValueError, PermissionError) as exc:
+            raise HTTPException(400, detail={"error_kind": getattr(exc, "kind", "INVALID_REQUEST")})
+
+    @app.get("/api/missions/{mission_id}/replays")
+    async def list_replays(mission_id: str):
+        return {"replays": _get_orch(mission_id).store.list_http_replays(mission_id)}
+
+    @app.get("/api/missions/{mission_id}/replays/{replay_id}")
+    async def replay_detail(mission_id: str, replay_id: str):
+        row = _get_orch(mission_id).store.get_http_replay(mission_id, replay_id)
+        if row is None:
+            raise HTTPException(404, "Replay not found")
+        return row
+
+    @app.get("/api/missions/{mission_id}/sandbox/doctor")
+    async def sandbox_doctor(mission_id: str):
+        return await asyncio.to_thread(_get_orch(mission_id).runner.sandbox_manager().doctor)
+
+    @app.post("/api/missions/{mission_id}/poc-runs")
+    async def start_poc_run(mission_id: str, request: Request):
+        local_mutation(request)
+        raw = await request.body()
+        if len(raw) > 262144:
+            raise HTTPException(413, "Script too large")
+        try:
+            spec = SandboxSpec.model_validate_json(raw)
+            return await asyncio.to_thread(_get_orch(mission_id).runner.sandbox_manager().start, spec)
+        except ValueError as exc:
+            raise HTTPException(400, detail={"error_kind": getattr(exc, "kind", "INVALID_REQUEST")})
+
+    @app.get("/api/missions/{mission_id}/poc-runs/{run_id}")
+    async def poc_run_detail(mission_id: str, run_id: str):
+        row = _get_orch(mission_id).store.get_poc_run(mission_id, run_id)
+        if row is None:
+            raise HTTPException(404, "Run not found")
+        return row
+
+    @app.post("/api/missions/{mission_id}/poc-runs/{run_id}/cancel")
+    async def cancel_poc_run(mission_id: str, run_id: str, request: Request):
+        local_mutation(request)
+        orch = _get_orch(mission_id)
+        if orch.store.get_poc_run(mission_id, run_id) is None:
+            raise HTTPException(404, "Run not found")
+        return {"cancelled": orch.runner.sandbox_manager().cancel(run_id)}
 
     @app.get("/api/missions/{mission_id}")
     async def get_mission(mission_id: str):

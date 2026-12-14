@@ -287,3 +287,20 @@ CREATE TABLE IF NOT EXISTS authz_matrix (
 
 CREATE INDEX IF NOT EXISTS idx_authz_matrix_mission ON authz_matrix(mission_id, verdict);
 CREATE INDEX IF NOT EXISTS idx_authz_matrix_class ON authz_matrix(mission_id, class);
+
+-- TASK-15 additive history. Capture columns are migrated before their index.
+CREATE TABLE IF NOT EXISTS http_replays (
+    id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+    traffic_id INTEGER,
+    baseline_id TEXT,
+    created_at TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_replay_mission ON http_replays(mission_id, created_at DESC);
+CREATE TABLE IF NOT EXISTS poc_runs (
+    id TEXT PRIMARY KEY,
+    mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+    created_at TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
