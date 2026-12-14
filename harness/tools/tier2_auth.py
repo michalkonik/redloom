@@ -386,6 +386,39 @@ def _auth_failure_reason(status: int, body: str) -> str:
     return "error"
 
 
+def _try_firebase_signin(target: str, client, email: str, password: str, firebase_key: str,
+                         deadline: float, pause_s: float) -> tuple[dict | None, str, int]:
+    """Exchange an EXISTING account email/password for a Firebase idToken.
+
+    ``accounts:signUp`` (used by the JS-mined registration flow) rejects an already
+    registered email with ``EMAIL_EXISTS`` and mints no token, so an operator-forwarded
+    password for a pre-existing account must go through ``signInWithPassword`` instead.
+    Returns ``(identity|None, reason, requests_used)``.
+    """
+    if not firebase_key or not email or not password:
+        return None, "no_firebase_key", 0
+    if _expired(deadline):
+        return None, "deadline", 0
+    url = "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=" + firebase_key
+    try:
+        r = _bounded(client, "POST", url,
+                     headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
+                     json={"email": email, "password": password, "returnSecureToken": True})
+    except httpx.HTTPError:
+        return None, "firebase_unreachable", 1
+    time.sleep(pause_s)
+    if r.status_code in (200, 201):
+        got = _extract_credential(r)
+        if got:
+            got["email"] = email
+            got["password"] = password
+            got["obtained_via"] = "firebase:signInWithPassword"
+            got["auth_provider"] = "firebase"
+            return got, "", 1
+        return None, "no_credential", 1
+    return None, "firebase_signin_rejected", 1
+
+
 def _try_auth_post(target: str, client, path: str, ident: dict, deadline: float, pause_s: float, firebase_key: str = "") -> tuple[dict | None, str, int]:
     """Attempt one auth flow for one identity at one path. Returns (identity|None, reason, requests_used)."""
     origin = _origin(target)
@@ -469,15 +502,41 @@ def mode_bootstrap(target: str, client, *, timeout_s: float, deadline: float, st
         ident_a["obtained_via"] = ident_a.get("obtained_via") or "operator_env"
         # Password-kind operator creds still need one login to mint a usable token/cookie.
         login_url = os.environ.get("BH_AUTH_LOGIN_URL", "").strip()
+        fb_key = os.environ.get("BH_AUTH_FIREBASE_KEY", "").strip()
+        login_attempts = 0  # creds actually POSTed somewhere (drives the honest failure reason)
         for prefix, ident in (("A", ident_a), ("B", ident_b)):
             if ident and ident.get("kind") == "password":
                 got = None
                 for p in ([login_url] if login_url else list(LOGIN_VOCAB[:4])):
                     got, _reason, _used = _try_auth_post(target, client, p, ident, deadline, pause)
                     signals["requests"] = int(signals["requests"]) + int(_used)
+                    login_attempts += int(_used)
                     if got:
                         got["obtained_via"] = "operator_env_login"
                         break
+                if not got:
+                    # Native login vocabulary minted nothing - many modern SPAs authenticate
+                    # through Firebase Identity Toolkit, whose API key is a public JS client
+                    # constant. Resolve it (env override first, then JS mining) and sign in the
+                    # pre-existing account via signInWithPassword (signUp would hit EMAIL_EXISTS).
+                    # Key discovery is RECON (GETs), not a login attempt, so it does not change
+                    # whether the operator's credentials were ever submitted.
+                    if not fb_key:
+                        try:
+                            _lit, _tpl, mined = _mine_js_routes(target, client, deadline, pause, signals)
+                            if mined:
+                                fb_key = mined
+                        except Exception:
+                            pass
+                    if fb_key:
+                        signals["firebase_key_fingerprint"] = _fingerprint(fb_key)
+                        got, _fr, _fu = _try_firebase_signin(
+                            target, client, ident.get("email", ""), ident.get("password", ""),
+                            fb_key, deadline, pause)
+                        signals["requests"] = int(signals["requests"]) + int(_fu)
+                        login_attempts += int(_fu)
+                        if got:
+                            got["obtained_via"] = "operator_env_firebase_signin"
                 if prefix == "A":
                     ident_a = got
                 else:
@@ -490,20 +549,22 @@ def mode_bootstrap(target: str, client, *, timeout_s: float, deadline: float, st
             signals["state_file"] = path
             return {"endpoints": endpoints, "params": params, "assets": assets, "candidate_findings": [], "signals": signals}
         signals["auth_mode"] = "unavailable"
-        if int(signals["requests"]) > 0:
+        if login_attempts > 0:
             signals["reason"] = "env_credentials_login_failed"
             signals["hint"] = (
-                f"operator-provided user/pass was submitted across {int(signals['requests'])} login "
+                f"operator-provided user/pass was submitted across {login_attempts} login "
                 "attempt(s) but no candidate returned a usable token/cookie; the login flow may "
                 "require interactive, SSO/OIDC, or an out-of-scope login host (supply a session "
-                "token via BH_AUTH_TOKEN_A or set BH_AUTH_LOGIN_URL)"
+                "token via BH_AUTH_TOKEN_A, set BH_AUTH_LOGIN_URL, or set BH_AUTH_FIREBASE_KEY to "
+                "the Firebase web API key if the app authenticates via Firebase Auth)"
             )
         else:
             signals["reason"] = "login_endpoint_unreachable"
             signals["hint"] = (
-                "no login endpoint was reachable for operator-provided credentials (0 requests "
-                "issued); the authentication host may be out of scope for this target - supply a "
-                "session token via BH_AUTH_TOKEN_A or set BH_AUTH_LOGIN_URL"
+                "no login endpoint was reachable for operator-provided credentials (0 login "
+                "attempts issued); the authentication host may be out of scope for this target - "
+                "supply a session token via BH_AUTH_TOKEN_A, set BH_AUTH_LOGIN_URL, or set "
+                "BH_AUTH_FIREBASE_KEY if the app authenticates via Firebase Auth"
             )
         return {"endpoints": endpoints, "params": params, "assets": assets, "candidate_findings": [], "signals": signals}
 

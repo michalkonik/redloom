@@ -165,9 +165,10 @@ def test_bootstrap_operator_password_login_failure_reports_requests(monkeypatch,
 
 
 def test_bootstrap_operator_password_no_login_endpoint_is_not_login_failed(monkeypatch, tmp_path: Path) -> None:
-    """With no reachable login candidate at all (0 requests), the signal must say the
-    login endpoint was unreachable, not that the password was rejected."""
-    for v in ("BH_AUTH_TOKEN_A", "BH_AUTH_TOKEN_B", "BH_AUTH_LOGIN_URL"):
+    """With no reachable login candidate at all (0 LOGIN attempts), the signal must say the
+    login endpoint was unreachable, not that the password was rejected. JS mining for a Firebase
+    key may still issue GET recon - those must NOT be counted as login attempts."""
+    for v in ("BH_AUTH_TOKEN_A", "BH_AUTH_TOKEN_B", "BH_AUTH_LOGIN_URL", "BH_AUTH_FIREBASE_KEY"):
         monkeypatch.delenv(v, raising=False)
     monkeypatch.setenv("BH_AUTH_USER_A", "operator@example.com")
     monkeypatch.setenv("BH_AUTH_PASS_A", "whatever")
@@ -177,9 +178,64 @@ def test_bootstrap_operator_password_no_login_endpoint_is_not_login_failed(monke
         ORIGIN, client, timeout_s=5, deadline=_deadline(), state_file=str(tmp_path / "s.json"), allow_write=True)
     sig = out["signals"]
     assert sig["auth_mode"] == "unavailable"
-    assert sig["requests"] == 0
     assert sig["reason"] == "login_endpoint_unreachable"
-    assert client.calls == []
+    # JS recon (GETs) may run looking for a Firebase key, but no login POST was ever issued.
+    posts = [c for c in client.calls if c[0] == "POST"]
+    assert posts == [], f"no login POST expected when the endpoint is unreachable, got {posts}"
+    assert "0 login" in sig["hint"] and "attempt(s)" not in sig["hint"]
+
+
+def test_bootstrap_operator_password_firebase_signin_succeeds(monkeypatch, tmp_path: Path) -> None:
+    """Firebase Email/Password SPA (e.g. Into The Cryptoverse): an operator-forwarded password
+    for a PRE-EXISTING account must be exchanged through accounts:signInWithPassword. The
+    native login vocabulary (/api/login ...) 404s on a Next.js SPA and accounts:signUp would
+    answer EMAIL_EXISTS, so without this the run dead-ends at env_credentials_login_failed."""
+    for v in ("BH_AUTH_TOKEN_A", "BH_AUTH_TOKEN_B", "BH_AUTH_LOGIN_URL", "BH_AUTH_FIREBASE_KEY"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("BH_AUTH_USER_A", "michal.konik.praca@gmail.com")
+    monkeypatch.setenv("BH_AUTH_PASS_A", "s3cr3t-operator-password")
+    monkeypatch.setenv("BH_AUTH_FIREBASE_KEY", "AIzaTest-ITC-key-0123456789")
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    monkeypatch.setattr(mod, "LOGIN_VOCAB", [])  # SPA exposes no native login route -> go straight to firebase
+    fb_url = "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=AIzaTest-ITC-key-0123456789"
+    client = FakeClient({
+        ("POST", fb_url): FakeResp(200, {
+            "idToken": "eyJhbGciOi-ittest-idtoken-abcdef0123456789",
+            "refreshToken": "rt-ittest-refresh-0123456789abcdef",
+        }, fb_url),
+    })
+    out = mod.mode_bootstrap(
+        ORIGIN, client, timeout_s=5, deadline=_deadline(),
+        state_file=str(tmp_path / "s.json"), allow_write=True)
+    sig = out["signals"]
+    assert sig["auth_mode"] == "env_credentials", sig
+    assert sig["identity_a"]["token_fingerprint"], sig
+    blob = json.dumps(out)
+    assert "s3cr3t-operator-password" not in blob and "eyJhbGciOi-ittest" not in blob  # no secret leak
+    urls = [u for (_m, u, _k) in client.calls]
+    assert any("signInWithPassword" in u for u in urls), urls
+    assert not any("signUp" in u for u in urls), "existing-account login must NOT use signUp"
+    state = json.loads((tmp_path / "s.json").read_text())
+    assert state["auth_mode"] == "env_credentials"
+    assert state["identity_a"]["auth_provider"] == "firebase"
+    assert state["identity_a"]["obtained_via"] == "operator_env_firebase_signin"
+    assert (tmp_path / "s.json").stat().st_mode & 0o777 == 0o600
+
+
+def test_try_firebase_signin_rejects_bad_credentials(tmp_path: Path) -> None:
+    """Helper unit test: a signInWithPassword rejection must not fabricate a credential and
+    must never fall through to accounts:signUp."""
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    fb_url = "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=K"
+    client = FakeClient({
+        ("POST", fb_url): FakeResp(400, {"error": {"message": "EMAIL_NOT_FOUND"}}, fb_url),
+    })
+    got, reason, used = mod._try_firebase_signin(ORIGIN, client, "a@b.test", "pw", "K", _deadline(), 0.0)
+    assert got is None and reason == "firebase_signin_rejected" and used == 1
+    assert all("signInWithPassword" in u for (_m, u, _k) in client.calls)
+    # missing inputs short-circuit without any network call
+    assert mod._try_firebase_signin(ORIGIN, client, "a@b.test", "", "K", _deadline(), 0.0) == (None, "no_firebase_key", 0)
+    assert mod._try_firebase_signin(ORIGIN, client, "a@b.test", "pw", "", _deadline(), 0.0) == (None, "no_firebase_key", 0)
 
 
 def test_surface_gates_new_login_reason_as_auth_required() -> None:
