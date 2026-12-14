@@ -37,6 +37,7 @@ from harness.core.startup_diagnostics import (
 )
 from harness.llm.router import LlamaSwapRouter, VALID_ROLES
 from harness.models import Allowlist, ApprovalStatus, AutonomyMode
+from harness.tools.browser_crawler import AssistedSessionBroker
 
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -174,6 +175,25 @@ class OnboardingStepRequest(BaseModel):
     skip: bool = False
 
 
+class AssistedLoginStartRequest(BaseModel):
+    target_url: str
+    account_label: str = "account_a"
+    mission_id: str | None = None
+    headless: bool = False
+
+
+class AssistedLoginCaptureRequest(BaseModel):
+    account_label: str = "account_a"
+    mission_id: str | None = None
+    session_id: str | None = None
+
+
+class AssistedLoginCancelRequest(BaseModel):
+    account_label: str = "account_a"
+    mission_id: str | None = None
+    session_id: str | None = None
+
+
 class EventHub:
     """Broadcasts live JSON events to WebSocket and SSE subscribers."""
 
@@ -291,6 +311,7 @@ class HarnessRuntime:
         self.custom_executor = custom_executor
         self.missions: dict[str, MissionOrchestrator] = {}
         self.mission_tasks: dict[str, asyncio.Task[Any]] = {}
+        self.session_broker = AssistedSessionBroker(self.runtime_dir)
         self.startup_report: StartupDiagnosticReport | None = None
 
         # Forward structured EventLogger records live to WebSocket/SSE clients
@@ -341,6 +362,7 @@ class HarnessRuntime:
 
     async def shutdown(self) -> None:
         await self.resource_guard.stop_background_loop()
+        self.session_broker.shutdown_all()
         for orch in self.missions.values():
             orch.stop()
         for task in self.mission_tasks.values():
@@ -1354,6 +1376,74 @@ def create_app(
         if not fpath.exists():
             raise HTTPException(status_code=404, detail="Artifact not found")
         return PlainTextResponse(fpath.read_text(encoding="utf-8", errors="replace"))
+
+    # --- Operator-Assisted Login ("Login Once") Session Broker (TASK-11) ---
+    def _resolve_session_mission(mission_id: str | None) -> tuple[str, Path, Allowlist | None]:
+        mid = (mission_id or "").strip()
+        if mid and mid in rt.missions:
+            orch = rt.missions[mid]
+            return mid, orch.mission_dir, orch.scope_guard.allowlist
+        if not mid and rt.missions:
+            latest_id = next(reversed(rt.missions))
+            orch = rt.missions[latest_id]
+            return latest_id, orch.mission_dir, orch.scope_guard.allowlist
+        effective_id = mid or "default"
+        return effective_id, rt.runtime_dir / "missions" / effective_id, None
+
+    @app.post("/api/sessions/assisted-login/start")
+    async def start_assisted_login(req: AssistedLoginStartRequest):
+        mid, m_dir, allowlist = _resolve_session_mission(req.mission_id)
+        try:
+            res = await asyncio.to_thread(
+                rt.session_broker.start,
+                target_url=req.target_url,
+                account_label=req.account_label,
+                mission_id=mid,
+                mission_dir=m_dir,
+                allowlist=allowlist,
+                headless=req.headless,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        await rt.hub.broadcast("session_broker_update", {"action": "start", **res})
+        return res
+
+    @app.post("/api/sessions/assisted-login/capture")
+    async def capture_assisted_login(req: AssistedLoginCaptureRequest):
+        mid, _m_dir, _allowlist = _resolve_session_mission(req.mission_id)
+        try:
+            res = await asyncio.to_thread(
+                rt.session_broker.capture,
+                account_label=req.account_label,
+                mission_id=mid,
+                session_id=req.session_id,
+            )
+        except LookupError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+        await rt.hub.broadcast("session_broker_update", {"action": "capture", **res})
+        return res
+
+    @app.post("/api/sessions/assisted-login/cancel")
+    async def cancel_assisted_login(req: AssistedLoginCancelRequest):
+        mid, _m_dir, _allowlist = _resolve_session_mission(req.mission_id)
+        res = await asyncio.to_thread(
+            rt.session_broker.cancel,
+            account_label=req.account_label,
+            mission_id=mid,
+            session_id=req.session_id,
+        )
+        await rt.hub.broadcast("session_broker_update", {"action": "cancel", **res})
+        return res
+
+    @app.get("/api/sessions/assisted-login/list")
+    @app.get("/api/sessions/list")
+    async def list_assisted_sessions(mission_id: str | None = None):
+        mid, m_dir, _allowlist = _resolve_session_mission(mission_id)
+        return rt.session_broker.list_sessions(mission_id=mid, mission_dir=m_dir)
 
     # --- Live Streaming (WebSocket + SSE) ---
     @app.websocket("/ws")
