@@ -168,6 +168,13 @@ class OffensiveConfig(BaseModel):
 
 
 class RunnerConfig(BaseModel):
+    http_replay_enabled: bool = False
+    poc_sandbox_enabled: bool = False
+    http_program_writes: bool = False
+    http_mission_writes: bool = False
+    http_program_key: str = "default"
+    http_required_headers: dict[str, str] = Field(default_factory=dict)
+    poc_sandbox_image: str = "redloom-poc:task15"
     max_retries: int = 3
     quick_timeout_s: int = 120
     heavy_timeout_s: int = 1800

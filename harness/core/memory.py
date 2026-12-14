@@ -51,10 +51,68 @@ class MissionStore:
         schema_sql = (REPO_ROOT / "schemas" / "mission.sql").read_text(encoding="utf-8")
         with self._connect() as conn:
             conn.executescript(schema_sql)
+            # Additive TASK-15 migration. Old addon inserts retain legacy fidelity.
+            traffic_cols = {r[1] for r in conn.execute("PRAGMA table_info(captured_traffic)")}
+            for name, declaration in {
+                "source": "TEXT NOT NULL DEFAULT 'proxy_capture'",
+                "run_id": "TEXT", "replay_id": "TEXT", "correlation_id": "TEXT",
+                "request_fidelity": "TEXT NOT NULL DEFAULT 'legacy'",
+                "response_hash": "TEXT", "hash_scope": "TEXT NOT NULL DEFAULT 'unknown'",
+            }.items():
+                if name not in traffic_cols:
+                    conn.execute(f"ALTER TABLE captured_traffic ADD COLUMN {name} {declaration}")
+            conn.execute("CREATE INDEX IF NOT EXISTS idx_traffic_replay ON captured_traffic(mission_id, replay_id)")
             # Migration: technique-tier column for deep iterative loop hypotheses (safe on re-run).
             cols = {r[1] for r in conn.execute("PRAGMA table_info(hypotheses)").fetchall()}
             if "tier" not in cols:
                 conn.execute("ALTER TABLE hypotheses ADD COLUMN tier INTEGER NOT NULL DEFAULT 1")
+
+    # --- TASK-15 immutable experiment history ---
+    def get_captured_traffic(self, mission_id: str, traffic_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT * FROM captured_traffic WHERE mission_id=? AND id=?", (mission_id, traffic_id)).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        result["request_headers"] = json.loads(result.get("request_headers_json") or "{}")
+        result["response_headers"] = json.loads(result.get("response_headers_json") or "{}")
+        return result
+
+    def save_http_replay(self, mission_id: str, replay_id: str, payload: dict[str, Any], capture: dict[str, Any] | None = None) -> None:
+        with self._connect() as conn:
+            if capture:
+                cur = conn.execute("""INSERT INTO captured_traffic
+                    (mission_id, account_label, timestamp, protocol, method, url, normalized_path,
+                     request_headers_json, request_body, response_status, response_headers_json,
+                     response_body_excerpt, source, run_id, replay_id, correlation_id, request_fidelity, response_hash, hash_scope)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                    (mission_id, capture['account'], utc_now_iso(), capture['protocol'], capture['method'], capture['url'],
+                     capture['path'], json.dumps(capture['headers']), capture['body'], payload['status'],
+                     json.dumps(payload['headers']), payload['body'], capture['source'], capture.get('run_id'), replay_id,
+                     replay_id, 'redacted', payload['body_hash'], payload['hash_scope']))
+                payload['capture_id'] = int(cur.lastrowid)
+            conn.execute("INSERT INTO http_replays (id, mission_id, traffic_id, baseline_id, created_at, payload_json) VALUES (?, ?, ?, ?, ?, ?)",
+                         (replay_id, mission_id, payload.get('traffic_id'), payload.get('baseline_replay_id'), utc_now_iso(), json.dumps(payload)))
+
+    def get_http_replay(self, mission_id: str, replay_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT payload_json FROM http_replays WHERE mission_id=? AND id=?", (mission_id, replay_id)).fetchone()
+        return json.loads(row[0]) if row else None
+
+    def list_http_replays(self, mission_id: str, limit: int = 100) -> list[dict[str, Any]]:
+        with self._connect() as conn:
+            rows = conn.execute("SELECT payload_json FROM http_replays WHERE mission_id=? ORDER BY created_at DESC LIMIT ?", (mission_id, min(max(limit, 1), 500))).fetchall()
+        return [json.loads(row[0]) for row in rows]
+
+    def save_poc_run(self, mission_id: str, run_id: str, payload: dict[str, Any]) -> None:
+        with self._connect() as conn:
+            conn.execute("INSERT INTO poc_runs VALUES (?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET payload_json=excluded.payload_json",
+                         (run_id, mission_id, utc_now_iso(), json.dumps(payload)))
+
+    def get_poc_run(self, mission_id: str, run_id: str) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT payload_json FROM poc_runs WHERE mission_id=? AND id=?", (mission_id, run_id)).fetchone()
+        return json.loads(row[0]) if row else None
 
     # --- Missions ---
     def create_mission(

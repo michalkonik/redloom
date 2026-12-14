@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from harness.adapters.http_repeater import HttpReplayAdapter, PocSandboxAdapter
 from harness.adapters.auth import AuthFuzzAdapter
 from harness.adapters.authz import AutorizeEngineAdapter
 from harness.adapters.base import GenericCliAdapter, ToolAdapter
@@ -68,6 +69,8 @@ class AdapterRegistry:
             JsReverseAdapter(),
             AuthFuzzAdapter(),
             AutorizeEngineAdapter(),
+            HttpReplayAdapter(),
+            PocSandboxAdapter(),
             JwtToolAdapter(),
             SchemathesisAdapter(),
             StrixCtlAdapter(),

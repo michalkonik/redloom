@@ -59,6 +59,8 @@ class ToolRunner:
         replay_below_floor: Callable[[], bool] | None = None,
         extra_env_overrides: dict[str, str] | None = None,
     ) -> None:
+        self._http_replay_service = None
+        self._poc_manager = None
         self.config = config
         self.store = store
         self.scope_guard = scope_guard
@@ -77,6 +79,61 @@ class ToolRunner:
         self._on_heartbeat = on_heartbeat
         self._extra_env_overrides: dict[str, str] = dict(extra_env_overrides or {})
 
+    def http_service(self):
+        """One trusted transport per mission; never accept mission paths from manifests."""
+        if self._http_replay_service is None:
+            from harness.tools.http_repeater import ReplayService
+            self._http_replay_service = ReplayService(
+                self.store, self.scope_guard, program_key=self.config.http_program_key,
+                program_writes=self.config.http_program_writes,
+                mission_writes=self.config.http_mission_writes,
+                required_headers=self.config.http_required_headers,
+                enabled=self.config.http_replay_enabled)
+        return self._http_replay_service
+
+    def sandbox_manager(self):
+        if self._poc_manager is None:
+            from harness.tools.poc_sandbox import SandboxManager
+            self._poc_manager = SandboxManager(self.http_service(), enabled=self.config.poc_sandbox_enabled,
+                                               image=self.config.poc_sandbox_image)
+        return self._poc_manager
+
+    def close_http_tools(self):
+        if self._poc_manager:
+            self._poc_manager.close()
+        if self._http_replay_service:
+            self._http_replay_service.close()
+
+    async def _exec_http_experiment(self, adapter, args):
+        from harness.core.http_experiments import ExperimentError, MAX_INPUT, ReplayManifest
+        from harness.tools.poc_sandbox import SandboxSpec
+        try:
+            if len(args) != 2 or args[0] != '--manifest':
+                raise ExperimentError('INVALID_REQUEST', 'Only --manifest mission-relative.json is accepted')
+            root = self.store.mission_dir.resolve()
+            path = (root / args[1]).resolve()
+            if not path.is_relative_to(root) or path.stat().st_size > MAX_INPUT:
+                raise ExperimentError('INVALID_REQUEST')
+            data = path.read_bytes()
+            if adapter.name == 'http_replay':
+                manifest = ReplayManifest.model_validate_json(data)
+                result = await asyncio.to_thread(self.http_service().replay, manifest)
+            else:
+                spec = SandboxSpec.model_validate_json(data)
+                manager = self.sandbox_manager()
+                run = await asyncio.to_thread(manager.start, spec)
+                try:
+                    while run['run_id'] in manager._active:
+                        await asyncio.sleep(0.05)
+                except asyncio.CancelledError:
+                    manager.cancel(run['run_id'])
+                    raise
+                result = self.store.get_poc_run(self.scope_guard.allowlist.mission_id, run['run_id'])
+            return (0 if not result.get('error_kind') and result.get('status') not in ('FAILED','TERMINATED') else 1,
+                    json.dumps({'signals': result, 'candidate_findings': []}), '', False)
+        except (ValueError, OSError, ScopeViolationError) as exc:
+            return 1, json.dumps({'signals': {'error_kind': getattr(exc, 'kind', 'INVALID_REQUEST')}}), '', False
+
     def set_extra_env_overrides(self, overrides: dict[str, str]) -> None:
         """Update secret/session environment variables injected into tool subprocesses (never logged)."""
         self._extra_env_overrides.update({str(k): str(v) for k, v in overrides.items() if v is not None and str(v) != ""})
@@ -92,6 +149,8 @@ class ToolRunner:
         args: list[str],
         timeout_s: float,
     ) -> tuple[int, str, str, bool]:
+        if adapter.name in ('http_replay', 'poc_sandbox_exec') and self._custom_executor is None:
+            return await self._exec_http_experiment(adapter, args)
         if self._custom_executor is not None:
             return await self._custom_executor(adapter, target, args, timeout_s)
 
@@ -229,7 +288,7 @@ class ToolRunner:
         last_result: StructuredToolResult | None = None
         last_hash = compute_command_hash(action.tool, action.target, current_args)
 
-        for attempt in range(1, self.config.max_retries + 1):
+        for attempt in range(1, (1 if adapter.name in ("http_replay", "poc_sandbox_exec") else self.config.max_retries) + 1):
             last_hash = compute_command_hash(action.tool, action.target, current_args)
 
             # 1. Hard scope-guard + non-destructive check BEFORE anything else
@@ -239,6 +298,7 @@ class ToolRunner:
                     target=action.target,
                     args=current_args,
                     intrusive=(action.risk_level == RiskLevel.INTRUSIVE),
+                    apply_rate_limit=adapter.name not in ("http_replay", "poc_sandbox_exec"),
                 )
             except ScopeViolationError as exc:
                 res = StructuredToolResult(
