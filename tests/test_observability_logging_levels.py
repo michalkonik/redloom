@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -14,6 +15,8 @@ from harness.core.event_log import EventCategory, EventSeverity, EventLogger, no
 
 
 def _read(path) -> list[dict[str, Any]]:
+    if not Path(path).exists():
+        return []
     rows = []
     with open(path, encoding="utf-8") as fh:
         for line in fh:
@@ -245,3 +248,28 @@ class TestRunnerToolEvents:
         assert rows[0]["severity"] == "DEBUG"
         assert rows[0]["details"]["stdout_tail"] == "Found: 1 open port 80"
         assert rows[0]["details"]["artifact"].endswith("httpx.log")
+
+
+class TestConsoleMirror:
+    """Console mirroring (logging.console=true is the shipped default) must not break emits."""
+
+    def test_console_true_keeps_records_and_mirrors_without_error(self, tmp_path, caplog):
+        import logging
+
+        ev = EventLogger(tmp_path / "events.jsonl", min_level="INFO", console=True)
+        with caplog.at_level(logging.DEBUG, logger="redloom"):
+            rec = ev.info(EventCategory.TOOL, "X_CONSOLE", "hello console")
+        assert rec.seq == 1
+        rows = _read(tmp_path / "events.jsonl")
+        assert len(rows) == 1
+        assert rows[0]["event_code"] == "X_CONSOLE"
+        assert any("X_CONSOLE" in r.getMessage() for r in caplog.records)
+
+    def test_console_true_drops_below_level_without_error(self, tmp_path, caplog):
+        import logging
+
+        ev = EventLogger(tmp_path / "events.jsonl", min_level="INFO", console=True)
+        with caplog.at_level(logging.DEBUG, logger="redloom"):
+            ev.debug(EventCategory.TOOL, "X_CONSOLE_DROP", "should vanish")
+        assert _read(tmp_path / "events.jsonl") == []
+        assert not any("X_CONSOLE_DROP" in r.getMessage() for r in caplog.records)

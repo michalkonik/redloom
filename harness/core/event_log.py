@@ -199,7 +199,8 @@ class EventLogger:
         cat = category.value if isinstance(category, EventCategory) else str(category).upper()
         if SEVERITY_ORDER.get(sev, 0) < SEVERITY_ORDER[self.min_level]:
             # Write-time level filter: below-threshold records are dropped entirely.
-            self._dropped_below_level += 1
+            with self._lock:
+                self._dropped_below_level += 1
             return EventRecord(
                 event_id="evt-dropped",
                 run_id=self.run_id,
@@ -241,7 +242,7 @@ class EventLogger:
             except Exception:
                 pass
         if self.console:
-            logging.getLogger("redloom").log(_PY_LOG_LEVELS.get(sev, logging.INFO), "[%s/%s] %s", cat, code, message)
+            logging.getLogger("redloom").log(_PY_LOG_LEVELS.get(sev, logging.INFO), "[%s/%s] %s", cat, event_code, message)
         return rec
 
     def debug(self, category: EventCategory | str, code: str, msg: str, **kw: Any) -> EventRecord:

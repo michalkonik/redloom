@@ -1415,6 +1415,16 @@ class MissionOrchestrator:
                         "artifact": result.artifact_path,
                     },
                 )
+                if not verified:
+                    # INFO-visible trace so zero-finding verifier passes are still auditable.
+                    self.event_logger.info(
+                        EventCategory.VERIFIER,
+                        "VERIFY_NO_FINDINGS",
+                        f"Verifier on {action.tool} result (step {self.step_num}) found 0 findings (error_kind={result.error_kind or 'none'})",
+                        mission_id=self.mission_id,
+                        component=action.component,
+                        details={"tool": action.tool, "error_kind": result.error_kind},
+                    )
             eval_rep = await self.learner.evaluate_and_commit(
                 mission_id=self.mission_id,
                 step_num=self.step_num,
