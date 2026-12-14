@@ -32,8 +32,23 @@ class NucleiAdapter(ToolAdapter):
         tools_root: Path | None = None,
         env_overrides: dict[str, str] | None = None,
     ) -> tuple[list[str], dict[str, str]]:
-        """Nuclei requires -u <target> (ignores bare positional URLs) and -jsonl (v3 removed -json)."""
-        normalized_args = ["-jsonl" if a in ("-json", "--json") else a for a in args]
+        """Nuclei requires -u <target> (ignores bare positional URLs) and -jsonl (v3 removed -json).
+
+        Also translates unsupported generic ``--stealth`` / ``-stealth`` flags into
+        nuclei's native rate-limit / concurrency flags so nuclei never exits 2.
+        """
+        normalized_args: list[str] = []
+        wants_stealth = False
+        for a in args:
+            if a in ("--stealth", "-stealth"):
+                wants_stealth = True
+                continue
+            normalized_args.append("-jsonl" if a in ("-json", "--json") else a)
+        if wants_stealth:
+            if "-rl" not in normalized_args and "-rate-limit" not in normalized_args:
+                normalized_args = ["-rl", "2", *normalized_args]
+            if "-c" not in normalized_args and "-concurrency" not in normalized_args:
+                normalized_args = ["-c", "2", *normalized_args]
         cmd = self.resolve_binary(tools_root) + normalized_args
         has_target_flag = any(a in ("-u", "-target", "-l", "-list") for a in normalized_args)
         if target and not has_target_flag:

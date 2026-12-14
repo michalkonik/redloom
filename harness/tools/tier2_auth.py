@@ -487,14 +487,31 @@ def mode_bootstrap(target: str, client, *, timeout_s: float, deadline: float, st
         signals["openapi_spec"] = spec["spec_url"]
 
     # 3) JS mining (also yields a Firebase key candidate).
+    _FIREBASE_SDK_PATH_PREFIXES = (
+        "/v1/accounts:",
+        "/v2/accounts:",
+        "/v2/recaptchaconfig",
+        "/v2/passwordpolicy",
+        "/v1/projects",
+        "/v1/token",
+    )
     literals, templates, fb_key = _mine_js_routes(target, client, deadline, pause, signals)
+    firebase_sdk_paths_filtered = 0
+    is_googleapis = "googleapis.com" in origin.lower()
     for lit in literals:
+        low_lit = "/" + lit.lstrip("/").lower()
+        if not is_googleapis and any(low_lit.startswith(p) for p in _FIREBASE_SDK_PATH_PREFIXES):
+            firebase_sdk_paths_filtered += 1
+            continue
         endpoints.append(urljoin(origin + "/", lit.lstrip("/")))
         assets.append({"type": "endpoint", "identifier": endpoints[-1], "detail": "js-route-literal"})
         if re.search(r"(?:register|signup|sign-?up)", lit, re.IGNORECASE):
             register_paths.insert(0, lit)
         if re.search(r"(?:login|signin|session)", lit, re.IGNORECASE):
             login_paths.insert(0, lit)
+    if firebase_sdk_paths_filtered:
+        signals["firebase_auth_sdk_detected"] = True
+        signals["firebase_sdk_paths_filtered"] = firebase_sdk_paths_filtered
     if fb_key:
         params.append("firebase_api_key")
         signals["firebase_key_fingerprint"] = _fingerprint(fb_key)

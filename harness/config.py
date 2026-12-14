@@ -108,6 +108,7 @@ class MissionConfig(BaseModel):
     # Operators may explicitly set max_hours / max_iterations per mission or in config.yaml.
     default_max_hours: float | None = None
     compaction_interval_tries: int = 8
+    reflection_interval_tries: int = 6
     max_hypothesis_attempts: int = 5
     max_synthesis_rounds: int = 15
     global_stagnation_tries: int = 25

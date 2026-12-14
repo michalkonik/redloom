@@ -30,6 +30,7 @@ from harness.core.memory import ContextCompiler, MissionStore, PlaybookMemorySto
 from harness.core.planner import HypothesisPlanner, detect_command_type
 from harness.core.profile_library import ProfileLibrary
 from harness.core.profiler import TargetProfiler
+from harness.core.reflector import MissionReflector
 from harness.core.resource_guard import MemorySnapshot, ResourceGuard
 from harness.core.runner import ToolExecutorFn, ToolRunner
 from harness.core.verifiers import DeterministicVerifier, EvidenceStore
@@ -152,6 +153,10 @@ class MissionOrchestrator:
             playbook_store=playbook_store,
             router=router,
             event_logger=event_logger,
+        )
+        self.reflector = MissionReflector(
+            self.store,
+            router=router,
         )
         self.runner = ToolRunner(
             config=config.runner,
@@ -448,19 +453,26 @@ class MissionOrchestrator:
                         remediation=f"Operator explicitly instructed to avoid/stop using '{t}': {msg[:180]}",
                     )
 
-        # Infer the best target layer for the operator's corrective hypothesis
+        # Infer the best target layer for the operator's corrective hypothesis,
+        # ignoring tool names that the operator explicitly asked to STOP/AVOID.
+        scrubbed_low = low
+        for avoided in avoided_tools:
+            scrubbed_low = re.sub(rf"\b{re.escape(avoided)}\b", "", scrubbed_low)
+
         focus_layer = "web_probe"
-        if any(k in low for k in ("auth_fuzz", "tier", "pro", "lite", "bola", "idor", "mass_assign", "privilege", "escalat", "account", "login", "jwt", "session", "logic")):
+        if any(k in scrubbed_low for k in ("auth_fuzz", "tier", "pro", "lite", "bola", "idor", "mass_assign", "privilege", "escalat", "account", "login", "jwt", "session", "logic")):
             focus_layer = "auth_fuzz"
-        elif any(k in low for k in ("api", "endpoint", "graphql", "rest", "swagger", "openapi", "arjun", "parameter", "ffuf")):
+        elif any(k in scrubbed_low for k in ("js_reverse", "bundle", "sourcemap", "webpack", "next", "chunk")):
+            focus_layer = "web_spa"
+        elif any(k in scrubbed_low for k in ("api", "endpoint", "graphql", "rest", "swagger", "openapi", "arjun", "parameter", "ffuf")):
             focus_layer = "web_recon"
-        elif any(k in low for k in ("sqli", "sqlmap", "injection")):
+        elif any(k in scrubbed_low for k in ("sqli", "sqlmap", "injection")):
             focus_layer = "web_sqli"
-        elif any(k in low for k in ("nuclei", "cve")):
+        elif any(k in scrubbed_low for k in ("nuclei", "cve")):
             focus_layer = "web_cve"
-        elif any(k in low for k in ("side_door", "portal", "admin", "subdomain")):
+        elif any(k in scrubbed_low for k in ("side_door", "portal", "admin", "subdomain")):
             focus_layer = "side_door"
-        elif any(k in low for k in ("strix", "shannon", "deep")):
+        elif any(k in scrubbed_low for k in ("strix", "shannon", "deep")):
             focus_layer = "deep_exploit"
 
         # Add a top-priority operator-directed hypothesis so the VERY NEXT iteration acts on it!
@@ -1595,6 +1607,65 @@ class MissionOrchestrator:
                         mission_id=self.mission_id,
                         component="memory",
                     )
+
+            # 7b. PERIODIC & ANOMALY-DRIVEN LLM SELF-REFLECTION LOG AUDIT
+            should_ref, ref_reason = self.reflector.should_reflect(
+                mission_id=self.mission_id,
+                step_num=self.step_num,
+                interval_tries=self.config.mission.reflection_interval_tries,
+            )
+            if should_ref:
+                ref_model = self.router.get_model_for_role("orchestrator") if self.router else "deterministic"
+                await self._set_activity(
+                    "REFLECTING",
+                    f"Auditing recent logs, progress, and strategy ({ref_reason})...",
+                    model=ref_model,
+                )
+                ref_report = await self.reflector.reflect(
+                    mission_id=self.mission_id,
+                    step_num=self.step_num,
+                    target=self.target,
+                    bounty_goal=self._bounty_goal_summary(),
+                    operator_prompt=self.prompt,
+                    trigger_reason=ref_reason,
+                )
+                if self.event_logger:
+                    self.event_logger.info(
+                        EventCategory.ORCHESTRATOR,
+                        "SELF_REFLECTION",
+                        f"Self-reflection ({ref_reason}): productive={ref_report.is_productive}, issues={len(ref_report.issues_detected)}, blocked={ref_report.tools_blocked}, added_hyps={ref_report.hypotheses_added}",
+                        mission_id=self.mission_id,
+                        component="reflector",
+                        details={
+                            "step_num": ref_report.step_num,
+                            "trigger": ref_reason,
+                            "used_llm": ref_report.used_llm,
+                            "is_productive": ref_report.is_productive,
+                            "issues_detected": ref_report.issues_detected,
+                            "tools_blocked": ref_report.tools_blocked,
+                            "hypotheses_dropped": ref_report.hypotheses_dropped,
+                            "hypotheses_added": ref_report.hypotheses_added,
+                            "operator_question": ref_report.operator_question,
+                        },
+                    )
+                if not ref_report.is_productive or ref_report.issues_detected or ref_report.operator_question:
+                    chat_md = ref_report.to_chat_markdown()
+                    self.store.add_chat_message(self.mission_id, "agent", chat_md)
+                    await self._emit_ui("chat", {"role": "agent", "content": chat_md})
+                await self._emit_ui(
+                    "self_reflection",
+                    {
+                        "step_num": ref_report.step_num,
+                        "trigger": ref_reason,
+                        "is_productive": ref_report.is_productive,
+                        "assessment": ref_report.assessment,
+                        "issues_detected": ref_report.issues_detected,
+                        "tools_blocked": ref_report.tools_blocked,
+                        "hypotheses_dropped": ref_report.hypotheses_dropped,
+                        "hypotheses_added": ref_report.hypotheses_added,
+                        "operator_question": ref_report.operator_question,
+                    },
+                )
 
             # 8. WATCHDOG
             if (self.config.mission.stop_on_bounty_earned or self.config.mission.stop_on_objective_proof) and self._bounty_earned(verified):

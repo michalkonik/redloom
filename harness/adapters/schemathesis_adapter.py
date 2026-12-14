@@ -355,6 +355,20 @@ class SchemathesisAdapter(ToolAdapter):
                 base_url = tok.split("=", 1)[1].strip()
                 i += 1
                 continue
+            if tok in ("-m", "--mode") and i + 1 < len(args):
+                raw_mode = str(args[i + 1]).strip().lower()
+                if raw_mode in ("positive", "negative", "all"):
+                    clean_flags.extend(["--mode", raw_mode])
+                else:
+                    # Clamp LLM-invented modes (e.g. 'introspection') to valid Schemathesis mode.
+                    clean_flags.extend(["--mode", "all"])
+                i += 2
+                continue
+            if tok.startswith(("--mode=", "-m=")):
+                raw_mode = tok.split("=", 1)[1].strip().lower()
+                clean_flags.extend(["--mode", raw_mode if raw_mode in ("positive", "negative", "all") else "all"])
+                i += 1
+                continue
             if tok in _PASSTHROUGH_VALUE_FLAGS and i + 1 < len(args):
                 clean_flags.extend([tok, str(args[i + 1])])
                 i += 2
@@ -624,6 +638,8 @@ class SchemathesisAdapter(ToolAdapter):
         # Schemathesis exits 1 when API failures are detected (not a tool crash).
         if exit_code == 1 and not timed_out and (candidates or meta.get("anomalies_count") or meta.get("operations_count")):
             err_kind = ""
+        elif exit_code == 2 and ("Usage: schemathesis" in clean_err or "Error: Invalid value" in clean_err or "No such option" in clean_err):
+            err_kind = "SYNTAX_ERR"
         else:
             err_kind = self.classify_error(exit_code, clean_out, clean_err, timed_out=timed_out)
 

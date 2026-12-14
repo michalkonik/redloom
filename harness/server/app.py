@@ -869,7 +869,7 @@ def create_app(
     @app.post("/api/profiles/sync")
     async def sync_profiles_repo():
         pull_res = await asyncio.to_thread(rt.profile_library.pull_from_remote)
-        push_res = await asyncio.to_thread(rt.profile_library.sync_to_remote, "", "manual sync")
+        push_res = await asyncio.to_thread(rt.profile_library.sync_to_remote, "", "manual sync", force=True)
         return {
             "pull": pull_res,
             "push": push_res,

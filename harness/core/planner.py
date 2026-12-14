@@ -740,19 +740,77 @@ class HypothesisPlanner:
                 seen.setdefault(name, None)
         return list(seen)
 
+    def _blocked_tools(self, mission_id: str, component: str = "") -> set[str]:
+        """Return canonical + alias tool names blocked by TOOL_AVOID constraints."""
+        blocked: set[str] = set()
+        constraints = list(self.store.list_constraints(mission_id, scope_key="*"))
+        if component:
+            constraints += list(self.store.list_constraints(mission_id, scope_key=component))
+        for c in constraints:
+            if str(c.get("constraint_type") or "").upper() != "TOOL_AVOID":
+                continue
+            raw = str(c.get("pattern") or "").strip().lower()
+            if not raw:
+                continue
+            blocked.add(raw)
+            if self.adapters is not None:
+                try:
+                    adapter = self.adapters.get(raw)
+                    if adapter is not None:
+                        blocked.add(adapter.name.lower())
+                        for al in getattr(adapter, "aliases", ()) or ():
+                            blocked.add(str(al).lower())
+                except Exception:
+                    pass
+        return blocked
+
+    def _is_tool_blocked(self, tool_name: str, blocked: set[str]) -> bool:
+        if not blocked:
+            return False
+        low = (tool_name or "").strip().lower()
+        if low in blocked:
+            return True
+        if self.adapters is not None:
+            try:
+                adapter = self.adapters.get(low)
+                if adapter is not None and adapter.name.lower() in blocked:
+                    return True
+            except Exception:
+                pass
+        return False
+
+    def _apply_stealth(self, tool_name: str, args: list[str]) -> list[str]:
+        """Apply adapter-native stealth flags instead of blindly appending --stealth."""
+        if self.adapters is not None:
+            try:
+                adapter = self.adapters.get(tool_name)
+                if adapter is not None and hasattr(adapter, "to_stealth_args"):
+                    return list(adapter.to_stealth_args(list(args)))
+            except Exception:
+                pass
+        # Only append --stealth to built-in Python probes known to accept it.
+        builtin_stealth = {
+            "http_probe", "auth_fuzz", "side_door_probe", "surface_intel", "api_exhaustion",
+        }
+        if tool_name in builtin_stealth and "--stealth" not in args:
+            return [*args, "--stealth"]
+        return list(args)
+
     def _deterministic_plan(
         self,
         hypothesis: dict[str, Any],
         target: str,
         past_tries: list[dict[str, Any]],
         lessons: list[dict[str, Any]],
+        blocked_tools: set[str] | None = None,
     ) -> PlannedAction:
         layer = str(hypothesis["layer"])
         component = str(hypothesis["component"])
         attempt_idx = len(past_tries)
         tier = int(hypothesis.get("tier") or 1)
+        blocked = blocked_tools or set()
         variation = _tiered_variation(layer, tier, attempt_idx)
-        if variation is not None and not self._tool_available(variation[0]):
+        if variation is not None and (not self._tool_available(variation[0]) or self._is_tool_blocked(variation[0], blocked)):
             variation = None
         if variation is not None:
             tool, args, risk, hint = variation
@@ -760,8 +818,8 @@ class HypothesisPlanner:
             has_waf_lesson = any(
                 "waf" in str(l["lesson_text"]).lower() or "rate" in str(l["lesson_text"]).lower() for l in lessons
             )
-            if has_waf_lesson and layer in ("web_recon", "web_cve", "web_probe", "web_sqli", "api_surface") and "--stealth" not in args:
-                args.append("--stealth")
+            if has_waf_lesson and layer in ("web_recon", "web_cve", "web_probe", "web_sqli", "api_surface"):
+                args = self._apply_stealth(tool, args)
                 risk = RiskLevel.LOW
             return PlannedAction(
                 hypothesis_id=int(hypothesis["id"]),
@@ -817,6 +875,7 @@ class HypothesisPlanner:
 
         bad_flags: set[tuple[str, str]] = set()
         waf_limited = False
+        blocked_tools = self._blocked_tools(mission_id, str(hypothesis["component"]))
         for c in self.store.list_constraints(mission_id, scope_key=str(hypothesis["component"])) + self.store.list_constraints(mission_id, scope_key="*"):
             ctype = str(c.get("constraint_type"))
             pat = str(c.get("pattern") or "")
@@ -833,7 +892,7 @@ class HypothesisPlanner:
             if not table:
                 break
             tool, args, risk, hint = table[idx]
-            if not self._tool_available(tool):
+            if not self._tool_available(tool) or self._is_tool_blocked(tool, blocked_tools):
                 continue
             # Strip rejected BAD_FLAG entries safely (never strip core -u/--mode, and drop paired values cleanly)
             protected_flags = {"-u", "--url", "--target", "--mode"}
@@ -850,8 +909,8 @@ class HypothesisPlanner:
                 cleaned_args.append(tok)
                 ai += 1
             args = cleaned_args
-            if waf_limited and layer in ("web_recon", "web_cve", "web_probe", "web_sqli", "api_surface") and "--stealth" not in args:
-                args = args + ["--stealth"]
+            if waf_limited and layer in ("web_recon", "web_cve", "web_probe", "web_sqli", "api_surface"):
+                args = self._apply_stealth(tool, args)
                 risk = RiskLevel.LOW
             action = PlannedAction(
                 hypothesis_id=int(hypothesis["id"]),
@@ -891,6 +950,7 @@ class HypothesisPlanner:
             self.store.list_constraints(mission_id, scope_key=str(hypothesis["component"]))
             + self.store.list_constraints(mission_id, scope_key="*")
         )
+        blocked_tools = self._blocked_tools(mission_id, str(hypothesis["component"]))
         novel = self._variation_candidates(
             hypothesis=hypothesis,
             target=target,
@@ -977,14 +1037,22 @@ class HypothesisPlanner:
                     except Exception:
                         action = None
                     if action is not None:
-                        # Novelty gate: reject LLM actions that duplicate any prior try or pick missing tools.
+                        # Novelty + TOOL_AVOID gate: reject LLM actions that pick blocked/missing tools or duplicate prior tries.
                         h = compute_command_hash(action.tool, action.target, action.args)
-                        if self.store.find_try_by_hash(mission_id, h) is None and self._tool_available(action.tool):
+                        if (
+                            not self._is_tool_blocked(action.tool, blocked_tools)
+                            and self.store.find_try_by_hash(mission_id, h) is None
+                            and self._tool_available(action.tool)
+                        ):
                             return action
-                        return novel[0] if novel else self._deterministic_plan(hypothesis, target, past_tries, lessons)
+                        return novel[0] if novel else self._deterministic_plan(
+                            hypothesis, target, past_tries, lessons, blocked_tools=blocked_tools
+                        )
             except Exception:
                 pass
 
         if novel:
             return novel[0]
-        return self._deterministic_plan(hypothesis, target, past_tries, lessons)
+        return self._deterministic_plan(
+            hypothesis, target, past_tries, lessons, blocked_tools=blocked_tools
+        )

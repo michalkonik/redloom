@@ -117,14 +117,19 @@ def test_profile_library_creation_increment_and_git_sync(tmp_path: Path) -> None
     assert sync_res["ok"] is True
     assert sync_res["last_sync_status"] == "synced"
 
-    # Verify commit landed on bare remote
+    # Verify single daily commit landed on bare remote
     log_out = subprocess.run(
         ["git", "--git-dir", str(bare_remote), "log", "main", "--oneline", "-n", "2"],
         capture_output=True,
         text=True,
         check=True,
     ).stdout
-    assert f"profile({slug})" in log_out
+    assert "vault(" in log_out and "daily sync" in log_out
+
+    # A second automated sync on the same day must be deferred (no extra commit/push)
+    deferred_res = lib.sync_to_remote(slug, "second update same day")
+    assert deferred_res["ok"] is True
+    assert deferred_res["status"] == "deferred_daily_sync"
 
 
 def test_api_profiles_retest_and_chat_file_attachments(tmp_path: Path) -> None:

@@ -626,12 +626,15 @@ def mode_side_door(target: str, client: httpx.Client, *, timeout_s: float,
     for base in hosts:
         if deadline_partial:
             break
-        # Capture SPA / catch-all soft-404 baseline so an app returning 200 index.html for
-        # every unknown route never triggers false-positive side-door findings.
+        # Capture SPA / catch-all soft-404 AND WAF-403 baseline so an app returning 200 index.html
+        # or 403 Vercel/Cloudflare Security Checkpoint for every unknown route never triggers
+        # false-positive side-door endpoints or findings.
         soft404_status: int | None = None
         soft404_title = ""
         soft404_len = 0
         soft404_prefix = ""
+        waf_403_baseline = False
+        _WAF_TITLES = ("vercel security checkpoint", "just a moment", "attention required", "access denied")
         try:
             probe_r = _bounded(
                 client,
@@ -643,18 +646,29 @@ def mode_side_door(target: str, client: httpx.Client, *, timeout_s: float,
                 headers={"User-Agent": USER_AGENT},
             )
             soft404_status = probe_r.status_code
-            if soft404_status == 200:
+            if soft404_status in (200, 403, 429):
                 soft404_title = _title(probe_r.text).lower()
                 soft404_len = len(probe_r.text)
                 soft404_prefix = probe_r.text[:512].strip().lower()
+                if soft404_status in (403, 429) and (
+                    any(wt in soft404_title for wt in _WAF_TITLES)
+                    or "security checkpoint" in soft404_prefix
+                    or "cdn-cgi/challenge" in soft404_prefix
+                ):
+                    waf_403_baseline = True
+                    signals["waf_challenge_detected"] = True
                 signals["spa_soft404_baseline"] = {
                     "host": base,
                     "status": soft404_status,
                     "title": soft404_title,
                     "body_len": soft404_len,
+                    "waf_403_baseline": waf_403_baseline,
                 }
         except Exception:
             pass
+
+        if waf_403_baseline:
+            continue
 
         for path in SIDE_DOOR_PATHS:
             if _expired(deadline):
@@ -666,13 +680,16 @@ def mode_side_door(target: str, client: httpx.Client, *, timeout_s: float,
                              follow_redirects=True, headers={"User-Agent": USER_AGENT})
             except Exception:
                 continue
-            if r.status_code == 200 and soft404_status == 200:
+            if soft404_status in (200, 403) and r.status_code == soft404_status:
                 cur_title = _title(r.text).lower()
                 cur_len = len(r.text)
                 cur_prefix = r.text[:512].strip().lower()
                 near_same_len = soft404_len > 0 and abs(cur_len - soft404_len) <= max(64, int(soft404_len * 0.05))
                 if (cur_prefix and cur_prefix == soft404_prefix) or (cur_title and cur_title == soft404_title and near_same_len):
                     continue
+            if r.status_code == 403 and any(wt in _title(r.text).lower() for wt in _WAF_TITLES):
+                signals["waf_challenge_detected"] = True
+                continue
             if r.status_code in (200, 401, 403) and r.status_code != 0:
                 endpoints.append(url)
             if r.status_code != 200:
