@@ -19,6 +19,7 @@ from harness.adapters.code_and_host import (
     TrivyAdapter,
 )
 from harness.adapters.hexstrike import HexStrikeAdapter
+from harness.adapters.js_reverse import JsReverseAdapter
 from harness.adapters.jwt_adapter import JwtToolAdapter
 from harness.adapters.network import NetExecAdapter, NmapAdapter, TestSSLAdapter
 from harness.adapters.schemathesis_adapter import SchemathesisAdapter
@@ -63,6 +64,7 @@ class AdapterRegistry:
             SqlmapAdapter(),
             HttpProbeAdapter(),
             BrowserCrawlerAdapter(),
+            JsReverseAdapter(),
             AuthFuzzAdapter(),
             JwtToolAdapter(),
             SchemathesisAdapter(),
