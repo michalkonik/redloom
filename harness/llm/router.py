@@ -486,7 +486,7 @@ class LlamaSwapRouter:
                     "snippet": (content or reasoning)[:200],
                 },
             )
-        return LLMResponse(
+        response = LLMResponse(
             content=content,
             model_used=used_model,
             requested_model=requested_model,
@@ -496,6 +496,81 @@ class LlamaSwapRouter:
             completion_tokens=int(usage.get("completion_tokens", 0)),
             parsed_json=parsed,
         )
+        self._log_decision(
+            role=role,
+            requested_model=requested_model,
+            response=response,
+            finish_reason=finish_reason,
+            reasoning=reasoning,
+            messages=messages,
+            json_schema=json_schema,
+            temperature=temperature,
+            max_tokens=effective_max_tokens,
+            disable_thinking=disable_thinking,
+        )
+        return response
+
+    def _log_decision(
+        self,
+        *,
+        role: str,
+        requested_model: str,
+        response: LLMResponse,
+        finish_reason: str,
+        reasoning: str,
+        messages: list[dict[str, str]],
+        json_schema: dict[str, Any] | None,
+        temperature: float,
+        max_tokens: int,
+        disable_thinking: bool,
+    ) -> None:
+        """Every LLM decision is logged at BOTH levels: concise INFO always, full DEBUG detail.
+
+        These records are mined offline to improve the harness, so the INFO summary keeps the
+        model, outcome and a short excerpt of the model's actual answer; DEBUG adds the full
+        prompt, raw content, reasoning trace and parsed JSON (each field clipped).
+        """
+        if self._event_logger is None:
+            return
+        el = self._event_logger
+        decision_excerpt = (response.content or reasoning or "").strip()
+        json_state = "n/a" if json_schema is None else ("parsed" if response.parsed_json is not None else "unparsed")
+        summary = (
+            f"LLM decision [{role}] model={response.model_used}"
+            + (f" (fallback from {requested_model})" if response.fell_back_from_refusal else "")
+            + f" finish={finish_reason or 'stop'} json={json_state}"
+            + f" tokens={response.prompt_tokens}+{response.completion_tokens}"
+        )
+        try:
+            el.decision(
+                EventCategory.LLM,
+                "LLM_DECISION",
+                summary,
+                concise={
+                    "role": role,
+                    "requested_model": requested_model,
+                    "model_used": response.model_used,
+                    "fell_back_from_refusal": response.fell_back_from_refusal,
+                    "finish_reason": finish_reason,
+                    "json": json_state,
+                    "prompt_tokens": response.prompt_tokens,
+                    "completion_tokens": response.completion_tokens,
+                    "decision_excerpt": decision_excerpt[:280],
+                },
+                detailed={
+                    "temperature": temperature,
+                    "max_tokens": max_tokens,
+                    "disable_thinking": disable_thinking,
+                    "json_schema_title": (json_schema or {}).get("title", "") if json_schema else "",
+                    "messages": messages,
+                    "content": response.content,
+                    "reasoning": reasoning,
+                    "parsed_json": response.parsed_json,
+                },
+                component="llm_router",
+            )
+        except Exception:
+            pass  # logging must never break the LLM path
 
     @staticmethod
     def _extract_message_parts(data: dict[str, Any]) -> tuple[str, str, str]:

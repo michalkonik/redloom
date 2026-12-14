@@ -1,6 +1,15 @@
 # RedLoom — Local Cybersecurity Assessment Harness Configuration
 # All AI calls remain strictly local via llama-swap (zero cloud APIs).
 
+logging:
+  # Log level for events.jsonl + console mirror + UI stream:
+  #   INFO  = normal operation (concise records; every LLM decision still logged concisely)
+  #   DEBUG = development / tuning / troubleshooting (adds tool argv+output excerpts,
+  #           full LLM prompts, raw content, reasoning traces, parsed JSON)
+  level: "INFO"
+  console: true                    # mirror events to stderr while the harness runs
+  debug_detail_max_chars: 4000     # clip per-field cap for DEBUG detail strings
+
 server:
   host: "127.0.0.1"          # Loopback only; non-loopback binds are refused in code
   port: 8787

@@ -11,7 +11,7 @@ from pathlib import Path
 import uvicorn
 
 from harness.config import LLMConfig, REPO_ROOT, load_config
-from harness.core.event_log import EventLogger
+from harness.core.event_log import configure_console_logging, EventLogger
 from harness.core.host_doctor import HostDoctor
 from harness.core.onboarding import OnboardingOrchestrator
 from harness.core.startup_diagnostics import StartupDiagnosticsAnalyzer, apply_config_proposal
@@ -37,8 +37,8 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     rt: HarnessRuntime = app.state.runtime
     preview_report = StartupDiagnosticsAnalyzer(rt.event_logger, cfg).analyze_previous_run(emit_event=False)
     print(preview_report.format_cli_banner())
-    print(f"Starting RedLoom localhost UI at http://{cfg.server.host}:{cfg.server.port}")
-    uvicorn.run(app, host=cfg.server.host, port=cfg.server.port, log_level="info")
+    print(f"Starting RedLoom localhost UI at http://{cfg.server.host}:{cfg.server.port} (log level: {cfg.logging.level})")
+    uvicorn.run(app, host=cfg.server.host, port=cfg.server.port, log_level="debug" if cfg.logging.level == "DEBUG" else "info")
     return 0
 
 
@@ -69,7 +69,14 @@ def _cmd_setup(args: argparse.Namespace) -> int:
     cfg_path = Path(args.config) if args.config else (REPO_ROOT / "config.yaml")
     cfg = load_config(cfg_path)
     runtime_dir = HarnessRuntime._pick_writable_runtime_dir(cfg.paths.resolve_tools_root())
-    ev = EventLogger(runtime_dir / "logs" / "events.jsonl")
+    ev = EventLogger(
+        runtime_dir / "logs" / "events.jsonl",
+        min_level=cfg.logging.level,
+        console=cfg.logging.console,
+        detail_max_chars=cfg.logging.debug_detail_max_chars,
+    )
+    if cfg.logging.console:
+        configure_console_logging(cfg.logging.level)
     onb = OnboardingOrchestrator(
         config_file=cfg_path,
         state_file=runtime_dir / "setup_state.json",
@@ -138,7 +145,12 @@ def _cmd_diagnostics(args: argparse.Namespace) -> int:
     cfg_path = Path(args.config) if args.config else (REPO_ROOT / "config.yaml")
     cfg = load_config(cfg_path)
     runtime_dir = HarnessRuntime._pick_writable_runtime_dir(cfg.paths.resolve_tools_root())
-    ev = EventLogger(runtime_dir / "logs" / "events.jsonl")
+    ev = EventLogger(
+        runtime_dir / "logs" / "events.jsonl",
+        min_level=cfg.logging.level,
+        console=cfg.logging.console,
+        detail_max_chars=cfg.logging.debug_detail_max_chars,
+    )
     report = StartupDiagnosticsAnalyzer(ev, cfg).analyze_previous_run()
     print(report.format_cli_banner())
     if args.apply_all and report.proposals:
@@ -175,8 +187,18 @@ def _cmd_bench(args: argparse.Namespace) -> int:
         limit_targets=args.limit_targets,
     )
     scoreboard = Path(args.scoreboard) if args.scoreboard else DEFAULT_SCOREBOARD_PATH
+    cfg = load_config(args.config)
+    runtime_dir = HarnessRuntime._pick_writable_runtime_dir(cfg.paths.resolve_tools_root())
+    ev = EventLogger(
+        runtime_dir / "logs" / "events.jsonl",
+        min_level=cfg.logging.level,
+        console=cfg.logging.console,
+        detail_max_chars=cfg.logging.debug_detail_max_chars,
+    )
+    if cfg.logging.console:
+        configure_console_logging(cfg.logging.level)
     try:
-        rows = run_bench(options, config=load_config(args.config), scoreboard_path=scoreboard)
+        rows = run_bench(options, config=cfg, scoreboard_path=scoreboard, event_logger=ev)
     except ValueError as exc:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2

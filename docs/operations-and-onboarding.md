@@ -67,6 +67,22 @@
 
 All operational events are appended to `~/.tools/logs/events.jsonl` (or `.runtime/logs/events.jsonl` if `~/.tools` is unwritable). Each record contains `event_id`, `run_id`, `seq`, `timestamp`, `severity`, `category`, `event_code`, `mission_id`, `component`, `message`, `details`, and `remediation_hint`.
 
+### Log Levels (`logging.level`: `INFO` / `DEBUG`)
+
+`config.yaml` exposes a `logging` section controlling what is written at write time:
+
+```yaml
+logging:
+  level: "INFO"              # INFO = normal runs; DEBUG = development / tuning / troubleshooting
+  console: true               # mirror kept events to stderr while the harness runs
+  debug_detail_max_chars: 4000 # per-field clip cap for DEBUG detail strings
+```
+
+- **INFO (normal operation):** lifecycle, mission/iteration decisions (`ITERATION_EVALUATED`), every tool/attack run (`TOOL_START`, `TOOL_RESULT` with exit code, duration, error kind and finding/asset/endpoint counts), verifier outcomes (`FINDING_VERIFIED`), gate approvals, scope/RAM decisions, benchmark suite/target results (`BENCH_SUITE_START`, `BENCH_TARGET_RESULT`, `BENCH_SUITE_COMPLETE`), waves, checkpoints, self-reflections, and a **concise `LLM_DECISION` record for every LLM call** (role, model used, fallback flag, finish reason, token counts, JSON-parse state, 280-char decision excerpt).
+- **DEBUG (tuning/troubleshooting):** everything above plus `TOOL_RESULT_DETAIL` (argv, stdout/stderr tails, signals, artifact path), `VERIFY_CHECK` records, and a paired DEBUG `LLM_DECISION` detail record (full prompt messages, raw content, reasoning trace, parsed JSON — each string clipped to `debug_detail_max_chars`).
+- **LLM decisions are written at BOTH levels:** the concise INFO record is always present so decision mining works in normal runs; DEBUG only adds the deep detail pair. Records below the configured level are dropped before write and before UI subscriber fan-out (no log-file growth, no websocket chatter). `read_events(min_severity=...)` remains available for retrospective filtering.
+- Mining tip: `jq 'select(.event_code=="LLM_DECISION" and .severity=="INFO")' events.jsonl` gives the full decision ledger for harness-improvement analysis.
+
 ### Automatic Previous-Run Diagnostics (`StartupDiagnosticsAnalyzer`)
 
 On every start (`harness serve` or `harness diagnostics`), the analyzer inspects the most recent previous `run_id` and proposes concrete `config.yaml` adjustments when critical or recurring errors are detected:

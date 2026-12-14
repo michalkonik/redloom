@@ -33,6 +33,7 @@ from typing import Any, Callable, Mapping, Sequence
 
 from harness import __version__ as HARNESS_VERSION
 from harness.config import REPO_ROOT, HarnessConfig
+from harness.core.event_log import EventLogger
 from harness.core.benchmark_catalog import (
     BenchmarkCatalog,
     BenchmarkOracle,
@@ -356,9 +357,11 @@ class BenchmarkRunner:
         orchestrator_factory: OrchestratorFactory | None = None,
         reachability_check: Callable[[BenchmarkTarget], bool] | None = None,
         mission_root: Path | None = None,
+        event_logger: "EventLogger | None" = None,
     ) -> None:
         self.catalog = catalog
         self.config = config
+        self.event_logger = event_logger
         self.scoreboard_path = Path(scoreboard_path)
         self.factory = orchestrator_factory or _default_orchestrator_factory
         self.reachability_check = reachability_check or check_target_reachable
@@ -409,6 +412,7 @@ class BenchmarkRunner:
             autonomy_mode=AutonomyMode.AUTONOMOUS,
             max_hours=options.max_hours,
             on_ui_event=on_ui_event,
+            **({"event_logger": self.event_logger} if self.event_logger is not None and self.factory is _default_orchestrator_factory else {}),
         )
         run_kwargs: dict[str, Any] = {}
         if options.max_steps is not None:
@@ -443,6 +447,21 @@ class BenchmarkRunner:
 
     async def run_suite(self, options: BenchRunOptions) -> list[dict[str, str]]:
         targets = self.plan(options)
+        if self.event_logger:
+            self.event_logger.info(
+                "BENCHMARK",
+                "BENCH_SUITE_START",
+                f"Benchmark suite '{options.suite}' started with {len(targets)} target(s)",
+                component="benchmark",
+                details={
+                    "suite": options.suite,
+                    "dry_run": options.dry_run,
+                    "live": options.live,
+                    "targets": [t.id for t in targets],
+                    "max_steps": options.max_steps,
+                    "max_hours": options.max_hours,
+                },
+            )
         if options.dry_run:
             rows = []
             for t in targets:
@@ -460,13 +479,30 @@ class BenchmarkRunner:
             row = await self.run_target(target, options)
             append_rows(self.scoreboard_path, [row])
             rows.append(row)
+            if self.event_logger:
+                self.event_logger.info(
+                    "BENCHMARK",
+                    "BENCH_TARGET_RESULT",
+                    f"Benchmark target {row.get('target_id', target.id)} -> {row.get('status', 'UNKNOWN')}",
+                    component="benchmark",
+                    details=dict(row),
+                )
+        if self.event_logger:
+            self.event_logger.info(
+                "BENCHMARK",
+                "BENCH_SUITE_COMPLETE",
+                f"Benchmark suite '{options.suite}' finished: {len(rows)} row(s)",
+                component="benchmark",
+                details={"statuses": [r.get("status", "") for r in rows]},
+            )
         return rows
 
 
 def run_bench(options: BenchRunOptions, *, config: HarnessConfig | None = None,
               scoreboard_path: Path = DEFAULT_SCOREBOARD_PATH,
               orchestrator_factory: OrchestratorFactory | None = None,
-              reachability_check: Callable[[BenchmarkTarget], bool] | None = None) -> list[dict[str, str]]:
+              reachability_check: Callable[[BenchmarkTarget], bool] | None = None,
+              event_logger: EventLogger | None = None) -> list[dict[str, str]]:
     cfg = config or HarnessConfig()
     catalog = load_benchmark_catalog()
     runner = BenchmarkRunner(
@@ -475,5 +511,6 @@ def run_bench(options: BenchRunOptions, *, config: HarnessConfig | None = None,
         scoreboard_path=scoreboard_path,
         orchestrator_factory=orchestrator_factory,
         reachability_check=reachability_check,
+        event_logger=event_logger,
     )
     return asyncio.run(runner.run_suite(options))

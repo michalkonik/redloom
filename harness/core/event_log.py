@@ -3,11 +3,20 @@
 Records all significant lifecycle events, warnings, errors, and critical failures
 across runs in append-only JSONL (`events.jsonl`) with run session tracking so each
 new startup can inspect the previous run for crashes, OOM pressure, or LLM faults.
+
+Log levels (config `logging.level`): INFO for normal runs; DEBUG for development,
+tuning and troubleshooting. Records below the configured minimum severity are
+dropped at write time (not written, not fanned out to UI subscribers). LLM decisions
+use `decision()`: a concise INFO summary record is ALWAYS written, and a detailed
+DEBUG record is written additionally when DEBUG is enabled, so decision mining works
+at both levels.
 """
 
 from __future__ import annotations
 
 import json
+import logging
+import sys
 import threading
 import uuid
 from dataclasses import dataclass, field
@@ -34,6 +43,32 @@ SEVERITY_ORDER: dict[str, int] = {
     "CRITICAL": 50,
 }
 
+_PY_LOG_LEVELS: dict[str, int] = {
+    "DEBUG": logging.DEBUG,
+    "INFO": logging.INFO,
+    "WARNING": logging.WARNING,
+    "ERROR": logging.ERROR,
+    "CRITICAL": logging.CRITICAL,
+}
+
+
+def normalize_log_level(level: str) -> str:
+    lvl = str(level).strip().upper()
+    if lvl not in SEVERITY_ORDER:
+        raise ValueError(f"Unknown log level '{level}'. Must be one of {sorted(SEVERITY_ORDER)}")
+    return lvl
+
+
+def configure_console_logging(level: str) -> None:
+    """Attach a stderr StreamHandler to the 'redloom' logger (idempotent)."""
+    logger = logging.getLogger("redloom")
+    logger.setLevel(_PY_LOG_LEVELS[normalize_log_level(level)])
+    if not logger.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)-8s %(message)s", "%H:%M:%S"))
+        logger.addHandler(handler)
+    logger.propagate = False
+
 
 class EventCategory(str, Enum):
     STARTUP = "STARTUP"
@@ -49,6 +84,7 @@ class EventCategory(str, Enum):
     LEARNING = "LEARNING"
     SERVER = "SERVER"
     CONFIG = "CONFIG"
+    BENCHMARK = "BENCHMARK"
 
 
 @dataclass
@@ -84,20 +120,44 @@ class EventRecord:
 
 
 class EventLogger:
-    """Thread-safe structured JSONL event log with live subscriber callbacks."""
+    """Thread-safe structured JSONL event log with live subscriber callbacks.
+
+    `min_level` (from config `logging.level`, DEBUG or INFO) filters records at write
+    time: anything below it is neither written to events.jsonl nor fanned out to UI
+    subscribers. When `console` is True each kept record is also mirrored to the
+    'redloom' Python logger so an operator tailing the terminal sees the same stream.
+    """
 
     def __init__(
         self,
         log_path: str | Path,
         *,
         run_id: str | None = None,
+        min_level: str = "INFO",
+        console: bool = False,
+        detail_max_chars: int = 4000,
     ) -> None:
         self.path = Path(log_path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self.run_id = run_id or f"run-{uuid.uuid4().hex[:12]}"
+        self.min_level = normalize_log_level(min_level)
+        self.console = console
+        self.detail_max_chars = max(200, int(detail_max_chars))
         self._lock = threading.Lock()
         self._seq = self._load_last_seq()
         self._subscribers: list[Callable[[dict[str, Any]], None]] = []
+        self._dropped_below_level = 0
+
+    @property
+    def is_debug(self) -> bool:
+        """True when DEBUG records are being written (level <= DEBUG)."""
+        return SEVERITY_ORDER[self.min_level] <= SEVERITY_ORDER["DEBUG"]
+
+    def clip(self, value: str) -> str:
+        """Truncate a long string for log details, keeping a visible truncation marker."""
+        if len(value) <= self.detail_max_chars:
+            return value
+        return value[: self.detail_max_chars] + f"...[truncated {len(value) - self.detail_max_chars} chars]"
 
     def _load_last_seq(self) -> int:
         if not self.path.exists():
@@ -137,6 +197,23 @@ class EventLogger:
     ) -> EventRecord:
         sev = severity.value if isinstance(severity, EventSeverity) else str(severity).upper()
         cat = category.value if isinstance(category, EventCategory) else str(category).upper()
+        if SEVERITY_ORDER.get(sev, 0) < SEVERITY_ORDER[self.min_level]:
+            # Write-time level filter: below-threshold records are dropped entirely.
+            self._dropped_below_level += 1
+            return EventRecord(
+                event_id="evt-dropped",
+                run_id=self.run_id,
+                seq=0,
+                timestamp=utc_now_iso(),
+                severity=sev,
+                category=cat,
+                event_code=event_code,
+                message=message,
+                mission_id=mission_id,
+                component=component,
+                details=details or {},
+                remediation_hint=remediation_hint,
+            )
         with self._lock:
             self._seq += 1
             rec = EventRecord(
@@ -163,6 +240,8 @@ class EventLogger:
                 cb(payload)
             except Exception:
                 pass
+        if self.console:
+            logging.getLogger("redloom").log(_PY_LOG_LEVELS.get(sev, logging.INFO), "[%s/%s] %s", cat, code, message)
         return rec
 
     def debug(self, category: EventCategory | str, code: str, msg: str, **kw: Any) -> EventRecord:
@@ -179,6 +258,53 @@ class EventLogger:
 
     def critical(self, category: EventCategory | str, code: str, msg: str, **kw: Any) -> EventRecord:
         return self.emit(EventSeverity.CRITICAL, category, code, msg, **kw)
+
+    def decision(
+        self,
+        category: EventCategory | str,
+        code: str,
+        summary: str,
+        *,
+        concise: dict[str, Any],
+        detailed: dict[str, Any] | None = None,
+        mission_id: str = "",
+        component: str = "",
+    ) -> EventRecord:
+        """Log one model/agent decision at BOTH levels (owner requirement).
+
+        Always writes a concise INFO record (survives in normal runs; mineable offline).
+        When DEBUG is enabled, additionally writes a paired record with the same
+        event_code at DEBUG severity carrying the full detail payload (prompt, raw
+        output, reasoning, parsed JSON), each string clipped to detail_max_chars.
+        Returns the INFO record.
+        """
+        info_rec = self.info(
+            category, code, summary,
+            mission_id=mission_id, component=component, details=concise,
+        )
+        if self.is_debug and detailed:
+            self.debug(
+                category, code, f"[detail] {summary}",
+                mission_id=mission_id, component=component,
+                details=self._clip_details(detailed),
+            )
+        return info_rec
+
+    def _clip_details(self, details: dict[str, Any]) -> dict[str, Any]:
+        clipped: dict[str, Any] = {}
+        for k, v in details.items():
+            if isinstance(v, str):
+                clipped[k] = self.clip(v)
+            elif isinstance(v, dict):
+                clipped[k] = self._clip_details(v)
+            elif isinstance(v, list):
+                clipped[k] = [
+                    self.clip(x) if isinstance(x, str) else (self._clip_details(x) if isinstance(x, dict) else x)
+                    for x in v
+                ]
+            else:
+                clipped[k] = v
+        return clipped
 
     def mark_run_started(self, config_snapshot: dict[str, Any] | None = None) -> EventRecord:
         return self.info(

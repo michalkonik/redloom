@@ -309,6 +309,15 @@ class ToolRunner:
                     apply_rate_limit=adapter.name not in ("http_replay", "poc_sandbox_exec"),
                 )
             except ScopeViolationError as exc:
+                if self.event_logger:
+                    self.event_logger.info(
+                        EventCategory.SCOPE,
+                        "SCOPE_BLOCKED",
+                        f"Scope-guard blocked {action.tool} on {action.target}: {exc}",
+                        mission_id=mission_id,
+                        component=action.component,
+                        details={"args": current_args, "risk_level": action.risk_level.value},
+                    )
                 res = StructuredToolResult(
                     tool_name=action.tool,
                     target=action.target,
@@ -349,6 +358,14 @@ class ToolRunner:
             # 3. ResourceGuard pre-launch RAM gate
             can_run, ram_reason = self.resource_guard.can_launch_tool(action.tool)
             if not can_run:
+                if self.event_logger:
+                    self.event_logger.info(
+                        EventCategory.RAM,
+                        "TOOL_DEFERRED_RAM",
+                        f"ResourceGuard deferred {action.tool}: {ram_reason}",
+                        mission_id=mission_id,
+                        component=action.component,
+                    )
                 res = StructuredToolResult(
                     tool_name=action.tool,
                     target=action.target,
@@ -363,6 +380,15 @@ class ToolRunner:
 
             # 4. Execute tool with timeout
             t0 = time.monotonic()
+            if self.event_logger:
+                self.event_logger.info(
+                    EventCategory.TOOL,
+                    "TOOL_START",
+                    f"Step {step_num} attempt {attempt}: {action.tool} on {action.target}",
+                    mission_id=mission_id,
+                    component=action.component,
+                    details={"args": current_args, "timeout_s": timeout_s, "risk_level": action.risk_level.value},
+                )
             exit_code, stdout, stderr, timed_out = await self._exec_subprocess(
                 adapter, action.target, current_args, timeout_s
             )
@@ -385,6 +411,41 @@ class ToolRunner:
             parsed.artifact_path = str(art_path)
             parsed.artifact_sha256 = art_sha
             last_result = parsed
+
+            if self.event_logger:
+                el = self.event_logger
+                el.info(
+                    EventCategory.TOOL,
+                    "TOOL_RESULT",
+                    f"{action.tool} on {action.target} -> rc={exit_code} in {duration_s:.1f}s"
+                    + (f" error={parsed.error_kind}" if parsed.error_kind else " ok"),
+                    mission_id=mission_id,
+                    component=action.component,
+                    details={
+                        "attempt": attempt,
+                        "exit_code": exit_code,
+                        "duration_s": round(duration_s, 2),
+                        "error_kind": parsed.error_kind,
+                        "findings": len(parsed.candidate_findings),
+                        "assets": len(parsed.discovered_assets),
+                        "endpoints": len(parsed.discovered_endpoints),
+                        "summary": parsed.summary_text[:240],
+                    },
+                )
+                el.debug(
+                    EventCategory.TOOL,
+                    "TOOL_RESULT_DETAIL",
+                    f"{action.tool} raw output (step {step_num} attempt {attempt})",
+                    mission_id=mission_id,
+                    component=action.component,
+                    details={
+                        "args": current_args,
+                        "stdout_tail": el.clip(stdout[-2000:]) if stdout else "",
+                        "stderr_tail": el.clip(stderr[-2000:]) if stderr else "",
+                        "signals": parsed.signals,
+                        "artifact": parsed.artifact_path,
+                    },
+                )
 
             # 5. Failure recovery logic
             if parsed.error_kind == "SYNTAX_ERR" and not repaired_once and attempt < self.config.max_retries:

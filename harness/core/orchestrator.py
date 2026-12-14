@@ -1117,6 +1117,15 @@ class MissionOrchestrator:
             f"Wave {self.current_wave} synthesized ({reason}): {len(ids)} new/queued hypothesis(ies), "
             f"{self.iterations_counted}/{self.config.mission.min_iterations} iterations so far."
         )
+        if self.event_logger:
+            self.event_logger.info(
+                EventCategory.ORCHESTRATOR,
+                "WAVE_SYNTHESIZED",
+                msg,
+                mission_id=self.mission_id,
+                component="orchestrator",
+                details={"wave": self.current_wave, "reason": reason, "hypothesis_ids": ids, "undercovered_layers": under},
+            )
         self.store.add_chat_message(self.mission_id, "system", msg)
         await self._emit_ui("wave_synthesized", {"wave": self.current_wave, "reason": reason, "hypothesis_ids": ids})
         return ids
@@ -1392,6 +1401,20 @@ class MissionOrchestrator:
                 hypothesis_id=hid,
             )
             verified = self.verifier.verify_result(result, hypothesis_id=hid)
+            if self.event_logger:
+                self.event_logger.debug(
+                    EventCategory.VERIFIER,
+                    "VERIFY_CHECK",
+                    f"Deterministic verifier on {action.tool} result (step {self.step_num}) -> {len(verified)} finding(s)",
+                    mission_id=self.mission_id,
+                    component=action.component,
+                    details={
+                        "tool": action.tool,
+                        "error_kind": result.error_kind,
+                        "findings": [vf.title for vf in verified][:10],
+                        "artifact": result.artifact_path,
+                    },
+                )
             eval_rep = await self.learner.evaluate_and_commit(
                 mission_id=self.mission_id,
                 step_num=self.step_num,
@@ -1519,6 +1542,22 @@ class MissionOrchestrator:
                 self.global_zero_signal_streak = 0
                 for vf in verified:
                     msg = f"Verified {vf.tier.value} [{vf.severity.value}] {vf.title} on {vf.affected_asset} ({vf.verifier_type})"
+                    if self.event_logger:
+                        self.event_logger.info(
+                            EventCategory.VERIFIER,
+                            "FINDING_VERIFIED",
+                            msg,
+                            mission_id=self.mission_id,
+                            component=action.component,
+                            details={
+                                "tier": vf.tier.value,
+                                "severity": vf.severity.value,
+                                "title": vf.title,
+                                "affected_asset": vf.affected_asset,
+                                "verifier_type": vf.verifier_type,
+                                "proof_summary": str(vf.proof_summary or "")[:400],
+                            },
+                        )
                     self.store.add_chat_message(self.mission_id, "agent", msg, {"finding": vf.model_dump()})
                     await self._emit_ui("finding_verified", vf.model_dump())
                     if self.bounty_report_library is not None:
@@ -1567,6 +1606,27 @@ class MissionOrchestrator:
                     self.store.update_hypothesis(hid, attempts=attempts, status="EXHAUSTED")
                 else:
                     self.store.update_hypothesis(hid, attempts=attempts, status="PENDING")
+
+            if self.event_logger:
+                self.event_logger.info(
+                    EventCategory.ORCHESTRATOR,
+                    "ITERATION_EVALUATED",
+                    f"Iteration decision={eval_rep.ratchet_decision.value} outcome={eval_rep.outcome_class.value} "
+                    f"hyp#{hid} {action.tool} gain={eval_rep.info_gain_score}",
+                    mission_id=self.mission_id,
+                    component=action.component,
+                    details={
+                        "step_num": self.step_num,
+                        "hypothesis_id": hid,
+                        "tool": action.tool,
+                        "exit_code": result.exit_code,
+                        "error_kind": result.error_kind,
+                        "outcome_class": eval_rep.outcome_class.value,
+                        "ratchet_decision": eval_rep.ratchet_decision.value,
+                        "info_gain_score": eval_rep.info_gain_score,
+                        "lesson_learned": str(eval_rep.lesson_learned or "")[:300],
+                    },
+                )
 
             await self._emit_ui(
                 "try_recorded",
