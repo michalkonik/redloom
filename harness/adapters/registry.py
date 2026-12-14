@@ -10,6 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from harness.adapters.auth import AuthFuzzAdapter
+from harness.adapters.authz import AutorizeEngineAdapter
 from harness.adapters.base import GenericCliAdapter, ToolAdapter
 from harness.adapters.browser import BrowserCrawlerAdapter
 from harness.adapters.code_and_host import (
@@ -66,6 +67,7 @@ class AdapterRegistry:
             BrowserCrawlerAdapter(),
             JsReverseAdapter(),
             AuthFuzzAdapter(),
+            AutorizeEngineAdapter(),
             JwtToolAdapter(),
             SchemathesisAdapter(),
             StrixCtlAdapter(),

@@ -265,3 +265,25 @@ CREATE INDEX IF NOT EXISTS idx_api_endpoints_graphql ON api_endpoints(mission_id
 CREATE INDEX IF NOT EXISTS idx_harvested_ids_mission_account ON harvested_identifiers(mission_id, account_label);
 CREATE INDEX IF NOT EXISTS idx_harvested_ids_mission_name ON harvested_identifiers(mission_id, identifier_name);
 CREATE INDEX IF NOT EXISTS idx_harvested_ids_mission_value ON harvested_identifiers(mission_id, identifier_value);
+
+-- TASK-14: Autorize-style dual-account differential authorization matrix.
+-- One row per (endpoint_template, variant) replay verdict for a mission.
+CREATE TABLE IF NOT EXISTS authz_matrix (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mission_id TEXT NOT NULL,
+    endpoint_template TEXT NOT NULL,
+    variant TEXT NOT NULL,
+    class TEXT NOT NULL DEFAULT '',
+    confidence TEXT NOT NULL DEFAULT '',
+    baseline_status INTEGER NOT NULL DEFAULT 0,
+    replay_status INTEGER NOT NULL DEFAULT 0,
+    verdict TEXT NOT NULL CHECK (verdict IN ('ALLOW', 'DENY', 'PENDING')),
+    diff_summary TEXT NOT NULL DEFAULT '',
+    evidence_ids_json TEXT NOT NULL DEFAULT '[]',
+    updated_at TEXT NOT NULL,
+    UNIQUE(mission_id, endpoint_template, variant),
+    FOREIGN KEY (mission_id) REFERENCES missions(id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_authz_matrix_mission ON authz_matrix(mission_id, verdict);
+CREATE INDEX IF NOT EXISTS idx_authz_matrix_class ON authz_matrix(mission_id, class);
