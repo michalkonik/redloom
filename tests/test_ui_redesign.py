@@ -39,6 +39,10 @@ def test_ui_consolidated_four_tabs_and_composer_settings() -> None:
     assert 'id="overview-coverage-bars"' in html
     assert 'id="overview-approvals-wrap"' in html
 
+    # Assisted Session Broker (i) info button & popup modal
+    assert 'id="btn-sessions-info"' in html
+    assert 'id="sessions-info-modal"' in html
+
 
 def test_ui_css_enforces_overflow_containment() -> None:
     css = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
@@ -47,6 +51,7 @@ def test_ui_css_enforces_overflow_containment() -> None:
     assert "minmax(min(200px, 100%), 1fr)" in css
     assert "minmax(min(260px, 100%), 1fr)" in css
     assert ".msg .chat-md" in css
+    assert "flex-shrink: 0;" in css
 
 
 def test_context_window_api_endpoint(tmp_path: Path) -> None:
