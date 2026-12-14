@@ -112,7 +112,7 @@ class TestOffensiveModes:
 
 class TestConfigAndSchema:
     def test_config_default_mode_validated(self) -> None:
-        assert HarnessConfig().offensive.default_mode == "posture"
+        assert HarnessConfig().offensive.default_mode == "aggressive"
         with pytest.raises(ValidationError):
             HarnessConfig.model_validate({"offensive": {"default_mode": "nope"}})
 

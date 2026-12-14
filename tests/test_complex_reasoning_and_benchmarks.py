@@ -19,6 +19,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import urlparse
@@ -85,7 +86,7 @@ def test_cli_bench_dry_run_supports_external_and_reasoning_suites(tmp_path: Path
     for suite in ("external", "reasoning"):
         proc = subprocess.run(
             [
-                str(REPO_ROOT / ".venv" / "bin" / "python"),
+                sys.executable,
                 "-m",
                 "harness.cli",
                 "bench",

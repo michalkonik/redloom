@@ -1,0 +1,89 @@
+{
+  "operation": "GET /workshop/api/mechanic/mechanic_report",
+  "method": "GET",
+  "path_template": "/workshop/api/mechanic/mechanic_report",
+  "fingerprint": "103517fc",
+  "case_id": "SAAv3Z",
+  "code_sample": "curl -X GET -H 'Authorization: [Filtered]' -H 'Cookie: chat_session_id=[Filtered]' http://127.0.0.1:18888/workshop/api/mechanic/mechanic_report",
+  "sequence": [
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:18888/workshop/api/mechanic/mechanic_report",
+      "url_template": "http://127.0.0.1:18888/workshop/api/mechanic/mechanic_report",
+      "headers": {
+        "User-Agent": "schemathesis/4.35.3",
+        "Accept-Encoding": "gzip, deflate, zstd",
+        "Accept": "*/*",
+        "Connection": "keep-alive",
+        "Authorization": "[Filtered]",
+        "Cookie": "chat_session_id=[Filtered]",
+        "X-Schemathesis-TestCaseId": "SAAv3Z"
+      },
+      "response": {
+        "status_code": 500,
+        "headers": {
+          "server": "openresty/1.27.1.2",
+          "date": "Mon, 14 Dec 2026 15:20:51 GMT",
+          "content-type": "text/html; charset=utf-8",
+          "transfer-encoding": "chunked",
+          "connection": "keep-alive",
+          "vary": "origin, Cookie",
+          "x-frame-options": "DENY",
+          "x-content-type-options": "nosniff",
+          "referrer-policy": "same-origin",
+          "cross-origin-opener-policy": "same-origin"
+        },
+        "body": "\n<!doctype html>\n<html lang=\"en\">\n<head>\n  <title>Server Error (500)</title>\n</head>\n<body>\n  <h1>Server Error (500)</h1><p></p>\n</body>\n</html>\n"
+      },
+      "link": null,
+      "checks": [
+        {
+          "name": "not_a_server_error",
+          "status": "failure",
+          "message": "Server error"
+        }
+      ],
+      "meta": {
+        "generation": {
+          "time": 8.244600030593574e-05,
+          "mode": "positive"
+        },
+        "components": {},
+        "phase": {
+          "name": "fuzzing",
+          "data": {
+            "type": "FuzzingPhaseData",
+            "description": "Positive test case",
+            "location": null,
+            "parameter": null,
+            "parameter_location": null,
+            "mutations": []
+          }
+        },
+        "pool_draws": [],
+        "pool_misses": [],
+        "semantic_draws": [],
+        "dictionary_draws": [],
+        "constants_draws": [],
+        "raw_containers": {}
+      },
+      "path": "/workshop/api/mechanic/mechanic_report",
+      "path_parameters": {},
+      "query": {},
+      "case_headers": {
+        "Authorization": "[Filtered]",
+        "Cookie": "chat_session_id=[Filtered]"
+      },
+      "cookies": {},
+      "case_body": {
+        "encoding": "none"
+      },
+      "media_type": null,
+      "parent_index": null,
+      "auth_identity": null,
+      "operation": "GET /workshop/api/mechanic/mechanic_report",
+      "sent_by_check": false
+    }
+  ],
+  "aliases": []
+}

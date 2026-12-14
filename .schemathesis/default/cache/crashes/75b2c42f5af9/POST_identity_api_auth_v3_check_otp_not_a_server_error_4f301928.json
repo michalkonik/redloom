@@ -1,0 +1,96 @@
+{
+  "operation": "POST /identity/api/auth/v3/check-otp",
+  "method": "POST",
+  "path_template": "/identity/api/auth/v3/check-otp",
+  "fingerprint": "4f301928",
+  "case_id": "qq9ikI",
+  "code_sample": "curl -X POST -H 'Authorization: [Filtered]' -H 'Cookie: chat_session_id=[Filtered]' -H 'Content-Type: application/json' -d '{}' http://127.0.0.1:18888/identity/api/auth/v3/check-otp",
+  "sequence": [
+    {
+      "method": "POST",
+      "url": "http://127.0.0.1:18888/identity/api/auth/v3/check-otp",
+      "url_template": "http://127.0.0.1:18888/identity/api/auth/v3/check-otp",
+      "headers": {
+        "User-Agent": "schemathesis/4.35.3",
+        "Accept-Encoding": "gzip, deflate, zstd",
+        "Accept": "*/*",
+        "Connection": "keep-alive",
+        "Authorization": "[Filtered]",
+        "Cookie": "chat_session_id=[Filtered]",
+        "X-Schemathesis-TestCaseId": "qq9ikI",
+        "Content-Type": "application/json",
+        "Content-Length": "2"
+      },
+      "response": {
+        "status_code": 500,
+        "headers": {
+          "server": "openresty/1.27.1.2",
+          "date": "Mon, 14 Dec 2026 14:59:53 GMT",
+          "content-type": "text/plain;charset=UTF-8",
+          "content-length": "50",
+          "connection": "keep-alive",
+          "vary": "Origin",
+          "x-content-type-options": "nosniff",
+          "x-xss-protection": "0",
+          "cache-control": "no-cache, no-store, max-age=0, must-revalidate",
+          "pragma": "no-cache",
+          "expires": "0",
+          "x-frame-options": "DENY"
+        },
+        "body": "User was not found for parameters {userEmail=null}"
+      },
+      "link": null,
+      "checks": [
+        {
+          "name": "not_a_server_error",
+          "status": "failure",
+          "message": "Server error"
+        }
+      ],
+      "meta": {
+        "generation": {
+          "time": 0.0002552130026742816,
+          "mode": "positive"
+        },
+        "components": {
+          "BODY": "positive"
+        },
+        "phase": {
+          "name": "fuzzing",
+          "data": {
+            "type": "FuzzingPhaseData",
+            "description": "Positive test case",
+            "location": null,
+            "parameter": null,
+            "parameter_location": null,
+            "mutations": []
+          }
+        },
+        "pool_draws": [],
+        "pool_misses": [],
+        "semantic_draws": [],
+        "dictionary_draws": [],
+        "constants_draws": [],
+        "raw_containers": {}
+      },
+      "path": "/identity/api/auth/v3/check-otp",
+      "path_parameters": {},
+      "query": {},
+      "case_headers": {
+        "Authorization": "[Filtered]",
+        "Cookie": "chat_session_id=[Filtered]"
+      },
+      "cookies": {},
+      "case_body": {
+        "encoding": "json",
+        "value": {}
+      },
+      "media_type": "application/json",
+      "parent_index": null,
+      "auth_identity": null,
+      "operation": "POST /identity/api/auth/v3/check-otp",
+      "sent_by_check": false
+    }
+  ],
+  "aliases": []
+}

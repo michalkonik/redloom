@@ -313,6 +313,8 @@ def test_strix_adapter_binary_available_rejects_empty_and_broken_venvs(tmp_path:
     clear_probe_cache()
     monkeypatch.delenv("BH_STRIX_BIN", raising=False)
     monkeypatch.setattr("shutil.which", lambda _name: None)
+    # Keep resolution hermetic: the ~/.venvs/strix fallback must not see a real install on the dev host.
+    monkeypatch.setenv("HOME", str(tmp_path / "fakehome"))
 
     adapter = StrixCtlAdapter()
     # Empty venv (only python, no strix binary)

@@ -128,10 +128,16 @@ async def test_router_avoids_evicting_utility_model_and_handles_reasoning_conten
 
 @pytest.mark.asyncio
 async def test_resource_guard_hysteresis_prevents_immediate_single_model_flip_flop() -> None:
-    mem = {"val": (60.5, 4.0, 93.4)}  # RED
+    mem = {"val": (60.5, 4.0, 93.4)}  # RED under the explicit watermarks below
     single_flags: list[bool] = []
     guard = ResourceGuard(
-        ResourceGuardConfig(recovery_cooldown_s=120.0, recovery_hysteresis_gb=4.0),
+        ResourceGuardConfig(
+            green_min_available_gb=12.0,
+            yellow_min_available_gb=8.0,
+            orange_min_available_gb=6.0,
+            recovery_cooldown_s=120.0,
+            recovery_hysteresis_gb=4.0,
+        ),
         memory_reader=lambda: mem["val"],
         on_single_model_mode=lambda enabled: single_flags.append(enabled),
     )
@@ -248,9 +254,25 @@ async def test_flexible_chat_qa_discovery_and_auto_mission_start(tmp_path: Path)
             )
             assert r_go.status_code == 200
             go_data = r_go.json()
-            assert go_data["started_mission"] is True
+            # Socratic pre-mission interview holds the launch until the operator answers
+            # the first blocking question (intentional: runs even in autonomous mode).
+            assert go_data["intent"] == "clarify_mission"
+            assert go_data["started_mission"] is False
             assert go_data["detected_target"] == "http://127.0.0.1:8081"
-            assert go_data["mission_id"]
+
+            r_ans = await client.post(
+                "/api/chat",
+                json={
+                    "message": "broad full-surface assessment, proof = verified findings with evidence",
+                    "autonomy_mode": "autonomous",
+                },
+            )
+            assert r_ans.status_code == 200
+            ans_data = r_ans.json()
+            assert ans_data["intent"] == "start_mission"
+            assert ans_data["started_mission"] is True
+            assert ans_data["detected_target"] == "http://127.0.0.1:8081"
+            assert ans_data["mission_id"]
 
     await mock_client.aclose()
 

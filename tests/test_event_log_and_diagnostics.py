@@ -45,6 +45,9 @@ def test_startup_diagnostics_detects_previous_ram_and_llm_errors_and_proposes_co
     # Simulate Run 2 startup!
     cfg = HarnessConfig()
     cfg.llm.roles.stride_gpt = "gemma-4-26b-a4b-pool"
+    # The utility_compactor proposal fires only when the assigned utility model differs
+    # from the uncensored fallback; drift in the shipped defaults left this fixture stale.
+    cfg.llm.roles.utility_compactor = "gemma-4-26b-a4b-pool"
     run2 = EventLogger(events_file, run_id="run-curr-002")
     analyzer = StartupDiagnosticsAnalyzer(run2, cfg)
     report = analyzer.analyze_previous_run()

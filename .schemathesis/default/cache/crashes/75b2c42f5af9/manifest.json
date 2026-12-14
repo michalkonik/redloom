@@ -1,0 +1,8 @@
+{
+  "format_version": 1,
+  "schemathesis_version": "4.35.3",
+  "schema_location": "../../../../../../../../../../tmp/pytest-of-mkoniu/pytest-93/test_phase2_spa_exit_gate_live1/captured_openapi.json",
+  "base_url": "http://127.0.0.1:18888",
+  "created_at": "2026-12-14T14:59:53.675485+00:00",
+  "tls_verify": true
+}

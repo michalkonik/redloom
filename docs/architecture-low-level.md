@@ -154,6 +154,25 @@ stateDiagram-v2
 
 ## 5. Event Log & Startup Config Diagnostics Flow
 
+### 5a. Log Levels, Write-Time Filtering & the LLM Decision Ledger
+
+`EventLogger` is the single structured sink for every check, event, test, attack, and result. Its level behavior is driven by `config.yaml`:
+
+```yaml
+logging:
+  level: "INFO"                # INFO = normal runs; DEBUG = development / tuning / troubleshooting
+  console: true                # mirror kept records to stderr via the Python `redloom` logger
+  debug_detail_max_chars: 4000 # per-field clip cap applied to DEBUG detail strings
+```
+
+Flow inside `EventLogger.emit()`:
+
+1. **Write-time level filter:** the record's severity is compared against `logging.level` *before* the file append and *before* live subscriber (WebSocket Event Log panel) fan-out. Below-threshold records are dropped entirely (returned as `seq=0` phantom records; no log growth, no UI chatter).
+2. **Paired dual-level LLM decision logging (`EventLogger.decision()`):** the LLM router calls it after **every** successful `chat()`. It always writes a concise **INFO** `LLM_DECISION` summary (role, model, fallback flag, finish reason, token counts, JSON-parse state, 280-char decision excerpt) so the decision ledger is mineable in normal INFO runs. When `logging.level: DEBUG`, it additionally writes a paired **DEBUG** detail record (full prompt messages, raw content, reasoning trace, parsed JSON — each string clipped to `debug_detail_max_chars`).
+3. **Per-phase detail events:** `TOOL_START`/`TOOL_RESULT` (INFO) around every attack/tool execution with exit code, duration, `error_kind`, and finding/asset/endpoint counts; `TOOL_RESULT_DETAIL` (DEBUG) adds argv, stdout/stderr tails, signals, artifact path. `SCOPE_BLOCKED` / `TOOL_DEFERRED_RAM` record launch gate decisions; `ITERATION_EVALUATED` / `WAVE_SYNTHESIZED` record ratchet & planning decisions; `VERIFY_CHECK` (DEBUG) plus `VERIFY_NO_FINDINGS` / `FINDING_VERIFIED` (INFO) make every verifier outcome auditable; `BENCH_SUITE_START` / `BENCH_TARGET_RESULT` / `BENCH_SUITE_COMPLETE` cover `harness bench` runs.
+
+### 5b. Startup Diagnostics
+
 On every harness start, `StartupDiagnosticsAnalyzer` inspects the previous run's events in `events.jsonl` **before** emitting `RUN_STARTED` for the new run:
 
 ```mermaid
@@ -369,13 +388,13 @@ erDiagram
 
 | Package / Module | Responsibility |
 |---|---|
-| `harness/config.py` | Loads & validates `config.yaml`; enforces loopback server bind, local-only LLM URL, offensive mode, and deep-loop parameters. |
+| `harness/config.py` | Loads & validates `config.yaml`; enforces loopback server bind, local-only LLM URL, offensive mode, logging level (`DEBUG`/`INFO`), and deep-loop parameters. |
 | `harness/models.py` | Shared domain enums & Pydantic models (`Allowlist`, `OffensiveMode`, `PlannedAction`, `StructuredToolResult`, `VerifiedFinding`). |
 | `harness/policy/scope_guard.py` | Hard CIDR/IP/domain/URL/SSID/path allowlist, Offensive Capability Mode (`posture`/`aggressive`/`full-spectrum`), irreversible host-damage block, token-bucket rate limiter. |
 | `harness/policy/audit.py` | Append-only SHA256 hash-chained `audit.jsonl` writer & chain verifier. |
-| `harness/llm/router.py` | `llama-swap` `/v1/models` discovery, per-role routing, JSON-schema calls, refusal fallback, single-model mode. |
+| `harness/llm/router.py` | `llama-swap` `/v1/models` discovery, per-role routing, JSON-schema calls, refusal fallback, single-model mode; emits the dual-level `LLM_DECISION` record after every call. |
 | `harness/core/resource_guard.py` | 4-tier host RAM watchdog (`GREEN/YELLOW/ORANGE/RED`), hysteresis/cooldown, child tracking, top memory holder reporting, emergency OOM protection. |
-| `harness/core/event_log.py` | Structured multi-run JSONL event log (`events.jsonl`) with live subscribers. |
+| `harness/core/event_log.py` | Structured multi-run JSONL event log (`events.jsonl`) with live subscribers, write-time DEBUG/INFO level filtering, dual-level `decision()` logging, and optional stderr console mirror. |
 | `harness/core/startup_diagnostics.py` | Previous-run error analyzer + safe backup-and-apply `config.yaml` tuner. |
 | `harness/core/host_doctor.py` | Host hardware, runtime, LLM endpoint, and 39-tool readiness inspector. |
 | `harness/core/onboarding.py` | AI-orchestrated first-run setup wizard with step execution and AI failure recovery. |

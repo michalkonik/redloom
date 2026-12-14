@@ -390,10 +390,11 @@ def run_whitebox_audit(
     if mode in ("both", "vulnhuntr-only"):
         vh_bin = resolve_vulnhuntr_binary(tools_root)
         has_py_files = any(root_dir.rglob("*.py")) if root_dir.is_dir() else root_dir.suffix == ".py"
-        if vh_bin is None:
-            engine_errors["vulnhuntr"] = "vulnhuntr binary not found"
-        elif not has_py_files:
+        if not has_py_files:
+            # Deterministic skip reason regardless of binary presence (language not supported).
             vulnhuntr_skipped_reason = "no_python_files"
+        elif vh_bin is None:
+            engine_errors["vulnhuntr"] = "vulnhuntr binary not found"
         else:
             vh_env = dict(os.environ)
             resolved_base = (

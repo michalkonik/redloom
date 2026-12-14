@@ -200,7 +200,36 @@ class ResourceGuardConfig(BaseModel):
     recovery_hysteresis_gb: float = 2.0
 
 
+class LoggingConfig(BaseModel):
+    """Observability levels: INFO for normal runs, DEBUG during development/tuning/troubleshooting.
+
+    DEBUG adds verbose per-step detail records (tool argv/stdout excerpts, full LLM prompts and
+    raw responses). LLM decisions are ALWAYS written at INFO (concise) regardless of level so
+    the run log stays mineable for harness improvement; their detail records appear at DEBUG.
+    """
+
+    level: str = "INFO"
+    console: bool = True
+    debug_detail_max_chars: int = 4000
+
+    @field_validator("level")
+    @classmethod
+    def _validate_level(cls, v: str) -> str:
+        lvl = v.strip().upper()
+        if lvl not in ("DEBUG", "INFO"):
+            raise ValueError(f"logging.level must be DEBUG or INFO, got '{v}'")
+        return lvl
+
+    @field_validator("debug_detail_max_chars")
+    @classmethod
+    def _validate_detail_chars(cls, v: int) -> int:
+        if v < 200:
+            raise ValueError("logging.debug_detail_max_chars must be >= 200")
+        return v
+
+
 class HarnessConfig(BaseModel):
+    logging: LoggingConfig = Field(default_factory=LoggingConfig)
     server: ServerConfig = Field(default_factory=ServerConfig)
     paths: PathsConfig = Field(default_factory=PathsConfig)
     llm: LLMConfig = Field(default_factory=LLMConfig)

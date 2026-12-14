@@ -1,0 +1,88 @@
+{
+  "operation": "GET /rest/country-mapping",
+  "method": "GET",
+  "path_template": "/rest/country-mapping",
+  "fingerprint": "1bcbbaec",
+  "case_id": "FWoDuZ",
+  "code_sample": "curl -X GET -H 'Authorization: [Filtered]' -H 'Cookie: cookieconsent_status=dismiss; language=en; token=[Filtered]; welcomebanner_status=dismiss' http://127.0.0.1:18082/rest/country-mapping",
+  "sequence": [
+    {
+      "method": "GET",
+      "url": "http://127.0.0.1:18082/rest/country-mapping",
+      "url_template": "http://127.0.0.1:18082/rest/country-mapping",
+      "headers": {
+        "User-Agent": "schemathesis/4.35.3",
+        "Accept-Encoding": "gzip, deflate, zstd",
+        "Accept": "*/*",
+        "Connection": "keep-alive",
+        "Authorization": "[Filtered]",
+        "Cookie": "cookieconsent_status=dismiss; language=en; token=[Filtered]; welcomebanner_status=dismiss",
+        "X-Schemathesis-TestCaseId": "FWoDuZ"
+      },
+      "response": {
+        "status_code": 500,
+        "headers": {
+          "access-control-allow-origin": "*",
+          "x-content-type-options": "nosniff",
+          "x-frame-options": "SAMEORIGIN",
+          "permissions-policy": "payment=(self)",
+          "x-recruiting": "/#/jobs",
+          "date": "Mon, 14 Dec 2026 14:59:06 GMT",
+          "connection": "keep-alive",
+          "keep-alive": "timeout=5",
+          "transfer-encoding": "chunked"
+        },
+        "body": ""
+      },
+      "link": null,
+      "checks": [
+        {
+          "name": "not_a_server_error",
+          "status": "failure",
+          "message": "Server error"
+        }
+      ],
+      "meta": {
+        "generation": {
+          "time": 9.749400487635285e-05,
+          "mode": "positive"
+        },
+        "components": {},
+        "phase": {
+          "name": "fuzzing",
+          "data": {
+            "type": "FuzzingPhaseData",
+            "description": "Positive test case",
+            "location": null,
+            "parameter": null,
+            "parameter_location": null,
+            "mutations": []
+          }
+        },
+        "pool_draws": [],
+        "pool_misses": [],
+        "semantic_draws": [],
+        "dictionary_draws": [],
+        "constants_draws": [],
+        "raw_containers": {}
+      },
+      "path": "/rest/country-mapping",
+      "path_parameters": {},
+      "query": {},
+      "case_headers": {
+        "Authorization": "[Filtered]",
+        "Cookie": "cookieconsent_status=dismiss; language=en; token=[Filtered]; welcomebanner_status=dismiss"
+      },
+      "cookies": {},
+      "case_body": {
+        "encoding": "none"
+      },
+      "media_type": null,
+      "parent_index": null,
+      "auth_identity": null,
+      "operation": "GET /rest/country-mapping",
+      "sent_by_check": false
+    }
+  ],
+  "aliases": []
+}

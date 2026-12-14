@@ -20,7 +20,7 @@ from harness.core.bounty_docs import BountyProgramLibrary
 from harness.core.bounty_reports import BountyReportLibrary
 from harness.core.chat_agent import OperatorChatAgent
 from harness.core.dossier import TargetDossierStore
-from harness.core.event_log import EventCategory, EventLogger
+from harness.core.event_log import configure_console_logging, EventCategory, EventLogger
 from harness.core.markdown_brain import MarkdownBrain, build_live_tool_catalog
 from harness.core.memory import PlaybookMemoryStore
 from harness.core.onboarding import OnboardingOrchestrator
@@ -264,7 +264,14 @@ class HarnessRuntime:
         self.logs_dir.mkdir(parents=True, exist_ok=True)
 
         self.hub = EventHub()
-        self.event_logger = EventLogger(self.logs_dir / "events.jsonl")
+        self.event_logger = EventLogger(
+            self.logs_dir / "events.jsonl",
+            min_level=config.logging.level,
+            console=config.logging.console,
+            detail_max_chars=config.logging.debug_detail_max_chars,
+        )
+        if config.logging.console:
+            configure_console_logging(config.logging.level)
         self.router = router or LlamaSwapRouter(config.llm, event_logger=self.event_logger)
         self.playbook_store = PlaybookMemoryStore(self.runtime_dir / "playbook_memory.db")
         self.resource_guard = ResourceGuard(
