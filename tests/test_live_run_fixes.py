@@ -501,3 +501,49 @@ def test_reward_aligned_layers_outrank_infrastructure_on_url_targets() -> None:
     plan_ip = AssessmentPlan(target="10.0.0.0/24", target_kind="network", bounty_id="BP-TEST",
                              prioritized_layers=layers)
     assert "network" not in plan_ip.layer_priority_overrides
+
+
+# --------------------------------------------------------------------------- 8
+# Decision -> execution fidelity: the built-in adapter arg filter silently drops
+# non-whitelisted flags (surface.py). On BP-0004 (m-643198a4) the LLM decided the
+# reward-qualifying escalation (--escalation-field tier --escalation-value pro) plus the
+# operator session (--auth-header) and the object id for BOLA (--user-id); the filter
+# stripped all four, the tool still exited 0, and every try was recorded as if decided
+# intent had executed. The flags are now whitelisted — and must keep the token verbatim.
+
+def test_auth_fuzz_adapter_preserves_reward_escalation_flags() -> None:
+    from harness.adapters.auth import AuthFuzzAdapter
+
+    adapter = AuthFuzzAdapter()
+    raw = ["--mode", "mass_assign",
+           "--escalation-field", "tier",
+           "--escalation-value", "pro",
+           "--auth-header", "Authorization: Bearer eyJhbGciOi.SIGNATURE.tok",
+           "--user-id", "A6Y0GPBcl3eYuFgOT1PwgDGhhx53",
+           "--endpoints", "/api/me,/api/subscription",
+           "--rate-limit-ms", "3000", "--stealth"]
+    clean = adapter._sanitize_builtin_args("https://app.intothecryptoverse.com", raw)
+    joined = " ".join(clean)
+    assert "--escalation-field tier" in joined
+    assert "--escalation-value pro" in joined
+    assert "--user-id A6Y0GPBcl3eYuFgOT1PwgDGhhx53" in joined
+    assert "--endpoints /api/me,/api/subscription" in joined
+    assert "--stealth" in clean
+    # Case-sensitive credential material must NOT be lowercased (JWTs/IDs are case-sensitive).
+    assert "Authorization: Bearer eyJhbGciOi.SIGNATURE.tok" in clean
+    # Unknown-to-the-tool flags stay dropped, else the tool's strict argparse exits 2.
+    assert "--rate-limit-ms" not in clean and "3000" not in clean
+
+
+def test_auth_fuzz_adapter_drops_url_flags_keeps_decided_mode() -> None:
+    from harness.adapters.auth import AuthFuzzAdapter
+
+    adapter = AuthFuzzAdapter()
+    clean = adapter._sanitize_builtin_args("https://app.intothecryptoverse.com",
+                                          ["--url", "https://evil.test", "--mode", "priv_esc"])
+    assert "--url" not in clean and "https://evil.test" not in clean
+    assert clean[:2] == ["--mode", "logic_abuse"]  # alias mapped, target injected by build_command
+    cmd, env = adapter.build_command("https://app.intothecryptoverse.com", ["--mode", "priv_esc"])
+    assert cmd[-1] == "https://app.intothecryptoverse.com"  # harness owns the target
+    assert cmd[:3] == [cmd[0], "-m", "harness.tools.tier2_auth"]
+    assert isinstance(env, dict)

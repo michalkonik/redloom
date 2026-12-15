@@ -461,6 +461,143 @@ def test_mass_assign_requires_write_and_identity(tmp_path: Path) -> None:
     assert out["signals"]["mass_assign_skipped"] == "write_not_allowed"
 
 
+# ------------------------------------------------- reward-attribute escalation wiring
+#
+# Live-run finding (BP-0004, mission m-643198a4): the planner/LLM correctly chose the
+# reward-qualifying attribute ("tier=pro" is the paid entitlement) and passed
+# --escalation-field/--escalation-value, but the adapter arg filter dropped the flags and
+# the tool had no such flags at all — so the decided intent never reached the wire while
+# the try still recorded KEEP. These tests pin the decided-intent -> on-the-wire contract.
+
+def test_reward_attribute_is_a_default_mass_assign_field() -> None:
+    """A subscription tier attribute must be probed even when the LLM passes no flags."""
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    fields = dict(mod.MASS_ASSIGN_FIELDS)
+    assert fields.get("tier") == "pro"
+    assert fields.get("subscription") == "pro"
+    assert fields.get("plan") == "premium"
+
+
+def test_mass_assign_operator_escalation_field_is_tested_first(tmp_path: Path) -> None:
+    """--escalation-field must be the FIRST body sent, ahead of the generic dictionary."""
+    profile = {"email": "a@x.test", "tier": "lite"}
+
+    def me(method, url, kw):
+        if method == "GET":
+            return FakeResp(200, dict(profile), url)
+        profile.update(kw.get("json") or {})
+        return FakeResp(200, {"ok": True}, url)
+
+    client = FakeClient({("GET", f"{ORIGIN}/api/me"): me,
+                         ("PATCH", f"{ORIGIN}/api/me"): me,
+                         ("PUT", f"{ORIGIN}/api/me"): me})
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    out = mod.mode_mass_assign(
+        ORIGIN, client, timeout_s=5, deadline=_deadline(),
+        state_file=str(_state_file(tmp_path)), allow_write=True,
+        endpoint_list=[f"{ORIGIN}/api/me"], escalation_field="tier", escalation_value="pro")
+    assert out["signals"]["escalation_target"] == "tier=pro"
+    patches = [kw.get("json") for (m, u, kw) in client.calls if m == "PATCH"]
+    assert patches and patches[0] == {"tier": "pro"}
+    tier = next(c for c in out["candidate_findings"] if c["parameter"] == "tier")
+    assert tier["readback_confirmed"] is True
+    assert tier["injected_value"] == '"pro"'
+    assert tier["baseline_value"] == '"lite"'
+    assert profile["tier"] == "lite"  # restored
+
+
+def test_mass_assign_auth_header_supplies_identity_without_bootstrap_state(tmp_path: Path) -> None:
+    """A session handed over on the command line must work with zero bootstrap state."""
+    profile = {"email": "a@x.test", "tier": "lite"}
+
+    def me(method, url, kw):
+        if method == "GET":
+            return FakeResp(200, dict(profile), url)
+        profile.update(kw.get("json") or {})
+        return FakeResp(200, {"ok": True}, url)
+
+    client = FakeClient({("GET", f"{ORIGIN}/api/me"): me,
+                         ("PATCH", f"{ORIGIN}/api/me"): me,
+                         ("PUT", f"{ORIGIN}/api/me"): me})
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    missing_state = tmp_path / "no-such-state.json"
+    out = mod.mode_mass_assign(
+        ORIGIN, client, timeout_s=5, deadline=_deadline(),
+        state_file=str(missing_state), allow_write=True, endpoint_list=[f"{ORIGIN}/api/me"],
+        escalation_field="tier", escalation_value="pro",
+        auth_header=f"Authorization: Bearer {TOKEN_A}")
+    assert out["signals"].get("mass_assign_skipped") is None
+    assert out["signals"]["identity_source"] == "auth_header"
+    sent = [kw.get("headers", {}).get("Authorization") for (m, u, kw) in client.calls]
+    assert sent and all(h == f"Bearer {TOKEN_A}" for h in sent)
+    assert not missing_state.exists()  # read-only fallback, no state written
+
+
+def test_identity_from_auth_header_parses_supported_schemes() -> None:
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    for raw, scheme in (("Authorization: Bearer xx1", "Bearer"), ("Bearer xx2", "Bearer"),
+                        ("Token xx3", "Token"), ("JWT xx4", "JWT"), ("xx5", "Bearer")):
+        ident = mod._identity_from_auth_header(raw)
+        assert ident and ident["token"] in ("xx1", "xx2", "xx3", "xx4", "xx5")
+        assert ident["scheme"] == scheme and ident["obtained_via"] == "operator_flag"
+    assert mod._identity_from_auth_header("") is None
+    # Cookie session and custom header names are honoured verbatim (no invented Bearer prefix).
+    cookie = mod._identity_from_auth_header("Cookie: sid=abc; ts=1")
+    assert cookie["kind"] == "cookie" and cookie["cookie"] == "sid=abc; ts=1"
+    custom = mod._identity_from_auth_header("X-Auth-Token: abc123")
+    assert custom["header_name"] == "X-Auth-Token" and custom["scheme"] == ""
+    assert mod._request_kwargs(cookie)["headers"] == {"User-Agent": mod.USER_AGENT,
+                                                      "Cookie": "sid=abc; ts=1"}
+    assert mod._request_kwargs(custom)["headers"]["X-Auth-Token"] == "abc123"
+    # Google-style gateway: primary token plus extra headers in one flag value.
+    combo = mod._identity_from_auth_header("Authorization: Bearer gg1;;X-Goog-AuthUser: 0")
+    hdrs = mod._request_kwargs(combo)["headers"]
+    assert hdrs["Authorization"] == "Bearer gg1" and hdrs["X-Goog-AuthUser"] == "0"
+
+
+def test_coerce_value_keeps_opaque_strings_as_strings() -> None:
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    assert mod._coerce_value("pro") == "pro"
+    assert mod._coerce_value("true") is True and mod._coerce_value("false") is False
+    assert mod._coerce_value("999999") == 999999
+    assert mod._coerce_value("1.5") == 1.5
+    assert mod._coerce_value('["admin"]') == ["admin"]
+    assert mod._coerce_value("2024-01-02") == "2024-01-02"  # not a number
+
+
+def test_bola_uses_cli_credential_and_object_id(tmp_path: Path) -> None:
+    """--auth-header / --user-id must survive into the BOLA oracle (object-level checks)."""
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    client = FakeClient({})
+    out = mod.mode_bola(ORIGIN, client, timeout_s=5, deadline=_deadline(),
+                        state_file=str(tmp_path / "none.json"),
+                        user_id="A6Y0GPBcl3eYuFgOT1PwgDGhhx53",
+                        auth_header=f"Authorization: Bearer {TOKEN_A}")
+    assert out["signals"].get("bola_user_id") == "A6Y0GPBcl3eYuFgOT1PwgDGhhx53"
+    assert out["signals"].get("bola_skipped") != "no_identity"
+
+
+def test_cli_forwards_escalation_and_credential_flags(monkeypatch) -> None:
+    """argparse must accept the orchestrator's decided intent and forward it verbatim."""
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    captured: dict = {}
+
+    def fake_run_tier2(target, **kw):
+        captured["target"] = target
+        captured.update(kw)
+        return {"endpoints": [], "params": [], "assets": [], "candidate_findings": [], "signals": {}}
+
+    monkeypatch.setattr(mod, "run_tier2", fake_run_tier2)
+    rc = mod.main(["--mode", "mass_assign", "--escalation-field", "tier", "--escalation-value", "pro",
+                   "--auth-header", f"Authorization: Bearer {TOKEN_A}", "--user-id", "USR-1",
+                   "--allow-write", ORIGIN])
+    assert rc == 0
+    assert captured["target"] == ORIGIN
+    assert captured["escalation_field"] == "tier" and captured["escalation_value"] == "pro"
+    assert captured["auth_header"] == f"Authorization: Bearer {TOKEN_A}"
+    assert captured["user_id"] == "USR-1"
+
+
 # ------------------------------------------------------------------ logic abuse
 
 def test_logic_abuse_coupon_replay_candidate(tmp_path: Path) -> None:

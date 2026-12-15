@@ -116,6 +116,9 @@ MASS_ASSIGN_FIELDS: tuple[tuple[str, object], ...] = (
     ("is_verified", True),
     ("verified", True),
     ("plan", "premium"),
+    ("tier", "pro"),
+    ("subscription", "pro"),
+    ("entitlement", "pro"),
     ("status", "active"),
     ("balance", 999999.99),
     ("credits", 999999),
@@ -195,10 +198,105 @@ def _request_kwargs(ident: dict | None) -> dict:
         return {}
     headers = {"User-Agent": USER_AGENT}
     if ident.get("token"):
-        headers["Authorization"] = f"{ident.get('scheme') or 'Bearer'} {ident['token']}".strip()
+        name = ident.get("header_name") or "Authorization"
+        if ident.get("scheme"):
+            headers[name] = f"{ident['scheme']} {ident['token']}"
+        else:
+            headers[name] = str(ident["token"])  # verbatim: no invented scheme
     if ident.get("cookie"):
         headers["Cookie"] = ident["cookie"]
+    for name, value in (ident.get("extra_headers") or {}).items():
+        headers[name] = value
     return {"headers": headers}
+
+
+def _identity_from_auth_header(raw: str | None) -> dict | None:
+    """Build a request identity from an operator/orchestrator supplied auth header value.
+
+    Accepts the forms produced by the planner (``Authorization: Bearer <tok>``), a bare
+    ``Bearer <tok>``, or a raw token. Lets BOLA/mass-assignment/logic-abuse run authenticated
+    even when no prior bootstrap persisted a state-file identity.
+
+    Also honours the header *name* so a decided credential shape survives the hand-off:
+    ``Cookie: sid=…`` becomes a cookie identity, ``X-Auth-Token: …`` is sent under that exact
+    name without a bogus ``Bearer`` prefix, and ``;;``-separated pairs add extra headers
+    (Google API gateways need ``Authorization`` plus ``X-Goog-AuthUser``).
+    """
+    raw = (raw or "").strip()
+    if not raw:
+        return None
+    chunks = [c.strip() for c in raw.split(";;") if c.strip()]
+    if not chunks:
+        return None
+    value = chunks[0]
+    header_name = "Authorization"
+    if ":" in value and not value.lower().startswith(("bearer ", "token ", "jwt ")):
+        name, _, rest = value.partition(":")
+        name = name.strip()
+        if name and " " not in name:  # a real "Name: value" pair
+            header_name, value = name, rest.strip()
+    ident: dict = {"obtained_via": "operator_flag"}
+    if header_name.lower() == "authorization":
+        scheme, token = "Bearer", value
+        parts = value.split(None, 1)
+        if len(parts) == 2 and parts[0].lower() in ("bearer", "token", "jwt"):
+            # Canonical casing: "JWT" must not become "Jwt" (schemes are matched literally).
+            scheme, token = {"bearer": "Bearer", "token": "Token", "jwt": "JWT"}[parts[0].lower()], parts[1].strip()
+        token = token.strip()
+        if not token:
+            return None
+        ident.update({"kind": "token", "scheme": scheme, "token": token})
+    elif header_name.lower() == "cookie":
+        if not value:
+            return None
+        ident.update({"kind": "cookie", "cookie": value})
+    else:
+        if not value:
+            return None
+        ident.update({"kind": "token", "scheme": "", "token": value, "header_name": header_name})
+    extra = {}
+    for pair in chunks[1:]:
+        name, _, rest = pair.partition(":")
+        name, rest = name.strip(), rest.strip()
+        if name and " " not in name and rest:
+            extra[name] = rest
+    if extra:
+        ident["extra_headers"] = extra
+    return ident
+
+
+def _resolve_identity(state: dict, auth_header: str | None) -> dict | None:
+    """State-file identity wins; otherwise fall back to an explicit ``--auth-header`` session."""
+    ident = state.get("identity_a") if isinstance(state, dict) else None
+    if ident and (ident.get("token") or ident.get("cookie")):
+        return ident
+    return _identity_from_auth_header(auth_header)
+
+
+def _coerce_value(raw: object) -> object:
+    """Coerce a CLI string into bool/int/float/list/dict/None where it unambiguously parses."""
+    if not isinstance(raw, str):
+        return raw
+    s = raw.strip()
+    low = s.lower()
+    if low in ("true", "false"):
+        return low == "true"
+    if low in ("null", "none"):
+        return None
+    try:
+        return int(s)
+    except ValueError:
+        pass
+    try:
+        return float(s)
+    except ValueError:
+        pass
+    if s[:1] in ("{", "[", '"'):
+        try:
+            return json.loads(s)
+        except (json.JSONDecodeError, ValueError):
+            pass
+    return s
 
 
 def _env_identity(prefix: str, override_token: str = "") -> dict | None:
@@ -874,13 +972,16 @@ def _build_object_urls(target: str, client, state: dict, endpoint_list: list[str
 
 
 def mode_bola(target: str, client, *, timeout_s: float, deadline: float, stealth: bool = False,
-              state_file: str | None = None, endpoint_list: list[str] | None = None, **_: object) -> dict:
+              state_file: str | None = None, endpoint_list: list[str] | None = None,
+              user_id: str | None = None, auth_header: str | None = None, **_: object) -> dict:
     origin = _origin(target)
     pause = 2.5 if stealth else 0.2
     signals: dict = {"mode": "bola"}
+    if user_id:
+        signals["bola_user_id"] = user_id
     candidates: list[dict] = []
     state = _load_state(origin, state_file)
-    ident_a = state.get("identity_a")
+    ident_a = _resolve_identity(state, auth_header)
     ident_b = state.get("identity_b")
     if not ident_a or not (ident_a.get("token") or ident_a.get("cookie")):
         signals["bola_skipped"] = "no_identity"
@@ -958,7 +1059,8 @@ def _values_equal(a: object, b: object) -> bool:
 
 def mode_mass_assign(target: str, client, *, timeout_s: float, deadline: float, stealth: bool = False,
                      state_file: str | None = None, allow_write: bool = False,
-                     endpoint_list: list[str] | None = None, **_: object) -> dict:
+                     endpoint_list: list[str] | None = None, escalation_field: str | None = None,
+                     escalation_value: object = None, auth_header: str | None = None, **_: object) -> dict:
     origin = _origin(target)
     pause = 2.5 if stealth else 0.2
     signals: dict = {"mode": "mass_assign"}
@@ -967,10 +1069,19 @@ def mode_mass_assign(target: str, client, *, timeout_s: float, deadline: float, 
         signals["mass_assign_skipped"] = "write_not_allowed"
         return {"endpoints": [], "params": [], "assets": [], "candidate_findings": [], "signals": signals}
     state = _load_state(origin, state_file)
-    ident_a = state.get("identity_a")
+    ident_a = _resolve_identity(state, auth_header)
     if not ident_a or not (ident_a.get("token") or ident_a.get("cookie")):
         signals["mass_assign_skipped"] = "no_identity"
         return {"endpoints": [], "params": [], "assets": [], "candidate_findings": [], "signals": signals}
+    if ident_a.get("obtained_via") == "operator_flag":
+        signals["identity_source"] = "auth_header"
+
+    # Reward-qualifying field supplied by the orchestrator is tested FIRST, ahead of generic fields.
+    fields = list(MASS_ASSIGN_FIELDS)
+    if escalation_field:
+        val = _coerce_value(escalation_value) if escalation_value is not None else "pro"
+        fields = [(escalation_field, val)] + [(f, v) for (f, v) in fields if f != escalation_field]
+        signals["escalation_target"] = f"{escalation_field}={val}"
 
     literals = state.get("js_literals") or []
     ep_candidates = endpoint_list or [l for l in literals if PROFILE_PATH_RE.search(l)]
@@ -996,8 +1107,8 @@ def mode_mass_assign(target: str, client, *, timeout_s: float, deadline: float, 
         if not isinstance(base_json, dict):
             continue
         signals.setdefault("profile_endpoints", []).append(url)
-        for field, value in MASS_ASSIGN_FIELDS:
-            if tested_fields >= 6 or _expired(deadline):
+        for field, value in fields:
+            if tested_fields >= 8 or _expired(deadline):
                 break
             if field in base_json and _values_equal(base_json[field], value):
                 continue  # already elevated; injecting proves nothing
@@ -1052,7 +1163,8 @@ def mode_mass_assign(target: str, client, *, timeout_s: float, deadline: float, 
 
 def mode_logic_abuse(target: str, client, *, timeout_s: float, deadline: float, stealth: bool = False,
                      state_file: str | None = None, allow_write: bool = False,
-                     endpoint_list: list[str] | None = None, **_: object) -> dict:
+                     endpoint_list: list[str] | None = None, escalation_field: str | None = None,
+                     escalation_value: object = None, auth_header: str | None = None, **_: object) -> dict:
     origin = _origin(target)
     pause = 2.5 if stealth else 0.2
     signals: dict = {"mode": "logic_abuse"}
@@ -1061,10 +1173,16 @@ def mode_logic_abuse(target: str, client, *, timeout_s: float, deadline: float, 
         signals["logic_abuse_skipped"] = "write_not_allowed"
         return {"endpoints": [], "params": [], "assets": [], "candidate_findings": [], "signals": signals}
     state = _load_state(origin, state_file)
-    ident_a = state.get("identity_a")
+    ident_a = _resolve_identity(state, auth_header)
     if not ident_a or not (ident_a.get("token") or ident_a.get("cookie")):
         signals["logic_abuse_skipped"] = "no_identity"
         return {"endpoints": [], "params": [], "assets": [], "candidate_findings": [], "signals": signals}
+    if ident_a.get("obtained_via") == "operator_flag":
+        signals["identity_source"] = "auth_header"
+    if escalation_field:
+        val = _coerce_value(escalation_value) if escalation_value is not None else "pro"
+        signals["escalation_target"] = f"{escalation_field}={val}"
+        signals["escalation_note"] = "attribute escalation is exercised by --mode mass_assign"
 
     literals = state.get("js_literals") or []
     coupon_urls = [e if "://" in e else urljoin(origin + "/", e.lstrip("/"))
@@ -1178,7 +1296,9 @@ MODES = {
 
 def run_tier2(target: str, *, mode: str = "bootstrap", timeout_s: float = 15.0,
               stealth: bool = False, budget_s: float = 105.0, allow_write: bool = False,
-              state_file: str | None = None, endpoint_list: list[str] | None = None) -> dict:
+              state_file: str | None = None, endpoint_list: list[str] | None = None,
+              escalation_field: str | None = None, escalation_value: object = None,
+              auth_header: str | None = None, user_id: str | None = None) -> dict:
     if mode not in MODES:
         raise ValueError(f"unknown mode '{mode}' (choose: {', '.join(MODES)})")
     deadline = time.monotonic() + max(15.0, budget_s)
@@ -1186,6 +1306,8 @@ def run_tier2(target: str, *, mode: str = "bootstrap", timeout_s: float = 15.0,
         return MODES[mode](
             target, client, timeout_s=timeout_s, deadline=deadline, stealth=stealth,
             state_file=state_file, allow_write=allow_write, endpoint_list=endpoint_list,
+            escalation_field=escalation_field, escalation_value=escalation_value,
+            auth_header=auth_header, user_id=user_id,
         )
 
 
@@ -1201,13 +1323,22 @@ def main(argv: list[str] | None = None) -> int:
                         help="permit state-changing requests (registration, PATCH/PUT); planner tiers mark these INTRUSIVE")
     parser.add_argument("--state-file", default=None, help="identity state file (default $BH_AUTH_STATE_DIR/<origin-hash>.json)")
     parser.add_argument("--endpoints", default=None, help="comma-separated object/checkout endpoint URLs to target explicitly")
+    parser.add_argument("--escalation-field", default=None,
+                        help="reward-qualifying attribute to escalate (e.g. tier, plan, role); tested first in mass_assign")
+    parser.add_argument("--escalation-value", default=None,
+                        help="value to escalate --escalation-field to (e.g. pro, admin); coerced to bool/int/float/json when possible")
+    parser.add_argument("--auth-header", default=None,
+                        help="explicit session credential ('Authorization: Bearer <tok>' or raw token) when no bootstrap state exists")
+    parser.add_argument("--user-id", default=None, help="object/subject id for the BOLA oracle")
     parser.add_argument("target", help="Target HTTP/HTTPS URL or hostname")
     args = parser.parse_args(argv)
     endpoint_list = [e.strip() for e in (args.endpoints or "").split(",") if e.strip()] or None
     try:
         result = run_tier2(args.target, mode=args.mode, timeout_s=args.timeout, stealth=args.stealth,
                            budget_s=args.budget_s, allow_write=args.allow_write,
-                           state_file=args.state_file, endpoint_list=endpoint_list)
+                           state_file=args.state_file, endpoint_list=endpoint_list,
+                           escalation_field=args.escalation_field, escalation_value=args.escalation_value,
+                           auth_header=args.auth_header, user_id=args.user_id)
         print(json.dumps(result))
         return 0
     except Exception as exc:  # contract: machine-readable failure, exit 1
