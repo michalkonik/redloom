@@ -419,16 +419,37 @@ class LlamaSwapRouter:
         effective_max_tokens = max(max_tokens, 1024) if json_schema is not None else max_tokens
         disable_thinking = (json_schema is not None) or (role == "utility_compactor")
 
-        data = await self._raw_chat(
-            model=requested_model,
-            messages=messages,
-            json_schema=json_schema,
-            temperature=temperature,
-            max_tokens=effective_max_tokens,
-            disable_thinking=disable_thinking,
-        )
-        content, reasoning, finish_reason = self._extract_message_parts(data)
-        usage = data.get("usage") or {}
+        attempts: list[dict[str, Any]] = []
+
+        async def request(
+            stage: str,
+            model: str,
+            schema: dict[str, Any] | None = json_schema,
+            request_temperature: float = temperature,
+            token_limit: int = effective_max_tokens,
+            no_thinking: bool = disable_thinking,
+        ) -> tuple[str, str, str]:
+            data = await self._raw_chat(
+                model=model,
+                messages=messages,
+                json_schema=schema,
+                temperature=request_temperature,
+                max_tokens=token_limit,
+                disable_thinking=no_thinking,
+            )
+            parts = self._extract_message_parts(data)
+            usage = data.get("usage") or {}
+            attempts.append({
+                "stage": stage,
+                "model": model,
+                "max_tokens": token_limit,
+                "finish_reason": parts[2],
+                "prompt_tokens": int(usage.get("prompt_tokens") or 0),
+                "completion_tokens": int(usage.get("completion_tokens") or 0),
+            })
+            return parts
+
+        content, reasoning, finish_reason = await request("initial", requested_model)
         used_model = requested_model
         fell_back = False
 
@@ -452,16 +473,7 @@ class LlamaSwapRouter:
                     details=refusal_info,
                     remediation_hint=f"Assign llm.roles.{role} directly to '{fallback_model}'.",
                 )
-            data = await self._raw_chat(
-                model=fallback_model,
-                messages=messages,
-                json_schema=json_schema,
-                temperature=temperature,
-                max_tokens=effective_max_tokens,
-                disable_thinking=disable_thinking,
-            )
-            content, reasoning, finish_reason = self._extract_message_parts(data)
-            usage = data.get("usage") or {}
+            content, reasoning, finish_reason = await request("fallback", fallback_model)
             used_model = fallback_model
             fell_back = True
 
@@ -472,20 +484,14 @@ class LlamaSwapRouter:
         # Truncated JSON (finish_reason == length): retry once with a higher budget. This covers
         # both empty content (thinking tokens ate the budget) and content cut off mid-JSON.
         if json_schema is not None and parsed is None and finish_reason == "length":
-            data = await self._raw_chat(
-                model=used_model,
-                messages=messages,
-                json_schema=None,  # fall back to plain JSON prompt without strict grammar stall
-                temperature=0.1,
-                max_tokens=max(effective_max_tokens * 2, 2048),
-                disable_thinking=True,
+            content, reasoning, finish_reason = await request(
+                "truncation_retry",
+                used_model,
+                schema=None,
+                request_temperature=0.1,
+                token_limit=max(effective_max_tokens * 2, 2048),
+                no_thinking=True,
             )
-            content, reasoning, finish_reason = self._extract_message_parts(data)
-            retry_usage = data.get("usage") or {}
-            usage = {
-                "prompt_tokens": int(usage.get("prompt_tokens", 0)) + int(retry_usage.get("prompt_tokens", 0)),
-                "completion_tokens": int(usage.get("completion_tokens", 0)) + int(retry_usage.get("completion_tokens", 0)),
-            }
             parsed = self.extract_json(content)
             if parsed is None and reasoning:
                 parsed = self.extract_json(reasoning)
@@ -519,8 +525,8 @@ class LlamaSwapRouter:
             requested_model=requested_model,
             role=role,
             fell_back_from_refusal=fell_back,
-            prompt_tokens=int(usage.get("prompt_tokens", 0)),
-            completion_tokens=int(usage.get("completion_tokens", 0)),
+            prompt_tokens=sum(attempt["prompt_tokens"] for attempt in attempts),
+            completion_tokens=sum(attempt["completion_tokens"] for attempt in attempts),
             parsed_json=parsed,
         )
         self._log_decision(
@@ -532,7 +538,7 @@ class LlamaSwapRouter:
             messages=messages,
             json_schema=json_schema,
             temperature=temperature,
-            max_tokens=effective_max_tokens,
+            attempts=attempts,
             disable_thinking=disable_thinking,
         )
         return response
@@ -548,7 +554,7 @@ class LlamaSwapRouter:
         messages: list[dict[str, str]],
         json_schema: dict[str, Any] | None,
         temperature: float,
-        max_tokens: int,
+        attempts: list[dict[str, Any]],
         disable_thinking: bool,
     ) -> None:
         """Every LLM decision is logged at BOTH levels: concise INFO always, full DEBUG detail.
@@ -583,11 +589,12 @@ class LlamaSwapRouter:
                     "json": json_state,
                     "prompt_tokens": response.prompt_tokens,
                     "completion_tokens": response.completion_tokens,
+                    "attempts": attempts,
                     "decision_excerpt": decision_excerpt[:280],
                 },
                 detailed={
                     "temperature": temperature,
-                    "max_tokens": max_tokens,
+                    "max_tokens": attempts[-1]["max_tokens"],
                     "disable_thinking": disable_thinking,
                     "json_schema_title": (json_schema or {}).get("title", "") if json_schema else "",
                     "messages": messages,

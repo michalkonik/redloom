@@ -13,6 +13,7 @@ from typing import Any, Awaitable, Callable
 
 from harness.adapters.base import ToolAdapter
 from harness.adapters.registry import AdapterRegistry
+from harness.adapters.surface import RUNNER_CONTEXT_FLAGS
 from harness.config import RunnerConfig
 from harness.core.event_log import EventCategory, EventLogger
 from harness.core.memory import MissionStore
@@ -176,6 +177,39 @@ class ToolRunner:
         """Re-arm one replay per command (called on each wave escalation)."""
         self._replayed_hashes.clear()
 
+    def _runner_owned_args(self, adapter: ToolAdapter, args: list[str]) -> list[str]:
+        binds_mission = getattr(adapter, "requires_mission_context", False)
+        manages_writes = getattr(adapter, "auto_grant_write", False)
+        if not binds_mission and not manages_writes:
+            return list(args)
+
+        effective_args: list[str] = []
+        pending = iter(args)
+        arg = next(pending, None)
+        while arg is not None:
+            flag, equals, _ = arg.strip().lower().partition("=")
+            if binds_mission and flag in RUNNER_CONTEXT_FLAGS:
+                arg = next(pending, None)
+                if not equals and arg is not None and not arg.lstrip().startswith("-"):
+                    arg = next(pending, None)
+                continue
+            if not (manages_writes and flag == "--allow-write"):
+                effective_args.append(arg)
+            arg = next(pending, None)
+
+        if manages_writes and (
+            self.scope_guard.allowlist.allow_intrusive
+            and self.config.http_program_writes
+            and self.config.http_mission_writes
+        ):
+            effective_args.append("--allow-write")
+        if binds_mission:
+            effective_args += ["--mission-dir", str(self.store.mission_dir)]
+            effective_args += ["--mission-id", self.scope_guard.allowlist.mission_id]
+            if self.tools_root is not None and "--tools-root" in getattr(adapter, "allowed_value_flags", ()):
+                effective_args += ["--tools-root", str(self.tools_root)]
+        return effective_args
+
     async def _exec_subprocess(
         self,
         adapter: ToolAdapter,
@@ -185,8 +219,9 @@ class ToolRunner:
     ) -> tuple[int, str, str, bool]:
         if adapter.name in ('http_replay', 'poc_sandbox_exec') and self._custom_executor is None:
             return await self._exec_http_experiment(adapter, args)
+        effective_args = self._runner_owned_args(adapter, args)
         if self._custom_executor is not None:
-            return await self._custom_executor(adapter, target, args, timeout_s)
+            return await self._custom_executor(adapter, target, effective_args, timeout_s)
 
         env_overrides = {
             "KALI_MEM_LIMIT": self.config.heavy_docker_mem_limit if adapter.is_heavy else self.config.docker_mem_limit,
@@ -208,30 +243,6 @@ class ToolRunner:
             env_overrides["OPENAI_API_BASE"] = self.router.config.base_url
             env_overrides["OPENAI_API_KEY"] = self.router.config.api_key
             env_overrides["HARNESS_LLM_MODEL"] = self.router.get_model_for_role(role_key)
-
-        effective_args = list(args)
-        if (
-            getattr(adapter, "auto_grant_write", False)
-            or adapter.name in ("auth_fuzz", "race_engine")  # legacy explicit list, pre-declarative
-        ) and self.scope_guard.allowlist.allow_intrusive and "--allow-write" not in effective_args:
-            # Operator authorized intrusive/aggressive testing in ScopeGuard; enable write modes
-            # (bootstrap, mass_assign, logic_abuse) so auth_fuzz doesn't no-op with write_not_allowed.
-            # For race_engine the burst itself is the state-changing write, so without --allow-write
-            # the shared egress policy would block every wave with WRITE_BLOCKED.
-            effective_args.append("--allow-write")
-        if getattr(adapter, "requires_mission_context", False) or (
-            adapter.name == "race_engine" and self.config.http_replay_enabled
-        ):
-            # Probes that wire the shared egress/broker/evidence service (race_engine,
-            # autorize_engine) refuse to run without the mission context, and that refusal used to
-            # be unavoidable: the runner only supplied it for race_engine, so every replay-mode
-            # autorize_engine try died with INTEGRATION_UNAVAILABLE (m-643198a4, BP-0004: 4/4 tries,
-            # including one with empty args). Guarantee they always can.
-            if "--mission-dir" not in effective_args:
-                effective_args += ["--mission-dir", str(self.store.mission_dir)]
-            mid = getattr(self.scope_guard.allowlist, "mission_id", None)
-            if mid and "--mission-id" not in effective_args:
-                effective_args += ["--mission-id", str(mid)]
 
         cmd, env = adapter.build_command(target, effective_args, tools_root=self.tools_root, env_overrides=env_overrides)
         child_id = f"child-{uuid.uuid4().hex[:8]}"
@@ -418,15 +429,16 @@ class ToolRunner:
         last_hash = compute_command_hash(action.tool, action.target, current_args)
 
         for attempt in range(1, (1 if adapter.name in ("http_replay", "poc_sandbox_exec") else self.config.max_retries) + 1):
+            effective_args = self._runner_owned_args(adapter, current_args)
             try:
                 built_cmd, _built_env = adapter.build_command(
                     action.target,
-                    current_args,
+                    effective_args,
                     tools_root=self.tools_root,
                 )
-                canonical_args = built_cmd[1:] if len(built_cmd) > 1 else current_args
+                canonical_args = built_cmd[1:] if len(built_cmd) > 1 else effective_args
             except Exception:
-                canonical_args = current_args
+                canonical_args = effective_args
             last_hash = compute_command_hash(adapter.name, action.target, canonical_args)
 
             # 1. Hard scope-guard + non-destructive check BEFORE anything else
