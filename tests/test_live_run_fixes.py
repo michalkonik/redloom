@@ -547,3 +547,102 @@ def test_auth_fuzz_adapter_drops_url_flags_keeps_decided_mode() -> None:
     assert cmd[-1] == "https://app.intothecryptoverse.com"  # harness owns the target
     assert cmd[:3] == [cmd[0], "-m", "harness.tools.tier2_auth"]
     assert isinstance(env, dict)
+
+
+# --- 9. Decision→execution fidelity: silent flag drops are observable + declared ---------
+# (m-643198a4, BP-0004: the reward probe --escalation-field tier was dropped by the adapter
+#  whitelist, so a decided step silently executed as a weaker command and still exited 0.)
+
+
+def test_dropped_decision_args_emit_one_ledger_event(tmp_path: Path) -> None:
+    async def executor(adapter, target, args, timeout_s):
+        return (0, json.dumps({"endpoints": [], "candidate_findings": [], "signals": {"mode": "bola"}}), "", False)
+
+    runner, ev = _runner(tmp_path, executor)
+    action = PlannedAction(
+        hypothesis_id=1, component="auth_fuzz", tool="auth_fuzz",
+        target="https://www.decathlon.pl",
+        args=["--mode", "bola", "--rate-limit-ms", "3000"],
+    )
+    _res, _h, _st = asyncio.run(runner.execute("m-fix", 1, action))
+    _res, _h, _st = asyncio.run(runner.execute("m-fix", 2, action))  # repeated decision
+    hits = [r for r in _read(tmp_path / "events.jsonl") if r["event_code"] == "DECISION_ARGS_DROPPED"]
+    assert len(hits) == 1, "dropped flags are reported once per tool+flag, not per step"
+    assert "--rate-limit-ms" in json.dumps(hits[0]["details"])
+    assert hits[0]["mission_id"] == "m-fix"
+
+
+def test_supported_decision_args_emit_no_drop_event(tmp_path: Path) -> None:
+    async def executor(adapter, target, args, timeout_s):
+        return (0, json.dumps({"endpoints": [], "candidate_findings": [], "signals": {"mode": "mass_assign"}}), "", False)
+
+    runner, _ev = _runner(tmp_path, executor)
+    action = PlannedAction(
+        hypothesis_id=1, component="auth_fuzz", tool="auth_fuzz",
+        target="https://www.decathlon.pl",
+        args=["--mode", "mass_assign", "--allow-write", "--escalation-field", "tier", "--escalation-value", "pro"],
+    )
+    asyncio.run(runner.execute("m-fix", 1, action))
+    codes = [r["event_code"] for r in _read(tmp_path / "events.jsonl")]
+    assert "DECISION_ARGS_DROPPED" not in codes  # the decided intent survives to the CLI
+
+
+def test_prompt_catalog_declares_accepted_flags() -> None:
+    """The planner must see each probe's real CLI surface, or it keeps inventing flags."""
+    from harness.adapters.registry import AdapterRegistry
+    from harness.core.markdown_brain import format_tool_catalog_for_prompt
+
+    cat = format_tool_catalog_for_prompt(AdapterRegistry(auto_discover=False), check_availability=False)
+    auth_line_idx = [i for i, l in enumerate(cat.splitlines()) if l.startswith("- `auth_fuzz`")]
+    assert auth_line_idx, "auth_fuzz missing from the LLM tool catalog"
+    contract = cat.splitlines()[auth_line_idx[0] + 1]
+    assert "--escalation-field" in contract and "--escalation-value" in contract
+    assert "bola|mass_assign|logic_abuse" in contract.replace("bootstrap|", "bootstrap|")
+    assert "unlisted flags are dropped" in contract
+
+
+# --- 10. Replay-wired probes always receive the mission context --------------------------
+# (m-643198a4, BP-0004: the runner set REDLOOM_HTTP_REPLAY_ENABLED=1 for autorize_engine but
+#  only ever passed --mission-dir/--mission-id to race_engine, so 4/4 autorize tries exited 2
+#  with INTEGRATION_UNAVAILABLE — the BOLA/BFLA/mass-assignment matrix could never run.)
+
+
+def test_replay_wired_probes_receive_mission_context(tmp_path: Path, monkeypatch) -> None:
+    from harness.core import runner as rmod
+
+    captured: dict[str, Any] = {}
+
+    def boom(*cmd: Any, **kw: Any):
+        captured["cmd"] = list(cmd)
+        captured["env"] = kw.get("env") or {}
+        raise FileNotFoundError("stop before spawning")
+
+    monkeypatch.setattr(rmod.asyncio, "create_subprocess_exec", boom)
+    runner, _ev = _runner(tmp_path, None)
+    runner.config.http_replay_enabled = True
+    action = PlannedAction(
+        hypothesis_id=1, component="auth_fuzz", tool="autorize_engine",
+        target="https://www.decathlon.pl", args=["--mode", "run", "--stealth"],
+    )
+    asyncio.run(runner.execute("m-fix", 1, action))
+    cmd = captured.get("cmd") or []
+    assert "--mission-dir" in cmd and "--mission-id" in cmd, cmd
+    assert "--allow-write" in cmd  # operator authorized intrusive testing; MA/method swaps must not self-skip
+    assert cmd[-1] == "https://www.decathlon.pl"
+    assert captured["env"].get("REDLOOM_HTTP_REPLAY_ENABLED") == "1"
+
+
+def test_replay_probes_declare_their_needs() -> None:
+    """Mission-context wiring is a declared capability, not a tool-name special case."""
+    from harness.adapters.auth import AuthFuzzAdapter
+    from harness.adapters.authz import AutorizeEngineAdapter
+    from harness.adapters.race import RaceEngineAdapter
+
+    assert AutorizeEngineAdapter.requires_mission_context is True
+    assert RaceEngineAdapter.requires_mission_context is True
+    for cls in (AuthFuzzAdapter, AutorizeEngineAdapter, RaceEngineAdapter):
+        assert cls.auto_grant_write is True
+        assert "--allow-write" in cls.allowed_bool_flags
+    for cls in (AutorizeEngineAdapter, RaceEngineAdapter):
+        for flag in ("--mission-dir", "--mission-id"):
+            assert flag in cls.allowed_value_flags, f"{cls.name} would drop {flag}"

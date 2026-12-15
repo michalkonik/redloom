@@ -52,3 +52,5 @@ class AutorizeEngineAdapter(BuiltinProbeAdapter):
         "--canary-value",
     )
     allowed_bool_flags = ("--stealth", "--allow-write")
+    requires_mission_context = True
+    auto_grant_write = True

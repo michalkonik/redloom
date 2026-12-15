@@ -27,6 +27,7 @@ class AuthFuzzAdapter(BuiltinProbeAdapter):
     allowed_value_flags = ("--mode", "--attempt", "--timeout", "--budget-s", "--state-file", "--endpoints",
                            "--escalation-field", "--escalation-value", "--auth-header", "--user-id")
     allowed_bool_flags = ("--stealth", "--allow-write")
+    auto_grant_write = True
     mode_aliases = {
         "tier_escalation": "logic_abuse",
         "privilege_escalation": "logic_abuse",

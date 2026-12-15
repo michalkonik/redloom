@@ -249,6 +249,7 @@ class ToolCatalogEntry:
     risk: str
     is_heavy: bool
     best_for: str
+    arg_contract: str = ""  # exact accepted CLI surface (built-in probes)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -259,6 +260,7 @@ class ToolCatalogEntry:
             "risk": self.risk,
             "is_heavy": self.is_heavy,
             "best_for": self.best_for,
+            "arg_contract": self.arg_contract,
         }
 
 
@@ -302,6 +304,13 @@ def build_live_tool_catalog(
             or str(getattr(adapter, "description", "") or "").strip()
             or f"Host security tool for layer '{layer}'."
         )
+        contract = ""
+        probe = getattr(adapter, "arg_contract", None)
+        if callable(probe):
+            try:
+                contract = str(probe() or "")
+            except Exception:
+                contract = ""
         entries.append(
             ToolCatalogEntry(
                 name=name,
@@ -311,6 +320,7 @@ def build_live_tool_catalog(
                 risk=risk,
                 is_heavy=is_heavy,
                 best_for=desc,
+                arg_contract=contract,
             )
         )
     # Sort: builtin probes first, then ready host tools, then ready secondary harnesses, then auto-discovered
@@ -344,6 +354,8 @@ def format_tool_catalog_for_prompt(
         lines.append("### Built-In Probes (fast, always ready)")
         for e in builtins[:10]:
             lines.append(f"- `{e.name}` [layer={e.layer}, risk={e.risk}]: {e.best_for}")
+            if e.arg_contract:
+                lines.append(f"  accepts: {e.arg_contract}")
     if host_tools:
         lines.append("### Installed Security Tools")
         for e in host_tools[:20]:

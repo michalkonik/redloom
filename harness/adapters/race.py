@@ -58,6 +58,8 @@ class RaceEngineAdapter(BuiltinProbeAdapter):
         "--mission-id",
     )
     allowed_bool_flags = ("--allow-write", "--stealth", "--idempotency-key", "--probe-idempotency")
+    requires_mission_context = True
+    auto_grant_write = True
 
     def parse_output(self, **kwargs):
         result = super().parse_output(**kwargs)

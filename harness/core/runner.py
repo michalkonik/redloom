@@ -91,6 +91,7 @@ class ToolRunner:
         self._unavailable_tools: dict[str, str] = {}  # tool -> reason (missing binary); skips instead of re-crashing
         self._waf_hits: dict[str, int] = {}  # tool|target -> consecutive WAF/rate-limit verdicts
         self._waf_cooldown_until: dict[str, float] = {}  # tool|target -> monotonic deadline
+        self._dropped_arg_noted: set[str] = set()  # tool|flag -> already reported once
         self._on_heartbeat = on_heartbeat
         self._extra_env_overrides: dict[str, str] = dict(extra_env_overrides or {})
 
@@ -195,7 +196,7 @@ class ToolRunner:
         env_overrides.update(self._compliance_env())
         if self._extra_env_overrides:
             env_overrides.update(self._extra_env_overrides)
-        if adapter.name in ("autorize_engine", "race_engine") and self.config.http_replay_enabled:
+        if (getattr(adapter, "requires_mission_context", False) or adapter.name in ("autorize_engine", "race_engine")) and self.config.http_replay_enabled:
             # TASK-15/16 integration: the subprocess must route every send through the shared
             # egress/broker/evidence service, never through a direct client.
             env_overrides["REDLOOM_HTTP_REPLAY_ENABLED"] = "1"
@@ -210,18 +211,22 @@ class ToolRunner:
 
         effective_args = list(args)
         if (
-            adapter.name in ("auth_fuzz", "race_engine")
-            and self.scope_guard.allowlist.allow_intrusive
-            and "--allow-write" not in effective_args
-        ):
+            getattr(adapter, "auto_grant_write", False)
+            or adapter.name in ("auth_fuzz", "race_engine")  # legacy explicit list, pre-declarative
+        ) and self.scope_guard.allowlist.allow_intrusive and "--allow-write" not in effective_args:
             # Operator authorized intrusive/aggressive testing in ScopeGuard; enable write modes
             # (bootstrap, mass_assign, logic_abuse) so auth_fuzz doesn't no-op with write_not_allowed.
             # For race_engine the burst itself is the state-changing write, so without --allow-write
             # the shared egress policy would block every wave with WRITE_BLOCKED.
             effective_args.append("--allow-write")
-        if adapter.name == "race_engine" and self.config.http_replay_enabled:
-            # The race engine wires the shared egress/broker/evidence service only when it can
-            # read the mission; guarantee it always can instead of failing INTEGRATION_UNAVAILABLE.
+        if getattr(adapter, "requires_mission_context", False) or (
+            adapter.name == "race_engine" and self.config.http_replay_enabled
+        ):
+            # Probes that wire the shared egress/broker/evidence service (race_engine,
+            # autorize_engine) refuse to run without the mission context, and that refusal used to
+            # be unavoidable: the runner only supplied it for race_engine, so every replay-mode
+            # autorize_engine try died with INTEGRATION_UNAVAILABLE (m-643198a4, BP-0004: 4/4 tries,
+            # including one with empty args). Guarantee they always can.
             if "--mission-dir" not in effective_args:
                 effective_args += ["--mission-dir", str(self.store.mission_dir)]
             mid = getattr(self.scope_guard.allowlist, "mission_id", None)
@@ -335,6 +340,21 @@ class ToolRunner:
         adapter = self.adapters.get(action.tool)
         current_args = list(action.args)
         last_hash = compute_command_hash(action.tool, action.target, current_args)
+
+        # Decision→execution fidelity: built-in probe adapters whitelist CLI flags, so a
+        # decided argument can be dropped silently and the try still exits 0 — the ledger
+        # then reads as if the decided intent ran (observed live: the reward probe
+        # --escalation-field tier was discarded, spending a step for nothing). The report is
+        # only emitted for tries that actually execute, and once per tool+flag, so the
+        # reflector/learner stops re-deciding flags the tool cannot honour.
+        drop_report: list[str] = []
+        probe_drop = getattr(adapter, "dropped_builtin_args", None)
+        if callable(probe_drop) and current_args:
+            try:
+                dropped = [str(d) for d in probe_drop(action.target, current_args)]
+            except Exception:
+                dropped = []
+            drop_report = [d for d in dropped if f"{action.tool}|{d.split('=', 1)[0]}" not in self._dropped_arg_noted]
 
         # WAF cooldown: after repeated WAF/rate-limit verdicts on the same tool+target,
         # short-circuit instead of spawning a fresh (often browser) process just to be 403'd again.
@@ -500,6 +520,20 @@ class ToolRunner:
                     component=action.component,
                     details={"args": safe_args, "timeout_s": timeout_s, "risk_level": action.risk_level.value},
                 )
+            if drop_report:
+                redacted_dropped = redact_cli_args(drop_report)
+                for d in drop_report:
+                    self._dropped_arg_noted.add(f"{action.tool}|{d.split('=', 1)[0]}")
+                if self.event_logger:
+                    self.event_logger.warning(
+                        EventCategory.TOOL,
+                        "DECISION_ARGS_DROPPED",
+                        f"{action.tool} does not accept {' '.join(redacted_dropped)}; "
+                        f"the decided command executed in a weaker form",
+                        mission_id=mission_id,
+                        component=action.component,
+                        details={"dropped": redacted_dropped, "decided_args": safe_args},
+                    )
             exit_code, stdout, stderr, timed_out = await self._exec_subprocess(
                 adapter, action.target, current_args, timeout_s
             )
