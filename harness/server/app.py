@@ -73,6 +73,10 @@ class StartMissionRequest(BaseModel):
     attachments: list[AttachmentPayload] = Field(default_factory=list)
     additional_context: str = ""
     bounty_id: str = ""
+    # Per-mission compliance override (program-mandated headers such as a required User-Agent) and
+    # egress program-key; when omitted, the egress key defaults to bounty_id and headers to config.
+    http_required_headers: dict[str, str] | None = None
+    http_program_key: str | None = None
 
 
 class RetestProfileRequest(BaseModel):
@@ -440,7 +444,8 @@ def create_app(
             "models_count": len(rt.router.get_cached_models()),
             "is_first_run": rt.onboarding.is_first_run(),
             "startup_needs_attention": bool(rt.startup_report and rt.startup_report.needs_attention),
-            "active_missions": len(rt.missions),
+            "active_missions": sum(1 for o in rt.missions.values() if o.status.value not in ("COMPLETE", "STOPPED", "FAILED")),
+            "retained_missions": len(rt.missions),
         }
 
     # --- Local LLM Models ---
@@ -1347,6 +1352,8 @@ def create_app(
                 operator_attachments=[a.model_dump() for a in req.attachments[:5]],
                 additional_context=req.additional_context,
                 bounty_id=resolved_bid,
+                http_required_headers=req.http_required_headers,
+                http_program_key=req.http_program_key,
             )
         except Exception as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

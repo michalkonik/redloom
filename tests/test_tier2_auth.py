@@ -144,6 +144,186 @@ def test_bootstrap_requires_write_or_creds(tmp_path: Path) -> None:
     assert out["signals"]["reason"] == "write_not_allowed"
 
 
+def test_bootstrap_operator_password_login_failure_reports_requests(monkeypatch, tmp_path: Path) -> None:
+    """Operator password creds that fail to mint a token must report the login attempts
+    they actually made (regression: requests was hard-stuck at 0, which made the
+    reflector hallucinate 'credentials invalid or expired')."""
+    for v in ("BH_AUTH_TOKEN_A", "BH_AUTH_TOKEN_B"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("BH_AUTH_USER_A", "operator@example.com")
+    monkeypatch.setenv("BH_AUTH_PASS_A", "correct-but-sandbox-rejects-horse")
+    monkeypatch.setenv("BH_AUTH_LOGIN_URL", "/login/auth")  # single deterministic candidate
+    client = FakeClient({})  # everything 404s -> no credential minted, but requests ARE issued
+    out = __import__("harness.tools.tier2_auth", fromlist=["x"]).mode_bootstrap(
+        ORIGIN, client, timeout_s=5, deadline=_deadline(), state_file=str(tmp_path / "s.json"), allow_write=True)
+    sig = out["signals"]
+    assert sig["auth_mode"] == "unavailable"
+    assert sig["reason"] == "env_credentials_login_failed"
+    assert sig["requests"] > 0, "login attempts must be reported, not hard-zeroed"
+    assert client.calls, "a login POST must actually have been attempted"
+    assert "submitted" in sig["hint"] and "rejected" not in sig["hint"]
+
+
+def test_bootstrap_operator_password_no_login_endpoint_is_not_login_failed(monkeypatch, tmp_path: Path) -> None:
+    """With no reachable login candidate at all (0 LOGIN attempts), the signal must say the
+    login endpoint was unreachable, not that the password was rejected. JS mining for a Firebase
+    key may still issue GET recon - those must NOT be counted as login attempts."""
+    for v in ("BH_AUTH_TOKEN_A", "BH_AUTH_TOKEN_B", "BH_AUTH_LOGIN_URL", "BH_AUTH_FIREBASE_KEY"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("BH_AUTH_USER_A", "operator@example.com")
+    monkeypatch.setenv("BH_AUTH_PASS_A", "whatever")
+    monkeypatch.setattr(__import__("harness.tools.tier2_auth", fromlist=["x"]), "LOGIN_VOCAB", [])
+    client = FakeClient({})
+    out = __import__("harness.tools.tier2_auth", fromlist=["x"]).mode_bootstrap(
+        ORIGIN, client, timeout_s=5, deadline=_deadline(), state_file=str(tmp_path / "s.json"), allow_write=True)
+    sig = out["signals"]
+    assert sig["auth_mode"] == "unavailable"
+    assert sig["reason"] == "login_endpoint_unreachable"
+    # JS recon (GETs) may run looking for a Firebase key, but no login POST was ever issued.
+    posts = [c for c in client.calls if c[0] == "POST"]
+    assert posts == [], f"no login POST expected when the endpoint is unreachable, got {posts}"
+    assert "0 login" in sig["hint"] and "attempt(s)" not in sig["hint"]
+
+
+def test_bootstrap_operator_password_firebase_signin_succeeds(monkeypatch, tmp_path: Path) -> None:
+    """Firebase Email/Password SPA (e.g. Into The Cryptoverse): an operator-forwarded password
+    for a PRE-EXISTING account must be exchanged through accounts:signInWithPassword. The
+    native login vocabulary (/api/login ...) 404s on a Next.js SPA and accounts:signUp would
+    answer EMAIL_EXISTS, so without this the run dead-ends at env_credentials_login_failed."""
+    for v in ("BH_AUTH_TOKEN_A", "BH_AUTH_TOKEN_B", "BH_AUTH_LOGIN_URL", "BH_AUTH_FIREBASE_KEY"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("BH_AUTH_USER_A", "michal.konik.praca@gmail.com")
+    monkeypatch.setenv("BH_AUTH_PASS_A", "s3cr3t-operator-password")
+    monkeypatch.setenv("BH_AUTH_FIREBASE_KEY", "AIzaTest-ITC-key-0123456789")
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    monkeypatch.setattr(mod, "LOGIN_VOCAB", [])  # SPA exposes no native login route -> go straight to firebase
+    fb_url = "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=AIzaTest-ITC-key-0123456789"
+    client = FakeClient({
+        ("POST", fb_url): FakeResp(200, {
+            "idToken": "eyJhbGciOi-ittest-idtoken-abcdef0123456789",
+            "refreshToken": "rt-ittest-refresh-0123456789abcdef",
+        }, fb_url),
+    })
+    out = mod.mode_bootstrap(
+        ORIGIN, client, timeout_s=5, deadline=_deadline(),
+        state_file=str(tmp_path / "s.json"), allow_write=True)
+    sig = out["signals"]
+    assert sig["auth_mode"] == "env_credentials", sig
+    assert sig["identity_a"]["token_fingerprint"], sig
+    blob = json.dumps(out)
+    assert "s3cr3t-operator-password" not in blob and "eyJhbGciOi-ittest" not in blob  # no secret leak
+    urls = [u for (_m, u, _k) in client.calls]
+    assert any("signInWithPassword" in u for u in urls), urls
+    assert not any("signUp" in u for u in urls), "existing-account login must NOT use signUp"
+    state = json.loads((tmp_path / "s.json").read_text())
+    assert state["auth_mode"] == "env_credentials"
+    assert state["identity_a"]["auth_provider"] == "firebase"
+    assert state["identity_a"]["obtained_via"] == "operator_env_firebase_signin"
+    assert (tmp_path / "s.json").stat().st_mode & 0o777 == 0o600
+
+
+def test_bootstrap_operator_refresh_token_self_heals_session(monkeypatch, tmp_path: Path) -> None:
+    """Firebase Email-Link SPA (Into The Cryptoverse): the operator has NO password; the session
+    is an idToken that expires in ~1h. A forwarded refreshToken must be exchanged at
+    securetoken.googleapis.com so a multi-hour run keeps its session past the auth wall, and the
+    minted idToken must reach the env_credentials path WITHOUT leaking into tool output."""
+    for v in ("BH_AUTH_TOKEN_A", "BH_AUTH_TOKEN_B", "BH_AUTH_USER_A", "BH_AUTH_PASS_A",
+              "BH_AUTH_USER_B", "BH_AUTH_PASS_B", "BH_AUTH_REFRESH_TOKEN_B",
+              "BH_AUTH_LOGIN_URL", "BH_AUTH_FIREBASE_KEY"):
+        monkeypatch.delenv(v, raising=False)
+    monkeypatch.setenv("BH_AUTH_REFRESH_TOKEN_A", "rt-operator-refresh-0123456789abcdef")
+    monkeypatch.setenv("BH_AUTH_FIREBASE_KEY", "AIzaTest-ITC-key-0123456789")
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    st_url = "https://securetoken.googleapis.com/v1/token?key=AIzaTest-ITC-key-0123456789"
+    client = FakeClient({
+        ("POST", st_url): FakeResp(200, {
+            "access_token": "eyJhbGciOi-refreshed-idtoken-abcdef0123456789",
+            "id_token": "eyJhbGciOi-refreshed-idtoken-abcdef0123456789",
+            "refresh_token": "rt-rotated-refresh-9876543210fedcba",
+            "expires_in": "3600", "token_type": "Bearer",
+        }, st_url),
+    })
+    out = mod.mode_bootstrap(
+        ORIGIN, client, timeout_s=5, deadline=_deadline(),
+        state_file=str(tmp_path / "s.json"), allow_write=True)
+    sig = out["signals"]
+    assert sig["auth_mode"] == "env_credentials", sig
+    assert sig["identity_a"]["token_fingerprint"], sig
+    assert sig.get("auth_token_source") == "firebase_refresh_token", sig
+    urls = [u for (_m, u, _k) in client.calls]
+    assert any("securetoken.googleapis.com" in u for u in urls), urls
+    assert not any("signInWithPassword" in u or "signUp" in u for u in urls), urls
+    blob = json.dumps(out)
+    assert "rt-operator-refresh" not in blob and "eyJhbGciOi-refreshed" not in blob  # no secret leak
+    state = json.loads((tmp_path / "s.json").read_text())
+    assert state["auth_mode"] == "env_credentials"
+    assert (tmp_path / "s.json").stat().st_mode & 0o777 == 0o600
+
+
+def test_try_firebase_signin_rejects_bad_credentials(tmp_path: Path) -> None:
+    """Helper unit test: a signInWithPassword rejection must not fabricate a credential and
+    must never fall through to accounts:signUp."""
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    fb_url = "https://identitytoolkit.googleapis.com/v1/accounts:signInWithPassword?key=K"
+    client = FakeClient({
+        ("POST", fb_url): FakeResp(400, {"error": {"message": "EMAIL_NOT_FOUND"}}, fb_url),
+    })
+    got, reason, used = mod._try_firebase_signin(ORIGIN, client, "a@b.test", "pw", "K", _deadline(), 0.0)
+    assert got is None and reason == "firebase_signin_rejected" and used == 1
+    assert all("signInWithPassword" in u for (_m, u, _k) in client.calls)
+    # missing inputs short-circuit without any network call
+    assert mod._try_firebase_signin(ORIGIN, client, "a@b.test", "", "K", _deadline(), 0.0) == (None, "no_firebase_key", 0)
+    assert mod._try_firebase_signin(ORIGIN, client, "a@b.test", "pw", "", _deadline(), 0.0) == (None, "no_firebase_key", 0)
+
+
+def test_surface_gates_new_login_reason_as_auth_required() -> None:
+    from harness.adapters.surface import SurfaceIntelAdapter  # noqa: F401  (import smoke)
+    src = Path("harness/adapters/surface.py").read_text(encoding="utf-8")
+    assert "login_endpoint_unreachable" in src  # AUTH_REQUIRED gate includes the new reason
+
+
+def test_tier2_required_headers_from_env(monkeypatch) -> None:
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    monkeypatch.delenv("REDLOOM_HTTP_REQUIRED_HEADERS", raising=False)
+    assert mod._required_headers_from_env() == {}
+    monkeypatch.setenv("REDLOOM_HTTP_REQUIRED_HEADERS", '{"User-Agent":"redloom-researcher/1.0 (+x@y.z)"}')
+    assert mod._required_headers_from_env() == {"User-Agent": "redloom-researcher/1.0 (+x@y.z)"}
+    monkeypatch.setenv("REDLOOM_HTTP_REQUIRED_HEADERS", "not-json")
+    assert mod._required_headers_from_env() == {}
+    monkeypatch.setenv("REDLOOM_HTTP_REQUIRED_HEADERS", '["a","b"]')  # non-dict
+    assert mod._required_headers_from_env() == {}
+
+
+def test_run_tier2_stamps_compliance_headers_on_client(monkeypatch, tmp_path: Path) -> None:
+    """Bare `_bounded(client,'GET',url)` calls (JS asset fetch, BOLA anonymous baseline)
+    inherit httpx client-default headers; the client MUST carry the program-required UA."""
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    captured: dict = {}
+
+    class _CtxClient:
+        def __init__(self, headers=None, **kw):
+            captured["headers"] = dict(headers or {})
+            captured["kw"] = kw
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+        def stream(self, *a, **kw):  # not reached (allow_write=False short-circuits)
+            raise AssertionError("client used unexpectedly")
+
+    monkeypatch.setattr(mod.httpx, "Client", _CtxClient)
+    monkeypatch.setattr(mod, "DEFAULT_HEADERS", {"User-Agent": "redloom-researcher/1.0 (+x@y.z)", "X-Program": "BP-0002"})
+    out = mod.run_tier2(ORIGIN, mode="bootstrap", timeout_s=5, budget_s=30, allow_write=False,
+                        state_file=str(tmp_path / "s.json"))
+    assert out["signals"]["reason"] == "write_not_allowed"
+    assert captured["headers"].get("User-Agent") == "redloom-researcher/1.0 (+x@y.z)"
+    assert captured["headers"].get("X-Program") == "BP-0002"
+
+
+
 def test_bootstrap_firebase_identitytoolkit_shape(tmp_path: Path) -> None:
     js = b'var cfg={apiKey:"AIzaSyDUMMYKEY_dummykey_dummykey99",projectId:"shop-123"};fetch("/api/health");'
     client = FakeClient({
@@ -279,6 +459,143 @@ def test_mass_assign_requires_write_and_identity(tmp_path: Path) -> None:
     out = mod.mode_mass_assign(ORIGIN, FakeClient({}), timeout_s=5, deadline=_deadline(),
                                state_file=str(_state_file(tmp_path)), allow_write=False)
     assert out["signals"]["mass_assign_skipped"] == "write_not_allowed"
+
+
+# ------------------------------------------------- reward-attribute escalation wiring
+#
+# Live-run finding (BP-0004, mission m-643198a4): the planner/LLM correctly chose the
+# reward-qualifying attribute ("tier=pro" is the paid entitlement) and passed
+# --escalation-field/--escalation-value, but the adapter arg filter dropped the flags and
+# the tool had no such flags at all — so the decided intent never reached the wire while
+# the try still recorded KEEP. These tests pin the decided-intent -> on-the-wire contract.
+
+def test_reward_attribute_is_a_default_mass_assign_field() -> None:
+    """A subscription tier attribute must be probed even when the LLM passes no flags."""
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    fields = dict(mod.MASS_ASSIGN_FIELDS)
+    assert fields.get("tier") == "pro"
+    assert fields.get("subscription") == "pro"
+    assert fields.get("plan") == "premium"
+
+
+def test_mass_assign_operator_escalation_field_is_tested_first(tmp_path: Path) -> None:
+    """--escalation-field must be the FIRST body sent, ahead of the generic dictionary."""
+    profile = {"email": "a@x.test", "tier": "lite"}
+
+    def me(method, url, kw):
+        if method == "GET":
+            return FakeResp(200, dict(profile), url)
+        profile.update(kw.get("json") or {})
+        return FakeResp(200, {"ok": True}, url)
+
+    client = FakeClient({("GET", f"{ORIGIN}/api/me"): me,
+                         ("PATCH", f"{ORIGIN}/api/me"): me,
+                         ("PUT", f"{ORIGIN}/api/me"): me})
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    out = mod.mode_mass_assign(
+        ORIGIN, client, timeout_s=5, deadline=_deadline(),
+        state_file=str(_state_file(tmp_path)), allow_write=True,
+        endpoint_list=[f"{ORIGIN}/api/me"], escalation_field="tier", escalation_value="pro")
+    assert out["signals"]["escalation_target"] == "tier=pro"
+    patches = [kw.get("json") for (m, u, kw) in client.calls if m == "PATCH"]
+    assert patches and patches[0] == {"tier": "pro"}
+    tier = next(c for c in out["candidate_findings"] if c["parameter"] == "tier")
+    assert tier["readback_confirmed"] is True
+    assert tier["injected_value"] == '"pro"'
+    assert tier["baseline_value"] == '"lite"'
+    assert profile["tier"] == "lite"  # restored
+
+
+def test_mass_assign_auth_header_supplies_identity_without_bootstrap_state(tmp_path: Path) -> None:
+    """A session handed over on the command line must work with zero bootstrap state."""
+    profile = {"email": "a@x.test", "tier": "lite"}
+
+    def me(method, url, kw):
+        if method == "GET":
+            return FakeResp(200, dict(profile), url)
+        profile.update(kw.get("json") or {})
+        return FakeResp(200, {"ok": True}, url)
+
+    client = FakeClient({("GET", f"{ORIGIN}/api/me"): me,
+                         ("PATCH", f"{ORIGIN}/api/me"): me,
+                         ("PUT", f"{ORIGIN}/api/me"): me})
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    missing_state = tmp_path / "no-such-state.json"
+    out = mod.mode_mass_assign(
+        ORIGIN, client, timeout_s=5, deadline=_deadline(),
+        state_file=str(missing_state), allow_write=True, endpoint_list=[f"{ORIGIN}/api/me"],
+        escalation_field="tier", escalation_value="pro",
+        auth_header=f"Authorization: Bearer {TOKEN_A}")
+    assert out["signals"].get("mass_assign_skipped") is None
+    assert out["signals"]["identity_source"] == "auth_header"
+    sent = [kw.get("headers", {}).get("Authorization") for (m, u, kw) in client.calls]
+    assert sent and all(h == f"Bearer {TOKEN_A}" for h in sent)
+    assert not missing_state.exists()  # read-only fallback, no state written
+
+
+def test_identity_from_auth_header_parses_supported_schemes() -> None:
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    for raw, scheme in (("Authorization: Bearer xx1", "Bearer"), ("Bearer xx2", "Bearer"),
+                        ("Token xx3", "Token"), ("JWT xx4", "JWT"), ("xx5", "Bearer")):
+        ident = mod._identity_from_auth_header(raw)
+        assert ident and ident["token"] in ("xx1", "xx2", "xx3", "xx4", "xx5")
+        assert ident["scheme"] == scheme and ident["obtained_via"] == "operator_flag"
+    assert mod._identity_from_auth_header("") is None
+    # Cookie session and custom header names are honoured verbatim (no invented Bearer prefix).
+    cookie = mod._identity_from_auth_header("Cookie: sid=abc; ts=1")
+    assert cookie["kind"] == "cookie" and cookie["cookie"] == "sid=abc; ts=1"
+    custom = mod._identity_from_auth_header("X-Auth-Token: abc123")
+    assert custom["header_name"] == "X-Auth-Token" and custom["scheme"] == ""
+    assert mod._request_kwargs(cookie)["headers"] == {"User-Agent": mod.USER_AGENT,
+                                                      "Cookie": "sid=abc; ts=1"}
+    assert mod._request_kwargs(custom)["headers"]["X-Auth-Token"] == "abc123"
+    # Google-style gateway: primary token plus extra headers in one flag value.
+    combo = mod._identity_from_auth_header("Authorization: Bearer gg1;;X-Goog-AuthUser: 0")
+    hdrs = mod._request_kwargs(combo)["headers"]
+    assert hdrs["Authorization"] == "Bearer gg1" and hdrs["X-Goog-AuthUser"] == "0"
+
+
+def test_coerce_value_keeps_opaque_strings_as_strings() -> None:
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    assert mod._coerce_value("pro") == "pro"
+    assert mod._coerce_value("true") is True and mod._coerce_value("false") is False
+    assert mod._coerce_value("999999") == 999999
+    assert mod._coerce_value("1.5") == 1.5
+    assert mod._coerce_value('["admin"]') == ["admin"]
+    assert mod._coerce_value("2024-01-02") == "2024-01-02"  # not a number
+
+
+def test_bola_uses_cli_credential_and_object_id(tmp_path: Path) -> None:
+    """--auth-header / --user-id must survive into the BOLA oracle (object-level checks)."""
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    client = FakeClient({})
+    out = mod.mode_bola(ORIGIN, client, timeout_s=5, deadline=_deadline(),
+                        state_file=str(tmp_path / "none.json"),
+                        user_id="A6Y0GPBcl3eYuFgOT1PwgDGhhx53",
+                        auth_header=f"Authorization: Bearer {TOKEN_A}")
+    assert out["signals"].get("bola_user_id") == "A6Y0GPBcl3eYuFgOT1PwgDGhhx53"
+    assert out["signals"].get("bola_skipped") != "no_identity"
+
+
+def test_cli_forwards_escalation_and_credential_flags(monkeypatch) -> None:
+    """argparse must accept the orchestrator's decided intent and forward it verbatim."""
+    mod = __import__("harness.tools.tier2_auth", fromlist=["x"])
+    captured: dict = {}
+
+    def fake_run_tier2(target, **kw):
+        captured["target"] = target
+        captured.update(kw)
+        return {"endpoints": [], "params": [], "assets": [], "candidate_findings": [], "signals": {}}
+
+    monkeypatch.setattr(mod, "run_tier2", fake_run_tier2)
+    rc = mod.main(["--mode", "mass_assign", "--escalation-field", "tier", "--escalation-value", "pro",
+                   "--auth-header", f"Authorization: Bearer {TOKEN_A}", "--user-id", "USR-1",
+                   "--allow-write", ORIGIN])
+    assert rc == 0
+    assert captured["target"] == ORIGIN
+    assert captured["escalation_field"] == "tier" and captured["escalation_value"] == "pro"
+    assert captured["auth_header"] == f"Authorization: Bearer {TOKEN_A}"
+    assert captured["user_id"] == "USR-1"
 
 
 # ------------------------------------------------------------------ logic abuse

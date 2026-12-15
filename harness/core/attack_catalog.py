@@ -221,6 +221,26 @@ TOOL_SPECS: tuple[dict[str, Any], ...] = (
         "attack_types": ["auth_bola_idor", "business_logic_tier"],
     },
     {
+        "tool": "race_engine",
+        "aliases": ["race"],
+        "kind": "native_probe",
+        "is_ai_harness": False,
+        "specialization": "HTTP/2 Single-Packet Race / Double-Spend (TOCTOU) with HTTP/1.1 Parallel Last-Byte Fallback",
+        "category": "Built-in Security Probes",
+        "description": (
+            "Native TASK-16 race engine: opens N=20-50 concurrent HTTP/2 streams over one h2c "
+            "connection, sends HEADERS + DATA-minus-final-byte on each, then flushes the withheld "
+            "last bytes as a single TCP segment to hit the check-to-use window; falls back to an "
+            "HTTP/1.1 parallel last-byte / connection-pool burst when ALPN downgrades or h2c yields "
+            "no response. Proves double-redeem / double-spend strictly via a before/after GET "
+            "read-back state diff (applications > 1) plus Idempotency-Key support detection; one "
+            "burst per endpoint per wave, BP-compliant verbs/rate via the shared egress/broker."
+        ),
+        "risk_level": "INTRUSIVE",
+        "always_builtin": True,
+        "attack_types": ["race_condition", "business_logic_tier"],
+    },
+    {
         "tool": "lan_discovery",
         "kind": "native_probe",
         "is_ai_harness": False,
@@ -754,6 +774,24 @@ ATTACK_TYPE_SPECS: tuple[dict[str, Any], ...] = (
         "ai_harnesses": ["strix", "stride_gpt"],
         "layers": ["auth_fuzz", "business_logic"],
         "bounty_impact": "High–Critical — directly targets tier-upgrade and financial-impact bounty objectives.",
+    },
+    {
+        "id": "race_condition",
+        "name": "HTTP/2 Single-Packet Race / Double-Spend (TOCTOU)",
+        "category": "3. Authentication & Access Control",
+        "description": (
+            "Races the check-to-use window on state-changing endpoints: an HTTP/2 single-packet burst "
+            "opens N concurrent streams, sends HEADERS + DATA-minus-final-byte per stream, then flushes "
+            "the withheld last bytes in one TCP segment so every request passes the guard before the "
+            "first commits; falls back to an HTTP/1.1 parallel last-byte / connection-pool burst when "
+            "ALPN downgrades. Confirms double-redeem / double-spend / balance double-apply strictly via "
+            "a before/after GET read-back state diff (applications > 1) plus Idempotency-Key detection."
+        ),
+        "suitable_targets": ["Coupon / Promo-Code Redemption", "Wallet, Credit & Loyalty Balance APIs", "One-Shot Reset/Invite Tokens", "Checkout & Flash-Sale Inventory", "Free-Trial / Entitlement Grants"],
+        "tools": ["race_engine", "auth_fuzz", "http_repeater"],
+        "ai_harnesses": ["strix"],
+        "layers": ["race", "business_logic"],
+        "bounty_impact": "High–Critical — double-redeem / double-spend directly causes financial loss; a top e-commerce bounty class.",
     },
     {
         "id": "sqli_assessment",

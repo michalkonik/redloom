@@ -44,11 +44,25 @@ def _utc_now() -> str:
 # Mapping from bounty qualifying vulnerability keywords -> coverage layers & preferred tools/harnesses
 QUALIFYING_TO_LAYERS: list[tuple[tuple[str, ...], str, list[str], list[str], float]] = [
     (
-        ("idor", "bola", "broken object", "access control", "privilege escalation", "auth bypass", "authentication", "authorization", "session", "jwt", "oauth", "account takeover", "mass assignment", "business logic", "checkout", "payment"),
+        ("idor", "bola", "broken object", "access control", "privilege escalation", "auth bypass", "authentication", "authorization", "session", "jwt", "oauth", "account takeover", "mass assignment", "business logic", "checkout", "payment", "open redirect", "redirect", "tier escalation", "privilege"),
         "auth_fuzz",
         ["auth_fuzz", "http_probe", "arjun"],
         ["strix", "shannon"],
         98.0,
+    ),
+    (
+        ("race condition", "toctou", "time of check", "double spend", "double booking", "concurrent request", "race"),
+        "race",
+        ["race_engine", "http_probe"],
+        ["strix"],
+        91.0,
+    ),
+    (
+        ("rest api", "api enumeration", "api security", "api endpoint", "broken object level", "object level authorization", "mass assignment", "graphql"),
+        "web_api",
+        ["ffuf", "arjun", "http_probe", "httpx"],
+        ["strix"],
+        90.0,
     ),
     (
         ("sql injection", "sqli", "nosql", "database injection", "orm injection"),
@@ -58,7 +72,7 @@ QUALIFYING_TO_LAYERS: list[tuple[tuple[str, ...], str, list[str], list[str], flo
         96.0,
     ),
     (
-        ("xss", "cross-site scripting", "dom xss", "stored xss", "reflected xss", "ssti", "template injection", "crlf", "html injection"),
+        ("xss", "cross-site scripting", "dom xss", "stored xss", "reflected xss", "ssti", "template injection", "crlf", "html injection", "csrf", "xsrf", "cross-site request forgery"),
         "web_xss",
         ["dalfox", "http_probe", "arjun"],
         ["strix", "shannon"],
@@ -336,7 +350,18 @@ def build_bounty_context(
             if isinstance(q, dict):
                 sev = str(q.get("severity_or_category") or q.get("severity") or q.get("title") or "").strip()
                 rew = str(q.get("reward_amount") or q.get("reward") or "").strip()
-                ex = str(q.get("examples") or q.get("description") or "").strip()
+                # Reward-grid entries carry the vulnerability CATEGORIES (RCE/SQLi/XSS/IDOR/...)
+                # under ``qualifying_vulns``; without them the reward-alignment matcher would
+                # only ever see the severity+reward label ("Critical — 2500 EUR") and never map
+                # the paid-for bug classes to their probe layers.
+                ex = str(
+                    q.get("examples")
+                    or q.get("qualifying_vulns")
+                    or q.get("qualifying_findings")
+                    or q.get("vuln_types")
+                    or q.get("description")
+                    or ""
+                ).strip()
                 parts = [p for p in (sev, rew, ex) if p]
                 s = " — ".join(parts) if parts else ""
             else:
@@ -538,11 +563,29 @@ class AssessmentPlan:
 
     @property
     def layer_priority_overrides(self) -> dict[str, float]:
-        return {
-            str(item["layer"]): float(item.get("priority", 80.0))
-            for item in self.prioritized_layers
-            if item.get("layer")
-        }
+        # Reward-aligned layers get a bounded lift so the bug classes the program actually
+        # pays for outrank generic infrastructure layers (port scans / raw TLS on a
+        # CDN-fronted web app) within a bounded budget. Without this the plan's coverage
+        # rank lets infra consume the whole iteration budget before SQLi/XSS/IDOR/race run.
+        out: dict[str, float] = {}
+        for item in self.prioritized_layers:
+            layer = item.get("layer")
+            if not layer:
+                continue
+            base = float(item.get("priority", 80.0))
+            alignment = item.get("qualifying_alignment") or []
+            lift = 0.0
+            if alignment:
+                lift = 18.0 + 4.0 * max(0, len(alignment) - 1)
+            out[str(layer)] = base + lift
+        if str(self.target_kind).lower() == "url":
+            # L3/L4 port + share enumeration is near-worthless on a web target (almost always
+            # CDN-fronted) and was observed consuming the bounded budget ahead of the reward-
+            # qualifying web layers; push pure infra to the very back of the selection queue.
+            for infra_layer in ("network", "lan_shares"):
+                if infra_layer not in out:
+                    out[infra_layer] = 60.0
+        return out
 
     @property
     def excluded_layer_reasons(self) -> dict[str, str]:
@@ -728,6 +771,9 @@ class BountyPlanRefiner:
             _add_or_boost("surface_exposure", 89.0, ["surface_exposure", "httpx"], ["strix"], "Shadow subdomains, exposed BaaS/GraphQL/API keys")
             _add_or_boost("side_door", 87.0, ["side_door", "ffuf"], ["strix"], "Auxiliary portals, open registration, admin panels")
             _add_or_boost("auth_fuzz", 92.0, ["auth_fuzz", "http_probe"], ["strix", "shannon"], "Authenticated logic abuse, BOLA/IDOR, mass assignment")
+            _add_or_boost("web_api", 90.0, ["ffuf", "arjun", "http_probe", "httpx"], ["strix"], "API surface: mass assignment, BOLA/IDOR, object-level authz, endpoint enumeration")
+            _add_or_boost("web_probe", 89.0, ["http_probe", "httpx"], ["strix"], "Auth/session/cookie posture and direct-object probing on live endpoints")
+            _add_or_boost("race", 88.0, ["race_engine", "http_probe"], ["strix"], "TOCTOU / business-logic race conditions (concurrent request / single-packet HTTP/2)")
             _add_or_boost("web_cve", 88.0, ["nuclei", "httpx"], ["strix"], "Known CVEs and template-backed misconfigurations")
             _add_or_boost("web_sqli", 84.0, ["sqlmap", "http_probe"], ["strix"], "Injection testing on discovered parameters")
             _add_or_boost("web_xss", 82.0, ["dalfox", "http_probe"], ["shannon"], "Reflected/DOM XSS parameter analysis")

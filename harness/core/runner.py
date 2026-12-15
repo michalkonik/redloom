@@ -13,7 +13,9 @@ from typing import Any, Awaitable, Callable
 
 from harness.adapters.base import ToolAdapter
 from harness.adapters.registry import AdapterRegistry
+from harness.adapters.surface import RUNNER_CONTEXT_FLAGS
 from harness.config import RunnerConfig
+from harness.core.capability_contract import contract_for_tool, unmet_needs
 from harness.core.event_log import EventCategory, EventLogger
 from harness.core.memory import MissionStore
 from harness.core.redaction import redact_cli_args, redact_secrets_in_text
@@ -49,10 +51,33 @@ WAF_COOLDOWN_SECONDS = 300.0
 # Login/auth and replay flows must never be gated off by a cooldown: the harness has to keep
 # working across different apps even while one target has the operator blocked.
 COOLDOWN_EXEMPT_TOOLS = frozenset({"auth_fuzz", "http_replay", "poc_sandbox_exec", "session_vault"})
+# Precondition fast-skip (2026-12-15): a capability-contract need may suppress a tool only when the
+# runtime facts prove it FALSE -- never merely unknown -- and only where that proven-false fact makes
+# the call provably empty.  tool -> (facts that must ALL be false, eligible argv `--mode` values).
+# A dead OAST listener alone is NOT enough: events the daemon already wrote to the mission artifacts
+# stay certifiable, and `--mode daemon` is what STARTS the listener, so skipping the daemon would
+# make the dead fact permanent.  Only a poll/events call with nothing registered and nowhere to
+# land is provably empty, and even then it is charged like any other synthetic skip: no campaign
+# iteration, no coverage.
+SKIP_FACT_RULES: dict[str, tuple[frozenset[str], tuple[str, ...]]] = {
+    "oast_daemon": (frozenset({"oast_listener_live", "oast_canaries_registered"}), ("poll", "events")),
+}
+
+
+def _fact_is_false(value: Any) -> bool:
+    """A fact counts as false only when it was measured false; absent or None means UNKNOWN."""
+    if isinstance(value, str):
+        return value.strip().lower() in ("false", "0", "no")
+    return value is False
 
 
 class ToolRunner:
     """Executes one PlannedAction with hard scope enforcement, anti-loop, and 1..3 recovery."""
+
+    #: Precondition code -> True/False, refreshed by the orchestrator each iteration from local
+    #: state it can prove cheaply. A missing key means UNKNOWN: advisory prose in the catalog,
+    #: never a skip. The orchestrator rebinds the attribute with a new dict, it never mutates.
+    runtime_facts: dict[str, Any] = {}
 
     def __init__(
         self,
@@ -91,6 +116,7 @@ class ToolRunner:
         self._unavailable_tools: dict[str, str] = {}  # tool -> reason (missing binary); skips instead of re-crashing
         self._waf_hits: dict[str, int] = {}  # tool|target -> consecutive WAF/rate-limit verdicts
         self._waf_cooldown_until: dict[str, float] = {}  # tool|target -> monotonic deadline
+        self._dropped_arg_noted: set[str] = set()  # tool|flag -> already reported once
         self._on_heartbeat = on_heartbeat
         self._extra_env_overrides: dict[str, str] = dict(extra_env_overrides or {})
 
@@ -105,6 +131,24 @@ class ToolRunner:
                 required_headers=self.config.http_required_headers,
                 enabled=self.config.http_replay_enabled)
         return self._http_replay_service
+
+    def _compliance_env(self) -> dict[str, str]:
+        """Operator-mandated compliance headers (e.g. a bounty User-Agent that must carry the
+        researcher contact email) that EVERY outbound request must carry. Exported to builtin tool
+        subprocesses so both direct clients and the shared egress policy emit them — raw-socket
+        tools such as race_engine build their own packets and would otherwise send a bare UA.
+        Precedence is lowest: an explicit operator override still wins."""
+        try:
+            required = dict(self.config.http_required_headers or {})
+        except (AttributeError, TypeError, ValueError):
+            return {}
+        if not required:
+            return {}
+        env = {"REDLOOM_HTTP_REQUIRED_HEADERS": json.dumps(required)}
+        ua = next((str(v) for k, v in required.items() if str(k).lower() == "user-agent"), "")
+        if ua:
+            env["REDLOOM_USER_AGENT"] = ua
+        return env
 
     def sandbox_manager(self):
         if self._poc_manager is None:
@@ -157,6 +201,39 @@ class ToolRunner:
         """Re-arm one replay per command (called on each wave escalation)."""
         self._replayed_hashes.clear()
 
+    def _runner_owned_args(self, adapter: ToolAdapter, args: list[str]) -> list[str]:
+        binds_mission = getattr(adapter, "requires_mission_context", False)
+        manages_writes = getattr(adapter, "auto_grant_write", False)
+        if not binds_mission and not manages_writes:
+            return list(args)
+
+        effective_args: list[str] = []
+        pending = iter(args)
+        arg = next(pending, None)
+        while arg is not None:
+            flag, equals, _ = arg.strip().lower().partition("=")
+            if binds_mission and flag in RUNNER_CONTEXT_FLAGS:
+                arg = next(pending, None)
+                if not equals and arg is not None and not arg.lstrip().startswith("-"):
+                    arg = next(pending, None)
+                continue
+            if not (manages_writes and flag == "--allow-write"):
+                effective_args.append(arg)
+            arg = next(pending, None)
+
+        if manages_writes and (
+            self.scope_guard.allowlist.allow_intrusive
+            and self.config.http_program_writes
+            and self.config.http_mission_writes
+        ):
+            effective_args.append("--allow-write")
+        if binds_mission:
+            effective_args += ["--mission-dir", str(self.store.mission_dir)]
+            effective_args += ["--mission-id", self.scope_guard.allowlist.mission_id]
+            if self.tools_root is not None and "--tools-root" in getattr(adapter, "allowed_value_flags", ()):
+                effective_args += ["--tools-root", str(self.tools_root)]
+        return effective_args
+
     async def _exec_subprocess(
         self,
         adapter: ToolAdapter,
@@ -166,18 +243,21 @@ class ToolRunner:
     ) -> tuple[int, str, str, bool]:
         if adapter.name in ('http_replay', 'poc_sandbox_exec') and self._custom_executor is None:
             return await self._exec_http_experiment(adapter, args)
+        effective_args = self._runner_owned_args(adapter, args)
         if self._custom_executor is not None:
-            return await self._custom_executor(adapter, target, args, timeout_s)
+            return await self._custom_executor(adapter, target, effective_args, timeout_s)
 
         env_overrides = {
             "KALI_MEM_LIMIT": self.config.heavy_docker_mem_limit if adapter.is_heavy else self.config.docker_mem_limit,
             "KALI_PIDS_LIMIT": str(self.config.docker_pids_limit),
         }
+        # Compliance headers (e.g. bounty UA) as overridable defaults; operator overrides win.
+        env_overrides.update(self._compliance_env())
         if self._extra_env_overrides:
             env_overrides.update(self._extra_env_overrides)
-        if adapter.name == "autorize_engine" and self.config.http_replay_enabled:
-            # TASK-15 integration: the matrix subprocess must route every send through the
-            # shared egress/broker/evidence service, never through its legacy direct client.
+        if (getattr(adapter, "requires_mission_context", False) or adapter.name in ("autorize_engine", "race_engine")) and self.config.http_replay_enabled:
+            # TASK-15/16 integration: the subprocess must route every send through the shared
+            # egress/broker/evidence service, never through a direct client.
             env_overrides["REDLOOM_HTTP_REPLAY_ENABLED"] = "1"
             env_overrides["REDLOOM_HTTP_PROGRAM_KEY"] = str(self.config.http_program_key)
             env_overrides["REDLOOM_HTTP_PROGRAM_WRITES"] = "1" if self.config.http_program_writes else "0"
@@ -187,16 +267,6 @@ class ToolRunner:
             env_overrides["OPENAI_API_BASE"] = self.router.config.base_url
             env_overrides["OPENAI_API_KEY"] = self.router.config.api_key
             env_overrides["HARNESS_LLM_MODEL"] = self.router.get_model_for_role(role_key)
-
-        effective_args = list(args)
-        if (
-            adapter.name == "auth_fuzz"
-            and self.scope_guard.allowlist.allow_intrusive
-            and "--allow-write" not in effective_args
-        ):
-            # Operator authorized intrusive/aggressive testing in ScopeGuard; enable write modes
-            # (bootstrap, mass_assign, logic_abuse) so auth_fuzz doesn't no-op with write_not_allowed.
-            effective_args.append("--allow-write")
 
         cmd, env = adapter.build_command(target, effective_args, tools_root=self.tools_root, env_overrides=env_overrides)
         child_id = f"child-{uuid.uuid4().hex[:8]}"
@@ -291,6 +361,34 @@ class ToolRunner:
         repaired = [a for a in bad_args if "invalid" not in a.lower() and "bad" not in a.lower()]
         return repaired if repaired != bad_args else None
 
+    def _unmet_hard_needs(self, adapter: ToolAdapter, args: list[str]) -> list[str]:
+        """Needs that the runtime facts prove false AND that make this exact call provably empty.
+
+        Deliberately narrower than the catalog prose: a wrong skip costs a finding, while wrong
+        prose only costs the orchestrator one wasted iteration it can see and learn from.
+        """
+        facts = self.runtime_facts or {}
+        name = getattr(adapter, "name", "") or ""
+        rule = SKIP_FACT_RULES.get(name)
+        if not facts or rule is None:
+            return []
+        required, modes = rule
+        if modes:
+            mode = ""
+            for index, token in enumerate(args):
+                if str(token) == "--mode" and index + 1 < len(args):
+                    mode = str(args[index + 1]).strip().lower()
+            if mode not in modes:
+                return []
+        if not required <= {code for code in required if _fact_is_false(facts.get(code))}:
+            return []
+        contract = contract_for_tool(
+            name, auto_discovered=type(adapter).__name__ == "GenericCliAdapter"
+        )
+        # Report only codes the contract itself declares as needs, so the skip reason stays
+        # truthful about what the tool asked for.
+        return sorted(code for code in unmet_needs(contract, facts) if code in required)
+
     async def execute(
         self,
         mission_id: str,
@@ -300,11 +398,27 @@ class ToolRunner:
         """Run the inner 1..3 recovery loop.
 
         Returns (StructuredToolResult, command_hash, special_status)
-        where special_status is None, 'DUPLICATE_TRY', 'SCOPE_BLOCKED', 'TOOL_UNAVAILABLE', 'WAF_COOLDOWN', or 'DEFERRED_RAM'.
+        where special_status is None, 'DUPLICATE_TRY', 'SCOPE_BLOCKED', 'TOOL_UNAVAILABLE',
+        'WAF_COOLDOWN', 'PRECONDITION_UNMET', or 'DEFERRED_RAM'.
         """
         adapter = self.adapters.get(action.tool)
         current_args = list(action.args)
         last_hash = compute_command_hash(action.tool, action.target, current_args)
+
+        # Decision→execution fidelity: built-in probe adapters whitelist CLI flags, so a
+        # decided argument can be dropped silently and the try still exits 0 — the ledger
+        # then reads as if the decided intent ran (observed live: the reward probe
+        # --escalation-field tier was discarded, spending a step for nothing). The report is
+        # only emitted for tries that actually execute, and once per tool+flag, so the
+        # reflector/learner stops re-deciding flags the tool cannot honour.
+        drop_report: list[str] = []
+        probe_drop = getattr(adapter, "dropped_builtin_args", None)
+        if callable(probe_drop) and current_args:
+            try:
+                dropped = [str(d) for d in probe_drop(action.target, current_args)]
+            except Exception:
+                dropped = []
+            drop_report = [d for d in dropped if f"{action.tool}|{d.split('=', 1)[0]}" not in self._dropped_arg_noted]
 
         # WAF cooldown: after repeated WAF/rate-limit verdicts on the same tool+target,
         # short-circuit instead of spawning a fresh (often browser) process just to be 403'd again.
@@ -361,6 +475,32 @@ class ToolRunner:
                     component=action.component,
                 )
             return res, last_hash, "TOOL_UNAVAILABLE"
+
+        unmet = self._unmet_hard_needs(adapter, current_args)
+        if unmet:
+            # Synthetic fast-skip, same accounting as TOOL_UNAVAILABLE: the mission facts already
+            # prove this call can only return NO_SIGNAL, so no process is spawned at all.
+            reason = f"precondition unmet: {', '.join(unmet)}"
+            res = StructuredToolResult(
+                tool_name=action.tool,
+                target=action.target,
+                args=current_args,
+                exit_code=0,
+                duration_s=0.0,
+                raw_stderr=reason,
+                error_kind="PRECONDITION_UNMET",
+                summary_text=f"Skipped: {reason} (no process spawned).",
+            )
+            if self.event_logger:
+                self.event_logger.info(
+                    EventCategory.TOOL,
+                    "PRECONDITION_UNMET_SKIP",
+                    f"{action.tool} skipped on {action.target} ({reason})",
+                    mission_id=mission_id,
+                    component=action.component,
+                )
+            return res, last_hash, "PRECONDITION_UNMET"
+
         timeout_s = float(self.config.heavy_timeout_s if adapter.is_heavy else self.config.quick_timeout_s)
         repaired_once = False
         stealth_switched = False
@@ -368,15 +508,16 @@ class ToolRunner:
         last_hash = compute_command_hash(action.tool, action.target, current_args)
 
         for attempt in range(1, (1 if adapter.name in ("http_replay", "poc_sandbox_exec") else self.config.max_retries) + 1):
+            effective_args = self._runner_owned_args(adapter, current_args)
             try:
                 built_cmd, _built_env = adapter.build_command(
                     action.target,
-                    current_args,
+                    effective_args,
                     tools_root=self.tools_root,
                 )
-                canonical_args = built_cmd[1:] if len(built_cmd) > 1 else current_args
+                canonical_args = built_cmd[1:] if len(built_cmd) > 1 else effective_args
             except Exception:
-                canonical_args = current_args
+                canonical_args = effective_args
             last_hash = compute_command_hash(adapter.name, action.target, canonical_args)
 
             # 1. Hard scope-guard + non-destructive check BEFORE anything else
@@ -470,6 +611,20 @@ class ToolRunner:
                     component=action.component,
                     details={"args": safe_args, "timeout_s": timeout_s, "risk_level": action.risk_level.value},
                 )
+            if drop_report:
+                redacted_dropped = redact_cli_args(drop_report)
+                for d in drop_report:
+                    self._dropped_arg_noted.add(f"{action.tool}|{d.split('=', 1)[0]}")
+                if self.event_logger:
+                    self.event_logger.warning(
+                        EventCategory.TOOL,
+                        "DECISION_ARGS_DROPPED",
+                        f"{action.tool} does not accept {' '.join(redacted_dropped)}; "
+                        f"the decided command executed in a weaker form",
+                        mission_id=mission_id,
+                        component=action.component,
+                        details={"dropped": redacted_dropped, "decided_args": safe_args},
+                    )
             exit_code, stdout, stderr, timed_out = await self._exec_subprocess(
                 adapter, action.target, current_args, timeout_s
             )

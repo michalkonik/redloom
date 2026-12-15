@@ -53,6 +53,25 @@ from harness.reporting.exporter import ReportExporter
 EventCallback = Callable[[str, dict[str, Any]], Awaitable[None] | None]
 
 
+def _pid_running(pid: int) -> bool:
+    """True when a process with this pid exists on this host (OAST client liveness signal).
+
+    Mirrors the check the OAST tool itself uses to report `listener_live`, so the orchestrator's
+    runtime facts and the tool's own signal cannot disagree about the same listener.
+    """
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True  # it exists, it is just not ours to signal
+    except OSError:
+        return False
+    return True
+
+
 class MissionOrchestrator:
     """Drives the complete multi-hour OODA + Learning Ratchet campaign for one mission."""
 
@@ -80,6 +99,8 @@ class MissionOrchestrator:
         operator_attachments: list[dict[str, Any]] | None = None,
         additional_context: str = "",
         bounty_id: str = "",
+        http_required_headers: dict[str, str] | None = None,
+        http_program_key: str | None = None,
     ) -> None:
         self.mission_id = mission_id
         self.prompt = prompt
@@ -160,8 +181,22 @@ class MissionOrchestrator:
             self.store,
             router=router,
         )
+        # Per-mission compliance/egress override: a mission attached to a bounty program must
+        # carry THAT program's mandated HTTP headers (e.g. BP-0003 requires User-Agent
+        # 'decathlon-bug-bounty') and an egress namespace keyed to the program, without the
+        # operator editing the global config or restarting the server per program. Falls back to
+        # the global runner config when nothing is supplied, so standalone runs are unchanged.
+        runner_cfg = config.runner
+        _rc_update: dict[str, Any] = {}
+        if http_required_headers is not None:
+            _rc_update["http_required_headers"] = dict(http_required_headers)
+        _pgk = (http_program_key or "").strip() or (self.bounty_id or "")
+        if _pgk and _pgk != config.runner.http_program_key:
+            _rc_update["http_program_key"] = _pgk
+        if _rc_update:
+            runner_cfg = config.runner.model_copy(update=_rc_update)
         self.runner = ToolRunner(
-            config=config.runner,
+            config=runner_cfg,
             store=self.store,
             scope_guard=self.scope_guard,
             adapters=self.adapters,
@@ -342,6 +377,39 @@ class MissionOrchestrator:
             )
         await self._emit_ui("status_change", {"status": self.status.value, "message": msg})
 
+    def _runtime_facts(self) -> dict[str, Any]:
+        """Precondition facts provable from local mission state, for tool choice and fast-skip.
+
+        Only measured facts are published. An absent key means UNKNOWN, which leaves the tool's
+        contract advisory; a guessed False would silently cost a finding, so none is inferred.
+        The runner may only skip on facts listed in its own SKIP_FACT_RULES.
+        """
+        facts: dict[str, Any] = {}
+        try:
+            sessions = self.store.list_oast_sessions(self.mission_id)
+        except Exception:  # noqa: BLE001 - advisory signal; never fail a mission over it
+            return facts
+        if sessions:
+            # Only a session row for THIS mission counts, and only if its recorded host and
+            # client process are both there -- a stopped listener is reported as False, which is
+            # the difference between 'poll found nothing' and 'poll could not have found anything'.
+            facts["oast_listener_live"] = any(
+                str(row.get("status")) == "active"
+                and str(row.get("domain") or "")
+                and _pid_running(int(row.get("client_pid") or 0))
+                for row in sessions
+            )
+        registry = self.store.mission_dir / "artifacts" / "oast" / "canaries.json"
+        if registry.exists():
+            try:
+                payload = json.loads(registry.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                payload = None
+            records = payload.get("canaries") if isinstance(payload, dict) else None
+            if isinstance(records, list):  # unreadable registry = unknown, never 'nothing registered'
+                facts["oast_canaries_registered"] = bool(records)
+        return facts
+
     async def _set_activity(
         self,
         phase: str,
@@ -378,12 +446,28 @@ class MissionOrchestrator:
             user = str(acc.get("email") or acc.get("username") or "").strip()
             pw = str(acc.get("password") or "").strip()
             tok = str(acc.get("token") or "").strip()
+            rtok = str(acc.get("refresh_token") or acc.get("refreshToken") or "").strip()
             if user:
                 env_map[f"BH_AUTH_USER_{suf}"] = user
             if pw:
                 env_map[f"BH_AUTH_PASS_{suf}"] = pw
             if tok:
                 env_map[f"BH_AUTH_TOKEN_{suf}"] = tok
+            if rtok:
+                env_map[f"BH_AUTH_REFRESH_TOKEN_{suf}"] = rtok
+            # Program-wide auth hints (same for both identities): a non-default login endpoint
+            # or a Firebase Identity Toolkit web API key. tier2_auth also mines JS for the
+            # key as a fallback, but an operator-supplied value is authoritative.
+            lu = str(acc.get("login_url") or "").strip()
+            fb = str(acc.get("firebase_key") or "").strip()
+            if lu:
+                env_map.setdefault("BH_AUTH_LOGIN_URL", lu)
+            if fb:
+                env_map.setdefault("BH_AUTH_FIREBASE_KEY", fb)
+        for _env_key, _attr in (("BH_AUTH_LOGIN_URL", "login_url"), ("BH_AUTH_FIREBASE_KEY", "firebase_key")):
+            _v = str(getattr(ctx, _attr, "") or "").strip()
+            if _v:
+                env_map.setdefault(_env_key, _v)
         if env_map:
             self.runner.set_extra_env_overrides(env_map)
 
@@ -767,11 +851,17 @@ class MissionOrchestrator:
         # Phase 0c: Multi-round iterative plan & tooling refinement BEFORE execution starts
         plan_rounds = max(1, int(getattr(self.config.mission, "planning_iterations", 3)))
         refiner = BountyPlanRefiner(router=self.router, brain=self.brain)
+        # Publish the provable mission facts once before planning and again before every exec:
+        # the planner must see the same reality the runner will act on.
+        runtime_facts = self._runtime_facts()
+        self.runner.runtime_facts = runtime_facts
+        self.planner.runtime_facts = runtime_facts
         tool_catalog_text = format_tool_catalog_for_prompt(
             self.adapters,
             target_kind=self.target_kind,
             check_availability=self.planner.check_tool_availability,
             max_tools=45,
+            runtime_facts=runtime_facts,
         )
 
         async def _on_plan_round(rec: PlanIterationRecord) -> None:
@@ -1361,6 +1451,7 @@ class MissionOrchestrator:
                 tool=action.tool,
                 hypothesis_id=hid,
             )
+            self.runner.runtime_facts = self._runtime_facts()
             result, cmd_hash, special = await self.runner.execute(self.mission_id, self.step_num, action)
 
             if special == "SCOPE_BLOCKED":
@@ -1437,7 +1528,7 @@ class MissionOrchestrator:
                 await asyncio.sleep(0.05)
                 continue
 
-            if special in ("TOOL_UNAVAILABLE", "WAF_COOLDOWN"):
+            if special in ("TOOL_UNAVAILABLE", "WAF_COOLDOWN", "PRECONDITION_UNMET"):
                 # Synthetic fast-skip: no process was spawned. Charge the hypothesis attempt
                 # (drives it toward EXHAUSTED so the planner moves on) but do NOT count a
                 # campaign iteration or register coverage for a skip that never touched the wire.
@@ -1455,7 +1546,12 @@ class MissionOrchestrator:
                 tool=action.tool,
                 hypothesis_id=hid,
             )
-            verified = self.verifier.verify_result(result, hypothesis_id=hid)
+            verified, verifier_rejections = self.verifier.verify_result_detailed(
+                result,
+                hypothesis_id=hid,
+                mission_id=self.mission_id,
+                mission_dir=str(self.store.mission_dir),
+            )
             if self.event_logger:
                 self.event_logger.debug(
                     EventCategory.VERIFIER,
@@ -1467,18 +1563,26 @@ class MissionOrchestrator:
                         "tool": action.tool,
                         "error_kind": result.error_kind,
                         "findings": [vf.title for vf in verified][:10],
+                        "rejected": verifier_rejections[:10],
                         "artifact": result.artifact_path,
                     },
                 )
                 if not verified:
-                    # INFO-visible trace so zero-finding verifier passes are still auditable.
+                    # INFO-visible trace so zero-finding verifier passes are still auditable.  The
+                    # reasons matter: "the rule ran and the evidence missed it" and "this tool has no
+                    # rule at all" need opposite follow-ups, and only the verifier can tell them apart.
                     self.event_logger.info(
                         EventCategory.VERIFIER,
                         "VERIFY_NO_FINDINGS",
                         f"Verifier on {action.tool} result (step {self.step_num}) found 0 findings (error_kind={result.error_kind or 'none'})",
                         mission_id=self.mission_id,
                         component=action.component,
-                        details={"tool": action.tool, "error_kind": result.error_kind},
+                        details={
+                            "tool": action.tool,
+                            "error_kind": result.error_kind,
+                            "candidates": len(result.candidate_findings),
+                            "rejections": verifier_rejections[:10],
+                        },
                     )
             eval_rep = await self.learner.evaluate_and_commit(
                 mission_id=self.mission_id,

@@ -24,8 +24,10 @@ class AuthFuzzAdapter(BuiltinProbeAdapter):
     default_risk = RiskLevel.LOW
     default_mode = "bootstrap"
     valid_modes = ("bootstrap", "bola", "mass_assign", "logic_abuse")
-    allowed_value_flags = ("--mode", "--attempt", "--timeout", "--budget-s", "--state-file", "--endpoints")
+    allowed_value_flags = ("--mode", "--attempt", "--timeout", "--budget-s", "--state-file", "--endpoints",
+                           "--escalation-field", "--escalation-value", "--auth-header", "--user-id")
     allowed_bool_flags = ("--stealth", "--allow-write")
+    auto_grant_write = True
     mode_aliases = {
         "tier_escalation": "logic_abuse",
         "privilege_escalation": "logic_abuse",

@@ -24,6 +24,8 @@ from harness.adapters.hexstrike import HexStrikeAdapter
 from harness.adapters.js_reverse import JsReverseAdapter
 from harness.adapters.jwt_adapter import JwtToolAdapter
 from harness.adapters.network import NetExecAdapter, NmapAdapter, TestSSLAdapter
+from harness.adapters.oast import OastDaemonAdapter
+from harness.adapters.race import RaceEngineAdapter
 from harness.adapters.schemathesis_adapter import SchemathesisAdapter
 from harness.adapters.shannon import ShannonAdapter
 from harness.adapters.strix import StrixCtlAdapter
@@ -71,6 +73,8 @@ class AdapterRegistry:
             AutorizeEngineAdapter(),
             HttpReplayAdapter(),
             PocSandboxAdapter(),
+            RaceEngineAdapter(),
+            OastDaemonAdapter(),
             JwtToolAdapter(),
             SchemathesisAdapter(),
             StrixCtlAdapter(),

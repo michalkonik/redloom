@@ -15,6 +15,7 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from harness.core.event_log import EventCategory, EventLogger
+from harness.core.redaction import redact_cli_args
 from harness.models import OFFENSIVE_MODE_POLICY, Allowlist
 from harness.policy.audit import AuditLogger
 
@@ -433,7 +434,7 @@ class ScopeGuard:
                 tool=tool_low,
                 target=target,
                 reason=destructive_reason,
-                details={"args": args_list},
+                details={"args": redact_cli_args(args_list)},
             )
             return ScopeDecision(False, destructive_reason, target)
 
@@ -524,7 +525,7 @@ class ScopeGuard:
             tool=tool_low,
             target=target,
             reason=reason,
-            details={"normalized_target": norm, "target_kind": kind, "intrusive": intrusive, "args": args_list},
+            details={"normalized_target": norm, "target_kind": kind, "intrusive": intrusive, "args": redact_cli_args(args_list)},
         )
         if not ok and self._event_logger is not None:
             self._event_logger.warning(

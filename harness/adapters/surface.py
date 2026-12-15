@@ -21,6 +21,9 @@ from harness.adapters.base import ToolAdapter
 from harness.models import RiskLevel, StructuredToolResult
 
 
+RUNNER_CONTEXT_FLAGS = frozenset({"--mission-dir", "--mission-id", "--tools-root"})
+
+
 class BuiltinProbeAdapter(ToolAdapter):
     """Shared plumbing for built-in python -m probes emitting the http_probe JSON contract."""
 
@@ -34,9 +37,46 @@ class BuiltinProbeAdapter(ToolAdapter):
     flag_to_mode: dict[str, str] = {}
     allowed_value_flags: tuple[str, ...] = ("--mode", "--depth", "--attempt", "--timeout", "--hosts-file", "--budget-s", "--endpoints")
     allowed_bool_flags: tuple[str, ...] = ("--stealth",)
+    # Probe needs the mission directory/id to wire its evidence transport; the runner injects
+    # --mission-dir/--mission-id so the probe never fails INTEGRATION_UNAVAILABLE on its own.
+    requires_mission_context: bool = False
+    # The runner owns --allow-write and grants it only with scope, program, and mission consent.
+    auto_grant_write: bool = False
 
     def binary_available(self, tools_root: Path | None = None) -> bool:
         return True  # shipped with the harness; runs on the harness interpreter itself.
+
+    def arg_contract(self) -> str:
+        """The exact CLI contract this probe accepts, for LLM decision prompts.
+
+        Without this the planner invents flags (`--method`, `--rate-limit-ms`) that the
+        sanitizer drops silently, so a decided action silently executes as a weaker one.
+        """
+        parts: list[str] = []
+        modes = self.valid_modes or ((self.default_mode,) if self.default_mode else ())
+        if modes:
+            parts.append("--mode " + "|".join(modes))
+        if self.allowed_value_flags:
+            vf = [f for f in self.allowed_value_flags if f != "--mode" and f not in RUNNER_CONTEXT_FLAGS]
+            if vf:
+                parts.append("flags: " + " ".join(vf))
+        switches = [f for f in self.allowed_bool_flags if not self.auto_grant_write or f != "--allow-write"]
+        if switches:
+            parts.append("switches: " + " ".join(switches))
+        parts.append("never pass --url/--target (appended); unlisted flags are dropped")
+        return "; ".join(parts)
+
+    def dropped_builtin_args(self, target: str, args: list[str]) -> list[str]:
+        """Tokens the sanitizer will discard for this probe (pure; safe for concurrent use)."""
+        try:
+            clean = self._sanitize_builtin_args(target, args)
+        except Exception:
+            return []
+        dropped: list[str] = []
+        for tok in args:
+            if tok not in clean:
+                dropped.append(str(tok))
+        return dropped
 
     def _sanitize_builtin_args(self, target: str, args: list[str]) -> list[str]:
         """Normalize LLM-invented --mode aliases and strip unsupported CLI flags cleanly."""
@@ -160,7 +200,7 @@ class BuiltinProbeAdapter(ToolAdapter):
         auth_mode = str(signals.get("auth_mode") or "").strip().lower()
         if not err_kind and not candidates and not endpoints:
             if (
-                skip_reason in ("no_identity", "no_session", "missing_identity", "auth_required", "env_credentials_login_failed")
+                skip_reason in ("no_identity", "no_session", "missing_identity", "auth_required", "env_credentials_login_failed", "login_endpoint_unreachable")
                 or "login_failed" in skip_reason
                 or auth_mode == "unavailable"
             ):

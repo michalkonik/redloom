@@ -85,13 +85,48 @@ def test_live_tool_catalog_builds_capability_descriptions():
     names = {e.name for e in entries}
     assert "http_probe" in names
     assert "auth_fuzz" in names
-    assert "strix" in names
+    # One row per tool: aliases are folded onto the canonical adapter, so the 45-row budget can
+    # never be eaten by a dozen spellings of one binary. 'strix' is still addressable -- as an
+    # alias of 'strixctl', which is what the runner resolves anyway.
+    assert "strixctl" in names
+    assert "strix" in {alias for entry in entries for alias in entry.aliases}
 
     rendered = format_tool_catalog_for_prompt(adapters, target_kind="url", check_availability=False)
     assert "Built-In Probes" in rendered
     assert "Secondary Autonomous Harnesses" in rendered
     assert "auth_fuzz" in rendered
     assert "BOLA/IDOR" in rendered
+
+
+def test_catalog_states_preconditions_proof_ceiling_and_dead_ends():
+    """The orchestrator chooses tools from this text alone, so 'when NOT to call it' is mandatory."""
+    adapters = AdapterRegistry(auto_discover=False)
+    rendered = format_tool_catalog_for_prompt(adapters, target_kind="url", check_availability=False)
+
+    assert "How to decide" in rendered           # the read-before-choosing rules
+    assert "USELESS WHEN:" in rendered           # anti-conditions per tool
+    assert "needs first:" in rendered            # preconditions as codes...
+    assert "What `needs first` codes mean" in rendered  # ...defined in the same prompt
+    assert "proves: nothing directly" in rendered       # evidence-only tools say so out loud
+    assert "not certifiable" in rendered                # the dispatch dead ends are disclosed
+    assert "accepts:" in rendered                       # flags the tool will not drop
+
+    rows = [ln for ln in rendered.splitlines() if ln.startswith("- `")]
+    names = [ln.split("`")[1] for ln in rows]
+    # Ranked by what a tool can certify, so truncating at max_tools drops the least certifiable
+    # rows (binary noise, evidence-only feeders) instead of the ones that win bounties. The rank is
+    # derived from the contracts, so these checks follow the ceilings instead of a hand-kept list.
+    tier_a = {ln.split("`")[1] for ln in rows if "proves=TIER_A" in ln}
+    assert {"auth_fuzz", "autorize_engine", "oast_daemon", "race_engine", "sqlmap", "surface_intel"} <= tier_a
+    assert "proves=TIER_A" in rows[0]  # the strongest certifier is the first row the model reads
+    per_section: dict[str, list[int]] = {}
+    for entry in build_live_tool_catalog(adapters, check_availability=False):
+        per_section.setdefault(entry.category, []).append(entry.relevance)
+    assert all(
+        a >= b for ranks in per_section.values() for a, b in zip(ranks, ranks[1:])
+    ), "relevance must never rise as a section goes on"
+    assert names.index("nmap") > names.index("race_engine")  # Tier-B trails Tier-A
+    assert "proves=NONE" in rows[-1]                          # the tail is the weakest row
 
 
 @pytest.mark.asyncio

@@ -82,8 +82,10 @@ TECHNIQUE_TIERS: dict[str, list[tuple[str, list[str], RiskLevel, str]]] = {
         ("http_probe", ["--mode", "recon", "--depth", "1"], RiskLevel.LOW, "shallow route map"),
         ("hexstrike_ai", ["invoke", "analyze_target"], RiskLevel.LOW, "HexStrike AI target profiling & tech/route analysis"),
         ("js_reverse", ["--max-bundles", "25"], RiskLevel.LOW, "static JS bundle & sourcemap route/API extraction"),
-        ("http_probe", ["--mode", "recon", "--depth", "3", "--stealth"], RiskLevel.LOW, "stealth deeper crawl"),
-        ("http_probe", ["--mode", "headers"], RiskLevel.PASSIVE, "header/fingerprint pass"),
+        ("http_probe", ["--mode", "recon", "--depth", "3", "--stealth"], RiskLevel.LOW,
+        "same recon pass at a slower rate (--depth is accepted but does not deepen the walk)"),
+        ("http_probe", ["--mode", "headers"], RiskLevel.PASSIVE,
+        "one plain GET whose headers you read yourself (no built-in header analysis; evidence, never a finding)"),
     ],
     "web_spa": [
         ("js_reverse", ["--max-bundles", "30"], RiskLevel.LOW, "static JS bundle & sourcemap reverse-engineering (WAF-safe)"),
@@ -100,30 +102,40 @@ TECHNIQUE_TIERS: dict[str, list[tuple[str, list[str], RiskLevel, str]]] = {
         ("nuclei", ["-tags", "websocket,sse,debug"], RiskLevel.LOW, "non-HTTP protocol templates"),
     ],
     "web_probe": [
-        ("http_probe", ["--mode", "auth_diff"], RiskLevel.INTRUSIVE, "auth vs unauth response diff"),
+        ("http_probe", ["--mode", "auth_diff"], RiskLevel.INTRUSIVE,
+        "one plain GET - http_probe implements no auth diff; autorize_engine / auth_fuzz are the real differential"),
         ("hexstrike_ai", ["invoke", "business_logic_workflow"], RiskLevel.LOW, "HexStrike AI structured business-logic & auth workflow"),
         ("autorize", [], RiskLevel.LOW, "automated multi-account authorization differential oracle"),
         ("jwt_tool", [], RiskLevel.LOW, "JWT alg:none / kid / weak-secret audit"),
-        ("http_probe", ["--mode", "idor_check"], RiskLevel.INTRUSIVE, "IDOR/BOLA object sequence test"),
+        ("http_probe", ["--mode", "idor_check"], RiskLevel.INTRUSIVE,
+        "one plain GET - no IDOR logic inside http_probe; autorize_engine proves the cross-identity read"),
         ("hexstrike_ai", ["invoke", "jwt_analyzer"], RiskLevel.LOW, "HexStrike AI JWT & session posture audit"),
     ],
     "web_sqli": [
-        ("http_probe", ["--mode", "sqli_check", "--attempt", "1"], RiskLevel.INTRUSIVE, "boolean-based inference"),
-        ("http_probe", ["--mode", "sqli_check", "--attempt", "2"], RiskLevel.INTRUSIVE, "error-based payloads"),
-        ("http_probe", ["--mode", "sqli_check", "--attempt", "3"], RiskLevel.INTRUSIVE, "time-based payloads"),
-        ("http_probe", ["--mode", "sqli_check", "--attempt", "4", "--stealth"], RiskLevel.INTRUSIVE, "stacked + encoding bypass, low rate"),
+        ("http_probe", ["--mode", "sqli_check", "--attempt", "1"], RiskLevel.INTRUSIVE,
+        "one plain GET per attempt - http_probe injects nothing; sqlmap is the tool that proves injection"),
+        ("http_probe", ["--mode", "sqli_check", "--attempt", "2"], RiskLevel.INTRUSIVE,
+        "repeat plain GET to widen the capture (no payload is sent)"),
+        ("http_probe", ["--mode", "sqli_check", "--attempt", "3"], RiskLevel.INTRUSIVE,
+        "repeat plain GET against another captured parameter"),
+        ("http_probe", ["--mode", "sqli_check", "--attempt", "4", "--stealth"], RiskLevel.INTRUSIVE,
+        "low-rate repeat of the same plain request - no encoding bypass is applied"),
     ],
     "api_surface": [
         ("hexstrike_ai", ["invoke", "api_schema_analyzer"], RiskLevel.LOW, "HexStrike AI OpenAPI/Swagger/REST schema analysis"),
         ("hexstrike_ai", ["invoke", "graphql_scanner"], RiskLevel.LOW, "HexStrike AI GraphQL introspection & schema audit"),
         ("schemathesis", [], RiskLevel.LOW, "property-based OpenAPI/GraphQL fuzzing with strict RPS cap"),
         ("js_reverse", ["--max-bundles", "25"], RiskLevel.LOW, "extract hidden REST/GraphQL endpoints from JS bundles"),
-        ("http_probe", ["--mode", "api_enum", "--depth", "1"], RiskLevel.LOW, "openapi/swagger/api root discovery"),
+        ("http_probe", ["--mode", "api_enum", "--depth", "1"], RiskLevel.LOW,
+        "one plain GET of an api root (mode inert) - js_reverse / schemathesis turn a found schema into findings"),
     ],
     "database": [
-        ("db_client", ["--check-banner"], RiskLevel.INTRUSIVE, "banner + auth-required fingerprint"),
-        ("db_client", ["--check-banner", "--attempt", "2"], RiskLevel.INTRUSIVE, "default-credential posture check"),
-        ("db_client", ["--check-banner", "--attempt", "3"], RiskLevel.INTRUSIVE, "role/grant enumeration read"),
+        ("db_client", ["--check-banner"], RiskLevel.INTRUSIVE,
+        "wrapper has no --check-banner: expect a usage error unless real client argv (host/port/user/query) is passed"),
+        ("db_client", ["--check-banner", "--attempt", "2"], RiskLevel.INTRUSIVE,
+        "same wrapper gap - pass the client's own flags to get a banner or an auth-required signal"),
+        ("db_client", ["--check-banner", "--attempt", "3"], RiskLevel.INTRUSIVE,
+        "same wrapper gap - a real query is what yields a certifiable candidate"),
     ],
     "host_cve": [
         ("trivy", ["fs", "--format", "json"], RiskLevel.PASSIVE, "filesystem package CVE scan"),
@@ -131,18 +143,25 @@ TECHNIQUE_TIERS: dict[str, list[tuple[str, list[str], RiskLevel, str]]] = {
     ],
     "lan_shares": [
         ("netexec", ["smb", "--shares"], RiskLevel.INTRUSIVE, "SMB share enumeration"),
-        ("netexec", ["smb", "--signing"], RiskLevel.INTRUSIVE, "SMB signing posture"),
+        ("netexec", ["smb", "--signing"], RiskLevel.INTRUSIVE,
+        "netexec smb has no --signing flag (usage error); --shares is the row that runs and can prove access"),
         ("netexec", ["smb", "--shares", "--attempt", "2"], RiskLevel.INTRUSIVE, "anonymous/NULL session share read"),
     ],
     "wifi": [
-        ("wifite2", ["--passive-audit", "--attempt", "1"], RiskLevel.INTRUSIVE, "passive AP posture audit"),
-        ("wifite2", ["--passive-audit", "--attempt", "2"], RiskLevel.INTRUSIVE, "WPS/PMF capability detail"),
-        ("wifite2", ["--passive-audit", "--attempt", "3"], RiskLevel.INTRUSIVE, "handshake capture posture"),
+        ("wifite2", ["--passive-audit", "--attempt", "1"], RiskLevel.INTRUSIVE,
+        "wifite takes no --passive-audit flag: expect a usage error unless real wifite args are supplied"),
+        ("wifite2", ["--passive-audit", "--attempt", "2"], RiskLevel.INTRUSIVE,
+        "same flag gap - posture candidates only appear once the adapter launches wifite successfully"),
+        ("wifite2", ["--passive-audit", "--attempt", "3"], RiskLevel.INTRUSIVE,
+        "same flag gap - a capture/lease result is what Tier-A wifi_lease_connectivity needs"),
     ],
     "account_takeover": [
-        ("dns_email_audit", ["--check", "recovery-dns"], RiskLevel.PASSIVE, "SPF/DKIM/DMARC recovery chain"),
-        ("local_browser_audit", ["--check", "endpoint-browser"], RiskLevel.PASSIVE, "extension/session hygiene"),
-        ("dns_email_audit", ["--check", "recovery-dns", "--attempt", "2"], RiskLevel.PASSIVE, "MX/DMARC policy deep check"),
+        ("dns_email_audit", ["--check", "recovery-dns"], RiskLevel.PASSIVE,
+        "no implementation module behind this adapter yet: it exits with a usage error, so a run yields no evidence"),
+        ("local_browser_audit", ["--check", "endpoint-browser"], RiskLevel.PASSIVE,
+        "alias of the module-less dns_email_audit adapter - expect exit 2, not a hygiene report"),
+        ("dns_email_audit", ["--check", "recovery-dns", "--attempt", "2"], RiskLevel.PASSIVE,
+        "still no implementation module - spend this attempt on surface_intel or oast_daemon instead"),
     ],
     # --- Tier-1 2026 AI-agent attack angles (built-in probes, no external binaries) ---
     "surface_exposure": [
@@ -174,6 +193,27 @@ TECHNIQUE_TIERS: dict[str, list[tuple[str, list[str], RiskLevel, str]]] = {
         ("auth_fuzz", ["--mode", "logic_abuse", "--allow-write"], RiskLevel.INTRUSIVE, "coupon replay / checkout tampering with read-back proof"),
         ("auth_fuzz", ["--mode", "bola", "--stealth"], RiskLevel.LOW, "low-and-slow BOLA oracle under WAF observation"),
     ],
+    # --- Tier-2 2026 HTTP/2 single-packet race / double-spend (TASK-16; built-in, no external binaries) ---
+    "race": [
+        ("race_engine", ["--allow-write"], RiskLevel.INTRUSIVE, "auto-negotiated single-packet race burst over discovered state-changing endpoints; before/after read-back state-diff oracle"),
+        ("race_engine", ["--protocol", "h2", "--allow-write"], RiskLevel.INTRUSIVE, "HTTP/2 single-packet burst: HEADERS+DATA-minus-last-byte on N streams, one TCP segment flush"),
+        ("race_engine", ["--protocol", "h1", "--allow-write"], RiskLevel.INTRUSIVE, "HTTP/1.1 parallel last-byte burst fallback (h2c prior-knowledge when a CDN downgrades ALPN)"),
+        ("race_engine", ["--idempotency-key", "--allow-write"], RiskLevel.INTRUSIVE, "double-spend despite a fresh Idempotency-Key per stream"),
+        ("race_engine", ["--probe-idempotency", "--allow-write"], RiskLevel.INTRUSIVE, "probe Idempotency-Key support + double-redeem / balance state-diff proof"),
+        ("race_engine", ["--n", "50", "--allow-write", "--stealth"], RiskLevel.INTRUSIVE, "higher stream count (N=50) under WAF-safe pacing"),
+        ("race_engine", ["--n", "20", "--protocol", "h2", "--allow-write", "--stealth"], RiskLevel.INTRUSIVE, "smaller HTTP/2 wave re-run on a second discovered endpoint"),
+    ],
+    # --- TASK-18 out-of-band proof channel for blind injections (interactsh-backed) ---
+    "blind_injection": [
+        ("oast_daemon", ["--mode", "canary", "--payload-type", "blind_ssrf"], RiskLevel.PASSIVE, "mint a mission-tagged canary + ready-to-inject SSRF URL (unique label per hypothesis/parameter)"),
+        ("oast_daemon", ["--mode", "canary", "--payload-type", "xxe"], RiskLevel.PASSIVE, "mint an XXE external-entity payload bound to a fresh canary"),
+        ("oast_daemon", ["--mode", "canary", "--payload-type", "ssti"], RiskLevel.PASSIVE, "mint an SSTI/JNDI lookup payload bound to a fresh canary"),
+        ("oast_daemon", ["--mode", "canary", "--payload-type", "cmdi"], RiskLevel.PASSIVE, "mint a blind command-injection payload bound to a fresh canary"),
+        ("oast_daemon", ["--mode", "daemon", "--budget-s", "120", "--stop-when-done"], RiskLevel.LOW, "hold the interaction session open and correlate arriving callbacks to issued canaries"),
+        ("oast_daemon", ["--mode", "poll", "--poll-window-s", "45"], RiskLevel.LOW, "collect this window's callbacks (blind SSRF/XXE/SSTI/cmdi/SQLi-DNS proof of execution)"),
+        ("oast_daemon", ["--mode", "events"], RiskLevel.PASSIVE, "re-read persisted OOB evidence as TIER_A candidates (no traffic)"),
+        ("oast_daemon", ["--mode", "stop"], RiskLevel.PASSIVE, "close the interaction session and release the platform domain"),
+    ],
     # --- Deep exploitation via detached Strix/Shannon agent teams & HexStrike specialist workflows ---
     "deep_exploit": [
         ("strixctl", ["start"], RiskLevel.INTRUSIVE, "spawn detached Strix quick scan (docker sandbox, local router model, wall-clock capped)"),
@@ -200,6 +240,11 @@ def _tiered_variation(layer: str, tier: int, attempt_idx: int) -> tuple[str, lis
 
 class HypothesisPlanner:
     """Seeds, ranks, and synthesizes security assessment hypotheses using learned lessons & priors."""
+
+    #: Mission facts the orchestrator measured (precondition code -> bool). They are rendered
+    #: into every catalog so the plan is built against the same facts the runner fast-skips on.
+    #: Empty dict = nothing measured = contracts stay advisory prose.
+    runtime_facts: dict[str, Any] = {}
 
     def __init__(
         self,
@@ -248,6 +293,7 @@ class HypothesisPlanner:
                 ("Sweep side-door portals (helpdesk/wiki/admin panels) and open registration", "side-door-portals", "side_door", 91.0, "2026 Tier-1 angle 1.2: agents breach auxiliary tools, not the hardened core app."),
                 ("Probe expensive API endpoints for unbounded consumption posture", "api-exhaustion", "api_exhaustion", 78.0, "2026 Tier-1 angle 1.3: quota/token exhaustion defense present or absent."),
                 ("Exercise authenticated logic abuse: BOLA oracle, mass assignment, checkout tampering", "auth-logic-abuse", "auth_fuzz", 94.0, "2026 Tier-2 angle 2.1: agents register accounts and traverse the authenticated state machine at low cost; verify object-level authorization, privileged-field acceptance, and coupon/checkout integrity."),
+                ("Hunt HTTP/2 single-packet race / double-spend on state-changing endpoints", "web-race-conditions", "race", 91.0, "2026 Tier-2 angle 2.2: race the TOCTOU window on coupon/credit/one-shot-token endpoints with an HTTP/2 single-packet burst (H1.1 parallel last-byte fallback); prove double-redeem via a before/after read-back state diff."),
                 ("Deep-exploit promising leads with a detached Strix agent team (injection/XSS/SSRF/race chains)", "deep-exploitation", "deep_exploit", 77.0, "Orchestrated external Strix scan: spend it only where cheap built-in probes found a lead or an area stalls; start -> status -> collect lifecycle, PoC-backed findings verify as TIER_A."),
                 ("Scan web/API surface for known CVEs and misconfigurations", "web-cve", "web_cve", 88.0, "Check templates and service headers."),
                 ("Verify authentication, authorization, and access controls", "web-auth", "web_probe", 85.0, "Detect unauthenticated access or IDOR response diffs."),
@@ -566,6 +612,7 @@ class HypothesisPlanner:
                     target_kind=target_kind,
                     check_availability=self.check_tool_availability,
                     max_tools=35,
+                    runtime_facts=self.runtime_facts,
                 )
                 resp = await self.router.chat(
                     role="orchestrator",
@@ -657,6 +704,7 @@ class HypothesisPlanner:
                     target_kind=target_kind,
                     check_availability=self.check_tool_availability,
                     max_tools=40,
+                    runtime_facts=self.runtime_facts,
                 )
                 resp = await self.router.chat(
                     role="orchestrator",
@@ -981,6 +1029,7 @@ class HypothesisPlanner:
                     target_kind=target_kind,
                     check_availability=self.check_tool_availability,
                     max_tools=45,
+                    runtime_facts=self.runtime_facts,
                 )
                 discoveries_block = (
                     "\n".join(f"- {d}" for d in (chainable_discoveries or [])[:15])

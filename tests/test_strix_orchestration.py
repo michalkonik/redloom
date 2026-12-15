@@ -71,8 +71,11 @@ def _wait_status(target_args, want: str, state: dict, timeout: float = 10.0) -> 
 
 def _state(tmp_path: Path, sleep: str = "") -> dict:
     d = tmp_path / "state"
-    # blank the LLM env so the tool's local-router pinning is deterministic in tests
+    # blank the LLM env so the tool's local-router pinning is deterministic in tests.
+    # The RAM guard is host state, not product state: without this the lifecycle tests
+    # silently turn into `strix_skipped: resource_guard_blocked` on a busy dev box.
     return {"dir": str(d), "env": {"BH_STRIX_BIN": _fake_bin(tmp_path, sleep),
+                                   "BH_STRIX_SKIP_RESOURCE_GUARD": "1",
                                    "LLM_API_BASE": "", "STRIX_LLM": "", "LLM_API_KEY": ""}}
 
 
@@ -123,7 +126,8 @@ def test_early_exit2_without_artifacts_is_failed(tmp_path: Path) -> None:
     p = tmp_path / "strix"
     p.write_text("#!/bin/bash\nexit 2\n", encoding="utf-8")
     p.chmod(0o755)
-    env = {"BH_STRIX_BIN": str(p), "LLM_API_BASE": "", "STRIX_LLM": "", "LLM_API_KEY": ""}
+    env = {"BH_STRIX_BIN": str(p), "BH_STRIX_SKIP_RESOURCE_GUARD": "1",
+           "LLM_API_BASE": "", "STRIX_LLM": "", "LLM_API_KEY": ""}
     out = _ctl("start", ORIGIN, "--state-dir", str(tmp_path / "s"), env=env)
     _ctl("stop", ORIGIN, "--state-dir", str(tmp_path / "s"), env=env)  # stop is already_done-safe; forces refresh
     fin = _ctl("status", ORIGIN, "--state-dir", str(tmp_path / "s"), env=env)
@@ -177,6 +181,7 @@ def test_graceful_degradation(tmp_path: Path) -> None:
     (tmp_path / "docker").chmod(0o755)
     out = _ctl("start", ORIGIN, "--state-dir", str(tmp_path / "s2"),
                env={"BH_STRIX_BIN": str(fakebin / "strix"),
+                    "BH_STRIX_SKIP_RESOURCE_GUARD": "1",
                     "BH_STRIX_REQUIRE_DOCKER": "1", "PATH": f"{tmp_path}"})
     assert out["signals"]["strix_skipped"] == "docker_unavailable"
     # status with no run at all

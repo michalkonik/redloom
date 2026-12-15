@@ -240,6 +240,68 @@ class OnboardingOrchestrator:
                 )
             )
 
+        # TASK-18: out-of-band (OAST) canary platform for blind-injection proof. Shipped as a
+        # release *zip* (ProjectDiscovery assets are not .tar.gz), installed straight into
+        # ~/.tools/bin so harness/tools/oast_daemon.py resolves it without a Go toolchain.
+        oast_client = next((t for t in diag.tools if t["name"] == "interactsh-client"), None)
+        if oast_client and not oast_client["installed"]:
+            oast_ver = "1.4.1"
+            oast_base = "https://github.com/projectdiscovery/interactsh/releases/download"
+            oast_cmd = (
+                f"mkdir -p {tools_dir}/bin && oast_tmp=$(mktemp -d) && "
+                f'case "$(uname -m)" in x86_64) pa=amd64;; aarch64|arm64) pa=arm64;; '
+                f'armv7l|armhf) pa=arm;; i386|i586|i686) pa=386;; *) pa=amd64;; esac && '
+                f"curl -fsSL --retry 3 --max-time 300 -o \"$oast_tmp/ish.zip\" "
+                f"\"{oast_base}/v{oast_ver}/interactsh-client_{oast_ver}_linux_${{pa}}.zip\" && "
+                f"( command -v unzip >/dev/null 2>&1 && unzip -o -q \"$oast_tmp/ish.zip\" -d \"$oast_tmp/x\" "
+                f"|| python3 -m zipfile -e \"$oast_tmp/ish.zip\" \"$oast_tmp/x\" ) && "
+                f"install -m 0755 \"$oast_tmp/x/interactsh-client\" {tools_dir}/bin/interactsh-client && "
+                f"{tools_dir}/bin/interactsh-client -version >/dev/null 2>&1 || "
+                f"GOBIN={tools_dir}/bin go install github.com/projectdiscovery/interactsh/cmd/interactsh-client@latest"
+            )
+            steps.append(
+                SetupStep(
+                    id="install-oast-client",
+                    title="Install interactsh-client OOB callback platform (blind-injection proof)",
+                    category="binary_tools",
+                    command=oast_cmd,
+                    rationale=(
+                        "harness/tools/oast_daemon.py mints mission-tagged canaries and correlates "
+                        "target-initiated DNS/HTTP callbacks to prove blind SSRF, XXE, SSTI, command "
+                        "and SQLi without any response evidence. The release asset is a .zip; the Go "
+                        "install is the fallback for architectures without a published asset."
+                    ),
+                )
+            )
+
+        oast_server = next((t for t in diag.tools if t["name"] == "interactsh-server"), None)
+        if oast_server and not oast_server["installed"]:
+            steps.append(
+                SetupStep(
+                    id="install-oast-server",
+                    title="Install self-hosted interactsh-server (optional OAST platform)",
+                    category="binary_tools",
+                    command=(
+                        f"mkdir -p {tools_dir}/bin && oast_tmp=$(mktemp -d) && "
+                        f'case "$(uname -m)" in x86_64) pa=amd64;; aarch64|arm64) pa=arm64;; '
+                        f'armv7l|armhf) pa=arm;; i386|i586|i686) pa=386;; *) pa=amd64;; esac && '
+                        f"curl -fsSL --retry 3 --max-time 300 -o \"$oast_tmp/isrv.zip\" "
+                        f"\"{oast_base}/v{oast_ver}/interactsh-server_{oast_ver}_linux_${{pa}}.zip\" && "
+                        f"( command -v unzip >/dev/null 2>&1 && unzip -o -q \"$oast_tmp/isrv.zip\" -d \"$oast_tmp/x\" "
+                        f"|| python3 -m zipfile -e \"$oast_tmp/isrv.zip\" \"$oast_tmp/x\" ) && "
+                        f"install -m 0755 \"$oast_tmp/x/interactsh-server\" {tools_dir}/bin/interactsh-server && "
+                        f"{tools_dir}/bin/interactsh-server -version >/dev/null 2>&1"
+                    ),
+                    rationale=(
+                        "oast_daemon prefers REDLOOM_OAST_SERVERS and only then the shared public "
+                        "fallbacks (oast.fun/oast.pro). A self-hosted server keeps callbacks private; "
+                        "it stays optional because it is a resident listener and low-RAM hosts are "
+                        "better served by the public fallback."
+                    ),
+                    optional=True,
+                )
+            )
+
         missing_venv = [t for t in diag.tools if not t["installed"] and t["install_kind"] == "venv"]
         if missing_venv:
             steps.append(
