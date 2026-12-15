@@ -222,6 +222,11 @@ def _tiered_variation(layer: str, tier: int, attempt_idx: int) -> tuple[str, lis
 class HypothesisPlanner:
     """Seeds, ranks, and synthesizes security assessment hypotheses using learned lessons & priors."""
 
+    #: Mission facts the orchestrator measured (precondition code -> bool). They are rendered
+    #: into every catalog so the plan is built against the same facts the runner fast-skips on.
+    #: Empty dict = nothing measured = contracts stay advisory prose.
+    runtime_facts: dict[str, Any] = {}
+
     def __init__(
         self,
         store: MissionStore,
@@ -588,6 +593,7 @@ class HypothesisPlanner:
                     target_kind=target_kind,
                     check_availability=self.check_tool_availability,
                     max_tools=35,
+                    runtime_facts=self.runtime_facts,
                 )
                 resp = await self.router.chat(
                     role="orchestrator",
@@ -679,6 +685,7 @@ class HypothesisPlanner:
                     target_kind=target_kind,
                     check_availability=self.check_tool_availability,
                     max_tools=40,
+                    runtime_facts=self.runtime_facts,
                 )
                 resp = await self.router.chat(
                     role="orchestrator",
@@ -1003,6 +1010,7 @@ class HypothesisPlanner:
                     target_kind=target_kind,
                     check_availability=self.check_tool_availability,
                     max_tools=45,
+                    runtime_facts=self.runtime_facts,
                 )
                 discoveries_block = (
                     "\n".join(f"- {d}" for d in (chainable_discoveries or [])[:15])

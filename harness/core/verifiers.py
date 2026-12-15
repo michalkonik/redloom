@@ -8,6 +8,7 @@ by disk artifacts hashed in SHA256SUMS.
 from __future__ import annotations
 
 import hashlib
+import json
 import re
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,67 @@ from harness.models import (
 
 
 CVE_PATTERN = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
+
+# --- Out-of-band (OOB) provenance rules -------------------------------------------------------
+# A callback is only evidence about THIS assessment if the label it arrived at can be recomputed
+# from the mission id the runner bound.  These constants mirror the minting side
+# (`harness/tools/oast_daemon.py`) deliberately kept as a local copy: core must not import a tool
+# module, and tests assert the two definitions agree.
+CANARY_SHAPE_RE = re.compile(
+    r"^(?P<tag>[a-z0-9]{4,24})-h(?P<hypothesis>\d{1,9})-(?P<payload>[a-z0-9_]{1,24})-(?P<nonce>[a-z0-9]{6,16})$"
+)
+OOB_PROTOCOLS = frozenset(
+    {"http", "https", "dns", "smtp", "ftp", "ldap", "redis", "mysql", "ssh", "websocket", "imap", "smb"}
+)
+OOB_VERIFIER_TYPES = ("oob_callback_confirmed", "oob_callback_unverified")
+
+
+def _mission_tag(mission_id: str) -> str:
+    """Same derivation as ``harness.tools.oast_daemon.mission_tag`` (asserted in tests)."""
+    slug = re.sub(r"[^a-z0-9]", "", (mission_id or "").lower())[:14]
+    return ("m" + slug).ljust(4, "0")
+
+
+def _registered_canaries(mission_dir: str) -> frozenset[str] | None:
+    """First DNS label of every canary this mission minted, or None when the registry is absent.
+
+    The minting tool writes ``<mission-dir>/artifacts/oast/canaries.json``.  When that file exists we
+    require membership instead of trusting the shape alone: a label with a valid shape that was never
+    planted is a fabricated callback, which is exactly the failure mode a generative step produces.
+    A missing or unreadable registry returns None (no opinion) rather than a rejection, so a run whose
+    artifacts live elsewhere is judged on shape + tag, never silently zeroed.
+    """
+    if not mission_dir:
+        return None
+    path = Path(mission_dir) / "artifacts" / "oast" / "canaries.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    records = data.get("canaries") if isinstance(data, dict) else None
+    if not isinstance(records, list) or not records:
+        return None
+    out = set()
+    for item in records:
+        label = str((item or {}).get("canary") if isinstance(item, dict) else "").strip().lower()
+        if label:
+            out.add(label.split(".")[0])
+    return frozenset(out) or None
+
+
+def _flag_value(args: list[Any], flag: str) -> str:
+    """Read ``--flag value`` or ``--flag=value`` out of the argv the runner actually executed."""
+    argv = [str(a) for a in (args or [])]
+    for idx, tok in enumerate(argv):
+        head, _, inline = tok.partition("=")
+        if head != flag:
+            continue
+        if inline:
+            return inline.strip()
+        if idx + 1 < len(argv):
+            return str(argv[idx + 1]).strip()
+    return ""
+
 
 
 class EvidenceStore:
@@ -85,6 +147,7 @@ class DeterministicVerifier:
             "race_state_diff",
             "strix_poc_validated",
             "shannon_exploit_verified",
+            "oob_callback_confirmed",
         }
     )
 
@@ -98,6 +161,35 @@ class DeterministicVerifier:
         }
     )
 
+    #: Every ``verifier_type`` that reaches a real dispatch branch below.  A candidate whose type
+    #: is missing here is dropped silently by ``verify_result`` -- the orchestrator must know that,
+    #: because a tool emitting such a type can spend an iteration and still produce zero findings.
+    DISPATCHED_VERIFIER_TYPES: frozenset[str] = frozenset(
+        {
+            "http_auth_bypass_diff",
+            "bola_cross_identity_diff",
+            "mass_assignment_readback",
+            "logic_abuse_readback",
+            "race_state_diff",
+            "oob_callback_confirmed",
+            "oob_callback_unverified",
+            "strix_poc_validated",
+            "shannon_exploit_verified",
+            "sqli_data_read",
+            "db_direct_access",
+            "file_read_sha256",
+            "wifi_lease_connectivity",
+            "cve_kev_match",
+            "exposed_port_or_service",
+            "tls_crypto_weakness",
+            "secret_or_sast_match",
+            "account_posture_exposure",
+        }
+    )
+
+    #: Why the last rejected candidate was rejected (informational; never changes a verdict).
+    last_rejection_reason: str | None = None
+
     def verify_candidate(
         self,
         candidate: dict[str, Any],
@@ -105,13 +197,56 @@ class DeterministicVerifier:
         *,
         hypothesis_id: int | None = None,
         try_id: int | None = None,
+        mission_id: str | None = None,
+        mission_dir: str | None = None,
     ) -> VerifiedFinding | None:
-        """Return a VerifiedFinding ONLY when deterministic evidence criteria are met."""
+        """Return a VerifiedFinding ONLY when deterministic evidence criteria are met.
+
+        ``mission_id`` / ``mission_dir`` are the mission the orchestrator has bound the run to.  They
+        are the authority for out-of-band attribution: the runner appends ``--mission-id`` itself, so
+        the argv recorded on the result is what the *caller* asked for, not necessarily what ran.
+        Both fall back to the recorded argv when omitted, which keeps single-tool callers honest.
+        """
+        self.last_rejection_reason = None
+        finding = self._verify_candidate_impl(
+            candidate,
+            result,
+            hypothesis_id=hypothesis_id,
+            try_id=try_id,
+            mission_id=mission_id,
+            mission_dir=mission_dir,
+        )
+        if finding is None and self.last_rejection_reason is None:
+            self.last_rejection_reason = (
+                "EVIDENCE_CRITERIA_UNMET: the rule ran and the candidate evidence did not satisfy it"
+            )
+        return finding
+
+    def _verify_candidate_impl(
+        self,
+        candidate: dict[str, Any],
+        result: StructuredToolResult,
+        *,
+        hypothesis_id: int | None = None,
+        try_id: int | None = None,
+        mission_id: str | None = None,
+        mission_dir: str | None = None,
+    ) -> VerifiedFinding | None:
+        """One branch per certifiable ``verifier_type``; see ``DISPATCHED_VERIFIER_TYPES``."""
         vtype = str(candidate.get("verifier_type", "")).strip()
         asset = str(candidate.get("affected_asset") or result.target).strip()
         title = str(candidate.get("title") or "").strip()
         proof = str(candidate.get("proof_summary") or "").strip()
         if not vtype or not asset or not title:
+            self.last_rejection_reason = (
+                "INCOMPLETE_CANDIDATE: verifier_type, affected_asset and title are all required"
+            )
+            return None
+        if vtype not in self.DISPATCHED_VERIFIER_TYPES:
+            self.last_rejection_reason = (
+                f"NO_DISPATCH_BRANCH: no verifier rule exists for '{vtype}', so this tool can only "
+                f"produce evidence, never a finding"
+            )
             return None
 
         evidence_paths = [result.artifact_path] if result.artifact_path else []
@@ -269,9 +404,88 @@ class DeterministicVerifier:
                 try_id=try_id,
             )
 
-        if vtype in ("oob_callback_confirmed", "oob_callback_unverified"):
-            # Callback candidates lack independently verified same-mission provenance.
-            return None
+        if vtype in OOB_VERIFIER_TYPES:
+            # Certification is allowed ONLY on recomputable provenance, never on the tool's say-so:
+            # the callback label must have the exact minted shape AND carry this mission's tag, so a
+            # foreign or guessed callback cannot become a finding.  A shape-only check cannot prove
+            # same-mission ownership; the tag check is what makes it certifiable.
+            evidence = candidate.get("evidence") if isinstance(candidate.get("evidence"), dict) else {}
+            canary = str(evidence.get("canary") or candidate.get("canary") or "").strip().lower()
+            label = canary.split(".")[0] if canary else ""
+            match = CANARY_SHAPE_RE.match(label)
+            if not match:
+                return None
+            bound_mission = str(
+                mission_id or _flag_value(list(result.args or []), "--mission-id") or ""
+            ).strip()
+            expected_tag = _mission_tag(bound_mission) if bound_mission else ""
+            if not expected_tag or expected_tag != match.group("tag"):
+                self.last_rejection_reason = (
+                    f"OOB_FOREIGN_OR_UNBOUND_MISSION: canary tag '{match.group('tag')}' is not "
+                    f"{expected_tag or 'a tag (no mission bound to this verification)'}, so the callback "
+                    f"is not attributable to this assessment"
+                )
+                return None
+            protocol = str(candidate.get("protocol") or evidence.get("protocol") or "").strip().lower()
+            if protocol not in OOB_PROTOCOLS:
+                return None
+            payload = match.group("payload")
+            claimed_payload = str(candidate.get("payload_type") or "").strip().lower().replace("-", "_")
+            if claimed_payload and claimed_payload != payload:
+                return None  # The candidate disagrees with the label it is citing.
+            matched_host = str(evidence.get("matched_host") or "").strip().lower()
+            if matched_host and matched_host.split(".")[0] != label:
+                return None  # The interaction landed on a different label (platform catch-all).
+            raw = evidence.get("raw_interaction")
+            if not raw or label not in json.dumps(raw, ensure_ascii=False, default=str).lower():
+                return None  # The stored artifact must BE the interaction for this canary, not prose.
+            registered = _registered_canaries(
+                str(mission_dir or _flag_value(list(result.args or []), "--mission-dir") or "")
+            )
+            if registered is not None and label not in registered:
+                self.last_rejection_reason = (
+                    f"OOB_CANARY_NOT_REGISTERED: '{label}' never appears in this mission's canary registry, "
+                    f"so the callback cannot be attributed to a plant we made"
+                )
+                return None
+            minted_for = match.group("hypothesis")
+            if hypothesis_id is not None and str(hypothesis_id) != minted_for:
+                self.last_rejection_reason = (
+                    f"OOB_HYPOTHESIS_MISMATCH: canary was minted for hypothesis {minted_for}, "
+                    f"correlated under hypothesis {hypothesis_id}"
+                )
+                return None
+            severity = _parse_severity(candidate.get("severity", "MEDIUM"))
+            if severity == Severity.INFO:
+                severity = Severity.MEDIUM  # A proven same-mission callback is not informational.
+            return VerifiedFinding(
+                tier=FindingTier.TIER_A,
+                severity=severity,
+                title=title,
+                cve_cwe=str(candidate.get("cve_cwe", "CWE-918")),
+                affected_asset=asset,
+                # The tool's honest claim is 'unverified'; the verifier's own verdict -- provenance
+                # recomputed from the bound mission -- is the confirmed type, and that is what the
+                # reward gate in benchmark.py keys on.
+                verifier_type="oob_callback_confirmed",
+                proof_summary=proof or (
+                    f"Out-of-band {protocol} interaction arrived at canary '{canary}', whose label carries "
+                    f"this mission's tag '{match.group('tag')}' and the minted payload '{payload}'; the raw "
+                    f"interaction is stored in the mission artifacts."
+                ),
+                evidence_paths=evidence_paths,
+                evidence_sha256=evidence_sha256,
+                root_cause=str(candidate.get("root_cause", (
+                    "The application passed attacker-controlled input to a server-side resolver/fetcher, so "
+                    "the target reached an address the attacker chose; the response body never showed the effect."
+                ))),
+                recommended_action=str(candidate.get("recommended_action", (
+                    "Validate outbound destinations against an allowlist (literal IP + scheme + port), resolve "
+                    "inside the fetcher to block DNS-rebinding, and send no credentials to third-party hosts."
+                ))),
+                hypothesis_id=hypothesis_id,
+                try_id=try_id,
+            )
 
         if vtype == "strix_poc_validated":
             # External Strix agent-team finding: accept only with a concrete PoC reference,
@@ -463,12 +677,54 @@ class DeterministicVerifier:
         *,
         hypothesis_id: int | None = None,
         try_id: int | None = None,
+        mission_id: str | None = None,
+        mission_dir: str | None = None,
     ) -> list[VerifiedFinding]:
-        verified: list[VerifiedFinding] = []
+        verified, _ = self.verify_result_detailed(
+            result,
+            hypothesis_id=hypothesis_id,
+            try_id=try_id,
+            mission_id=mission_id,
+            mission_dir=mission_dir,
+        )
+        return verified
+
+    def verify_result_detailed(
+        self,
+        result: StructuredToolResult,
+        *,
+        hypothesis_id: int | None = None,
+        try_id: int | None = None,
+        mission_id: str | None = None,
+        mission_dir: str | None = None,
+    ) -> tuple[list[VerifiedFinding], list[dict[str, Any]]]:
+        """Same verdicts as ``verify_result``, plus why every dropped candidate was dropped.
+
+        The drop list is what makes the Dual-Proof Standard teachable: without it a zero-finding try
+        is indistinguishable from a tool that emitted nothing, so the orchestrator cannot tell
+        whether to re-run the tool with different arguments or abandon the hypothesis.
+        """
+        verified, rejected = [], []
         for cand in result.candidate_findings:
             if not isinstance(cand, dict):
                 continue
-            vf = self.verify_candidate(cand, result, hypothesis_id=hypothesis_id, try_id=try_id)
+            vf = self.verify_candidate(
+                cand,
+                result,
+                hypothesis_id=hypothesis_id,
+                try_id=try_id,
+                mission_id=mission_id,
+                mission_dir=mission_dir,
+            )
             if vf is not None:
                 verified.append(vf)
-        return verified
+                continue
+            rejected.append(
+                {
+                    "candidate_id": str(cand.get("candidate_id") or ""),
+                    "verifier_type": str(cand.get("verifier_type") or ""),
+                    "title": str(cand.get("title") or "")[:200],
+                    "reason": self.last_rejection_reason or "UNKNOWN_REJECTION",
+                }
+            )
+        return verified, rejected

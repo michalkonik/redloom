@@ -11,9 +11,11 @@ the ones that decide whether a blind injection ever becomes a finding at all:
 * correlation is byte-offset based, so a callback that landed before the poll is still seen once,
   and a callback already consumed is never re-reported,
 * the emitted candidate carries a ``verifier_type`` that ``DeterministicVerifier`` actually
-  dispatches on, so it is never silently swallowed by an unknown branch. Since PR #61 the OOB
-  branch returns None by design ("callbacks lack independently verified same-mission provenance"),
-  so the tool reports the correlation at INFO/``oob_callback_unverified`` instead of self-certifying.
+  dispatches on, so it is never silently swallowed by an unknown branch. The tool reports the
+  correlation at INFO/``oob_callback_unverified`` and never self-certifies; the verifier certifies
+  TIER_A only when it can RECOMPUTE same-mission provenance (label shape + mission tag + registry
+  membership + stored raw interaction), which is why the rejection cases below are as thoroughly
+  pinned as the acceptance case.
 """
 
 from __future__ import annotations
@@ -32,7 +34,7 @@ import pytest
 from harness.adapters.registry import AdapterRegistry
 from harness.core.memory import MissionStore
 from harness.core.verifiers import DeterministicVerifier
-from harness.models import StructuredToolResult
+from harness.models import FindingTier, Severity, StructuredToolResult
 from harness.tools import oast_daemon as od
 
 MISSION = "m-oasttest"
@@ -528,17 +530,104 @@ def _good_candidate() -> dict[str, Any]:
     }
 
 
-@pytest.mark.parametrize("record", [
-    None,
-    True,
-    {"note": "unrelated capture"},
-    {"protocol": "dns", "qname": "unrelated.example.test"},
-    _good_candidate()["evidence"]["raw_interaction"],
-])
-def test_verifier_keeps_callbacks_without_trusted_provenance_unverified(record) -> None:
+def _poll_result(*, mission_id: str = MISSION, mission_dir: Path | None = None) -> StructuredToolResult:
+    """A poll result whose argv carries the mission the runner bound (what the verifier reads back)."""
+    args = ["--mode", "poll", "--mission-id", mission_id]
+    if mission_dir is not None:
+        args += ["--mission-dir", str(mission_dir)]
+    return StructuredToolResult(tool_name="oast_daemon", target=TARGET, args=args, exit_code=0,
+                                duration_s=1.0, raw_stdout="{}", raw_stderr="")
+
+
+def test_verifier_certifies_a_callback_on_this_missions_canary() -> None:
+    """The one shape that earns Tier A: this mission's tag, minted payload, stored interaction."""
+    verifier = DeterministicVerifier()
+    finding = verifier.verify_candidate(_good_candidate(), _poll_result(), hypothesis_id=7)
+    assert finding is not None
+    assert finding.tier is FindingTier.TIER_A
+    # The tool's honest claim is 'unverified'; the verifier's own verdict is the confirmed type.
+    assert finding.verifier_type == "oob_callback_confirmed"
+    assert finding.hypothesis_id == 7
+    assert finding.severity is Severity.HIGH
+    assert "mmoasttest" in finding.proof_summary
+    assert verifier.last_rejection_reason is None
+
+
+def test_verifier_raises_an_informational_callback_to_a_reportable_severity() -> None:
     candidate = _good_candidate()
-    candidate["evidence"]["raw_interaction"] = record
-    assert DeterministicVerifier().verify_candidate(candidate, _tool_result()) is None
+    candidate["severity"] = "INFO"
+    finding = DeterministicVerifier().verify_candidate(candidate, _poll_result(), hypothesis_id=7)
+    assert finding is not None and finding.severity is Severity.MEDIUM
+
+
+@pytest.mark.parametrize("mutate, mission_id, hypothesis_id, reason", [
+    (lambda c: c.pop("evidence"), MISSION, 7, "EVIDENCE_CRITERIA_UNMET"),
+    (lambda c: c["evidence"].__setitem__("canary", "random-noise.abc123.oast.fun"),
+     MISSION, 7, "EVIDENCE_CRITERIA_UNMET"),
+    (lambda c: c["evidence"].__setitem__("canary", "mother-h7-blind_ssrf-a1b2c3d4e5.abc123.oast.fun"),
+     MISSION, 7, "OOB_FOREIGN_OR_UNBOUND_MISSION"),
+    (lambda c: c["evidence"].__setitem__("matched_host", "abc123"),
+     MISSION, 7, "EVIDENCE_CRITERIA_UNMET"),
+    (lambda c: c.__setitem__("payload_type", "cmdi"), MISSION, 7, "EVIDENCE_CRITERIA_UNMET"),
+    (lambda c: c["evidence"].__setitem__("raw_interaction", {"note": "unrelated capture"}),
+     MISSION, 7, "EVIDENCE_CRITERIA_UNMET"),
+    (lambda c: c["evidence"].__setitem__("raw_interaction", None), MISSION, 7, "EVIDENCE_CRITERIA_UNMET"),
+    (lambda c: None, "m-somebody-else", 7, "OOB_FOREIGN_OR_UNBOUND_MISSION"),
+    (lambda c: None, MISSION, 9, "OOB_HYPOTHESIS_MISMATCH"),
+])
+def test_verifier_rejects_callbacks_it_cannot_attribute(
+    mutate, mission_id: str, hypothesis_id: int, reason: str
+) -> None:
+    """Every way a real-looking callback can still fail to prove anything about THIS assessment."""
+    candidate = _good_candidate()
+    mutate(candidate)
+    verifier = DeterministicVerifier()
+    assert verifier.verify_candidate(
+        candidate, _poll_result(mission_id=mission_id), hypothesis_id=hypothesis_id
+    ) is None
+    assert reason in (verifier.last_rejection_reason or ""), verifier.last_rejection_reason
+
+
+def test_verifier_never_certifies_without_a_bound_mission() -> None:
+    """``--mode poll`` without mission provenance: a callback is unattributable by construction."""
+    verifier = DeterministicVerifier()
+    assert verifier.verify_candidate(_good_candidate(), _tool_result(), hypothesis_id=7) is None
+    assert "OOB_FOREIGN_OR_UNBOUND_MISSION" in (verifier.last_rejection_reason or "")
+
+
+def test_verifier_rejects_a_well_formed_canary_that_was_never_minted(tmp_path: Path) -> None:
+    """Shape + tag are not provenance: the label must be one this mission actually planted."""
+    mission_dir = _mission(tmp_path)
+    _seed_canary(mission_dir, payload_type="blind_ssrf", hypothesis_id=7, nonce="a1b2c3d4e5")
+    registry = od._artifacts_dir(mission_dir) / "canaries.json"
+    payload = json.loads(registry.read_text(encoding="utf-8"))
+    payload["canaries"] = [
+        {**rec, "canary": rec["canary"].replace("-a1b2c3d4e5.", "-fffffffff.")}
+        for rec in payload["canaries"]
+    ]
+    registry.write_text(json.dumps(payload), encoding="utf-8")
+
+    verifier = DeterministicVerifier()
+    assert verifier.verify_candidate(
+        _good_candidate(), _poll_result(mission_dir=mission_dir), hypothesis_id=7
+    ) is None
+    assert "OOB_CANARY_NOT_REGISTERED" in (verifier.last_rejection_reason or "")
+
+
+def test_verifier_reports_why_every_candidate_was_dropped() -> None:
+    """The drop list is what makes a zero-finding try teachable instead of mysterious."""
+    result = _poll_result()
+    good = _good_candidate()
+    stale = _good_candidate()
+    stale["candidate_id"] = "oob-http-2"
+    stale["verifier_type"] = "jwt_weak_secret"
+    stale["title"] = "Signed with a guessable HMAC key"
+    bound = result.model_copy(update={"candidate_findings": [good, stale, "not-a-dict"]})
+    verified, rejected = DeterministicVerifier().verify_result_detailed(bound, hypothesis_id=7)
+    assert len(verified) == 1 and verified[0].tier is FindingTier.TIER_A
+    assert [r["candidate_id"] for r in rejected] == ["oob-http-2"]
+    assert "NO_DISPATCH_BRANCH" in rejected[0]["reason"]
+    assert "jwt_weak_secret" in rejected[0]["reason"]
 
 
 def test_tool_records_callback_without_certifying_it(
@@ -558,7 +647,15 @@ def test_tool_records_callback_without_certifying_it(
     assert candidate["severity"] == "INFO"
     assert candidate["verifier_type"] == "oob_callback_unverified"
     assert out["signals"]["oob_events"] == 1
+    # Unbound verification sees a callback it cannot attribute, so nothing becomes a finding...
     assert DeterministicVerifier().verify_candidate(candidate, _tool_result()) is None
+    # ...while the same candidate, verified against the mission that minted the canary, is Tier A.
+    bound_result = _poll_result(mission_id=MISSION, mission_dir=mission_dir).model_copy(
+        update={"candidate_findings": [candidate]}
+    )
+    bound = DeterministicVerifier().verify_result(bound_result, hypothesis_id=7)
+    assert [f.verifier_type for f in bound] == ["oob_callback_confirmed"]
+    assert bound[0].tier is FindingTier.TIER_A
 
 
 # ------------------------------------------------------------------ client plumbing

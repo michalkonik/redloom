@@ -665,3 +665,58 @@ def test_replay_probes_declare_their_needs() -> None:
     for cls in (AutorizeEngineAdapter, RaceEngineAdapter):
         for flag in ("--mission-dir", "--mission-id"):
             assert flag in cls.allowed_value_flags, f"{cls.name} would drop {flag}"
+
+
+# --- 11. Precondition fast-skip: proven-false mission facts suppress a provably empty call ---
+
+
+def test_oast_poll_with_nothing_to_match_is_skipped_without_spawning(tmp_path: Path) -> None:
+    """A contract need suppresses a try only when mission facts PROVE it can yield nothing.
+
+    Regression guard for the live runs that spent iterations on `oast_daemon --mode poll` while no
+    canary had been minted and no listener was running -- a verdict knowable from local state, which
+    the orchestrator now gets without charging a campaign iteration.
+    """
+    calls: list[list[str]] = []
+
+    async def executor(adapter, target, args, timeout_s):
+        calls.append(list(args))
+        return (0, json.dumps({"signals": {"events_seen": 0}, "candidate_findings": []}), "", False)
+
+    runner, _ev = _runner(tmp_path, executor)
+
+    def action(*args: str) -> PlannedAction:
+        return PlannedAction(
+            hypothesis_id=1,
+            component="oob",
+            tool="oast_daemon",
+            target="https://www.decathlon.pl",
+            args=list(args),
+        )
+
+    # Proven dead listener AND nothing registered: a poll is empty by construction.
+    runner.runtime_facts = {"oast_listener_live": False, "oast_canaries_registered": False}
+    res, _h, special = asyncio.run(runner.execute("m-fix", 1, action("--mode", "poll", "--budget-s", "5")))
+    assert special == "PRECONDITION_UNMET"
+    assert res.error_kind == "PRECONDITION_UNMET"
+    assert "oast_listener_live" in res.summary_text
+    assert calls == [], "the skip must not spawn a process"
+
+    # The mode that STARTS the listener is never skipped, or the dead fact would stay permanent.
+    _res, _h, special = asyncio.run(runner.execute("m-fix", 2, action("--mode", "daemon", "--stay")))
+    assert special is None and len(calls) == 1
+
+    # One unknown fact is not a proof: an unreadable/absent registry leaves the poll running.
+    runner.runtime_facts = {"oast_canaries_registered": False}
+    _res, _h, special = asyncio.run(
+        runner.execute("m-fix", 3, action("--mode", "poll", "--budget-s", "5", "--stealth"))
+    )
+    assert special is None and len(calls) == 2
+
+    # A live listener can already hold stored callbacks, so events must still be collected.
+    runner.runtime_facts = {"oast_listener_live": True, "oast_canaries_registered": False}
+    _res, _h, special = asyncio.run(runner.execute("m-fix", 4, action("--mode", "events")))
+    assert special is None and len(calls) == 3
+
+    codes = {r["event_code"] for r in _read(tmp_path / "events.jsonl")}
+    assert "PRECONDITION_UNMET_SKIP" in codes

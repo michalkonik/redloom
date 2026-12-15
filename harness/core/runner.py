@@ -15,6 +15,7 @@ from harness.adapters.base import ToolAdapter
 from harness.adapters.registry import AdapterRegistry
 from harness.adapters.surface import RUNNER_CONTEXT_FLAGS
 from harness.config import RunnerConfig
+from harness.core.capability_contract import contract_for_tool, unmet_needs
 from harness.core.event_log import EventCategory, EventLogger
 from harness.core.memory import MissionStore
 from harness.core.redaction import redact_cli_args, redact_secrets_in_text
@@ -50,10 +51,33 @@ WAF_COOLDOWN_SECONDS = 300.0
 # Login/auth and replay flows must never be gated off by a cooldown: the harness has to keep
 # working across different apps even while one target has the operator blocked.
 COOLDOWN_EXEMPT_TOOLS = frozenset({"auth_fuzz", "http_replay", "poc_sandbox_exec", "session_vault"})
+# Precondition fast-skip (2026-12-15): a capability-contract need may suppress a tool only when the
+# runtime facts prove it FALSE -- never merely unknown -- and only where that proven-false fact makes
+# the call provably empty.  tool -> (facts that must ALL be false, eligible argv `--mode` values).
+# A dead OAST listener alone is NOT enough: events the daemon already wrote to the mission artifacts
+# stay certifiable, and `--mode daemon` is what STARTS the listener, so skipping the daemon would
+# make the dead fact permanent.  Only a poll/events call with nothing registered and nowhere to
+# land is provably empty, and even then it is charged like any other synthetic skip: no campaign
+# iteration, no coverage.
+SKIP_FACT_RULES: dict[str, tuple[frozenset[str], tuple[str, ...]]] = {
+    "oast_daemon": (frozenset({"oast_listener_live", "oast_canaries_registered"}), ("poll", "events")),
+}
+
+
+def _fact_is_false(value: Any) -> bool:
+    """A fact counts as false only when it was measured false; absent or None means UNKNOWN."""
+    if isinstance(value, str):
+        return value.strip().lower() in ("false", "0", "no")
+    return value is False
 
 
 class ToolRunner:
     """Executes one PlannedAction with hard scope enforcement, anti-loop, and 1..3 recovery."""
+
+    #: Precondition code -> True/False, refreshed by the orchestrator each iteration from local
+    #: state it can prove cheaply. A missing key means UNKNOWN: advisory prose in the catalog,
+    #: never a skip. The orchestrator rebinds the attribute with a new dict, it never mutates.
+    runtime_facts: dict[str, Any] = {}
 
     def __init__(
         self,
@@ -337,6 +361,34 @@ class ToolRunner:
         repaired = [a for a in bad_args if "invalid" not in a.lower() and "bad" not in a.lower()]
         return repaired if repaired != bad_args else None
 
+    def _unmet_hard_needs(self, adapter: ToolAdapter, args: list[str]) -> list[str]:
+        """Needs that the runtime facts prove false AND that make this exact call provably empty.
+
+        Deliberately narrower than the catalog prose: a wrong skip costs a finding, while wrong
+        prose only costs the orchestrator one wasted iteration it can see and learn from.
+        """
+        facts = self.runtime_facts or {}
+        name = getattr(adapter, "name", "") or ""
+        rule = SKIP_FACT_RULES.get(name)
+        if not facts or rule is None:
+            return []
+        required, modes = rule
+        if modes:
+            mode = ""
+            for index, token in enumerate(args):
+                if str(token) == "--mode" and index + 1 < len(args):
+                    mode = str(args[index + 1]).strip().lower()
+            if mode not in modes:
+                return []
+        if not required <= {code for code in required if _fact_is_false(facts.get(code))}:
+            return []
+        contract = contract_for_tool(
+            name, auto_discovered=type(adapter).__name__ == "GenericCliAdapter"
+        )
+        # Report only codes the contract itself declares as needs, so the skip reason stays
+        # truthful about what the tool asked for.
+        return sorted(code for code in unmet_needs(contract, facts) if code in required)
+
     async def execute(
         self,
         mission_id: str,
@@ -346,7 +398,8 @@ class ToolRunner:
         """Run the inner 1..3 recovery loop.
 
         Returns (StructuredToolResult, command_hash, special_status)
-        where special_status is None, 'DUPLICATE_TRY', 'SCOPE_BLOCKED', 'TOOL_UNAVAILABLE', 'WAF_COOLDOWN', or 'DEFERRED_RAM'.
+        where special_status is None, 'DUPLICATE_TRY', 'SCOPE_BLOCKED', 'TOOL_UNAVAILABLE',
+        'WAF_COOLDOWN', 'PRECONDITION_UNMET', or 'DEFERRED_RAM'.
         """
         adapter = self.adapters.get(action.tool)
         current_args = list(action.args)
@@ -422,6 +475,32 @@ class ToolRunner:
                     component=action.component,
                 )
             return res, last_hash, "TOOL_UNAVAILABLE"
+
+        unmet = self._unmet_hard_needs(adapter, current_args)
+        if unmet:
+            # Synthetic fast-skip, same accounting as TOOL_UNAVAILABLE: the mission facts already
+            # prove this call can only return NO_SIGNAL, so no process is spawned at all.
+            reason = f"precondition unmet: {', '.join(unmet)}"
+            res = StructuredToolResult(
+                tool_name=action.tool,
+                target=action.target,
+                args=current_args,
+                exit_code=0,
+                duration_s=0.0,
+                raw_stderr=reason,
+                error_kind="PRECONDITION_UNMET",
+                summary_text=f"Skipped: {reason} (no process spawned).",
+            )
+            if self.event_logger:
+                self.event_logger.info(
+                    EventCategory.TOOL,
+                    "PRECONDITION_UNMET_SKIP",
+                    f"{action.tool} skipped on {action.target} ({reason})",
+                    mission_id=mission_id,
+                    component=action.component,
+                )
+            return res, last_hash, "PRECONDITION_UNMET"
+
         timeout_s = float(self.config.heavy_timeout_s if adapter.is_heavy else self.config.quick_timeout_s)
         repaired_once = False
         stealth_switched = False

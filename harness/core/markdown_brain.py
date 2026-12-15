@@ -13,11 +13,18 @@ Implements the Karpathy-style separation between:
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 from harness.adapters.registry import AdapterRegistry
+from harness.core.capability_contract import (
+    CapabilityContract,
+    contract_for_tool,
+    decision_rules_text,
+    precondition_glossary_text,
+    render_runtime_facts,
+)
 from harness.config import REPO_ROOT
 
 
@@ -94,6 +101,35 @@ TOOL_CAPABILITY_DESCRIPTIONS: dict[str, str] = {
     "hexstrikectl": "Loopback lifecycle controller for HexStrike AI (health, list-tools, invoke <tool> <json>, stop).",
     "promptfoo": "Secondary LLM/AI application red-teaming and prompt-injection evaluation harness.",
     "garak": "Secondary LLM vulnerability scanner for AI endpoints.",
+    # Capabilities shipped by this harness that previously rendered as the generic fallback
+    # "Host security tool for layer 'X'." — the planner could not tell what they do at all.
+    "race_engine": (
+        "HTTP/1.1 single-packet and HTTP/2 stream race engine: fires a burst of N concurrent streams at one "
+        "state-changing endpoint in a single RTT, then reads the state back. Valid --mode values: run, status, "
+        "recheck; --protocol auto|h2|h1; the state oracle is --read-path + --read-field."
+    ),
+    "oast_daemon": (
+        "Out-of-band (OOB) canary engine for blind injection: mints per-mission canary labels on a live "
+        "interactsh listener, you plant them, then polls and correlates callbacks to the mission and hypothesis. "
+        "Valid --mode values: canary, daemon, poll, events, stop."
+    ),
+    "autorize_engine": (
+        "Autorization matrix engine: replays captured/declared request templates under a baseline and an attacker "
+        "identity (--account-label/--b-label) and reports the ALLOW/DENY diff per variant (BOLA, BFLA, mass "
+        "assignment, missing function-level auth). Valid --mode values: run, status, recheck."
+    ),
+    "deep_profiler": (
+        "Built-in stack and component fingerprinter: extracts technologies and component/version nodes from "
+        "responses, headers and JS, then matches them against known-exploited vulnerabilities."
+    ),
+    "http_replay": (
+        "Deterministic raw-request repeater: re-sends the mission's captured requests from its manifest (optionally "
+        "mutated) and records the exact response, so a suspected finding becomes an auditable request/response pair."
+    ),
+    "poc_sandbox_exec": (
+        "Executes a self-contained proof-of-concept script from the mission manifest against the live target inside "
+        "the sandbox and captures its output as evidence (it does not write the PoC itself)."
+    ),
 }
 
 
@@ -250,6 +286,20 @@ class ToolCatalogEntry:
     is_heavy: bool
     best_for: str
     arg_contract: str = ""  # exact accepted CLI surface (built-in probes)
+    # --- Capability contract (see harness/core/capability_contract.py) --------------------
+    # Everything below is derived from the code that actually runs, never from aspiration:
+    # `proves` tokens are real `verifier_type` strings this tool emits AND that
+    # DeterministicVerifier can certify; `needs`/`useless_when` say when calling it cannot help.
+    aliases: list[str] = field(default_factory=list)
+    proves: list[str] = field(default_factory=list)
+    evidences: list[str] = field(default_factory=list)
+    needs: list[str] = field(default_factory=list)
+    useless_when: list[str] = field(default_factory=list)
+    cost: str = ""
+    use_for: str = ""
+    notes: list[str] = field(default_factory=list)
+    proof_ceiling: str = "NONE"
+    relevance: int = 1  # 3 = can certify a reward-qualifying finding, 2 = advisory findings, 1 = evidence only
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -261,7 +311,27 @@ class ToolCatalogEntry:
             "is_heavy": self.is_heavy,
             "best_for": self.best_for,
             "arg_contract": self.arg_contract,
+            "aliases": list(self.aliases),
+            "proves": list(self.proves),
+            "evidences": list(self.evidences),
+            "needs": list(self.needs),
+            "useless_when": list(self.useless_when),
+            "cost": self.cost,
+            "use_for": self.use_for,
+            "notes": list(self.notes),
+            "proof_ceiling": self.proof_ceiling,
+            "relevance": self.relevance,
         }
+
+
+def _describe(low: str, adapter: Any, contract: CapabilityContract, layer: str) -> str:
+    """One-line 'what this is', resolved canonically, never a generic placeholder when we know better."""
+    for key in (low, *(str(a).lower() for a in getattr(adapter, "aliases", ()) or ())):
+        text = TOOL_CAPABILITY_DESCRIPTIONS.get(key)
+        if text:
+            return text
+    text = str(getattr(adapter, "description", "") or "").strip()
+    return text or contract.use_for or f"Host security tool for layer '{layer}'."
 
 
 def build_live_tool_catalog(
@@ -269,19 +339,37 @@ def build_live_tool_catalog(
     *,
     check_availability: bool = True,
 ) -> list[ToolCatalogEntry]:
-    """Introspect AdapterRegistry to produce a live capability catalog for LLM reasoning."""
+    """Introspect AdapterRegistry to produce a live capability catalog for LLM reasoning.
+
+    One entry per *capability*, keyed by the adapter's canonical name: registry aliases resolve to the
+    same adapter object and are listed once on that entry instead of inflating the tool count (the
+    same binary announced five times reads as five options and wastes planner attention).
+    """
     entries: list[ToolCatalogEntry] = []
-    seen: set[str] = set()
+    by_identity: dict[int, ToolCatalogEntry] = {}
+    alias_of: dict[int, list[str]] = {}
+    seen_canonical: set[str] = set()
+
     for name in adapters.list_tools():
         low = name.strip().lower()
-        if not low or low in seen:
+        if not low:
             continue
-        seen.add(low)
         try:
             adapter = adapters.get(name)
         except Exception:
             continue
-        if low in BUILTIN_PROBES:
+        identity = id(adapter)
+        canonical = str(getattr(adapter, "name", "") or "").strip().lower() or low
+        if identity in by_identity:
+            entry = by_identity[identity]
+            if low != entry.name and low not in entry.aliases:
+                entry.aliases.append(low)
+            continue
+        if canonical in seen_canonical:
+            continue
+        seen_canonical.add(canonical)
+
+        if canonical in BUILTIN_PROBES:
             ready = True
             category = "builtin_probe"
         else:
@@ -289,7 +377,7 @@ def build_live_tool_catalog(
                 ready = True if not check_availability else bool(adapter.binary_available())
             except Exception:
                 ready = False
-            if low in SECONDARY_HARNESSES:
+            if canonical in SECONDARY_HARNESSES:
                 category = "secondary_harness"
             elif getattr(adapter, "__class__", None).__name__ == "GenericCliAdapter":
                 category = "auto_discovered"
@@ -299,11 +387,7 @@ def build_live_tool_catalog(
         layer = str(getattr(adapter, "layer", "general") or "general")
         risk = str(getattr(getattr(adapter, "default_risk", None), "value", "LOW"))
         is_heavy = bool(getattr(adapter, "is_heavy", False)) or category == "secondary_harness"
-        desc = (
-            TOOL_CAPABILITY_DESCRIPTIONS.get(low)
-            or str(getattr(adapter, "description", "") or "").strip()
-            or f"Host security tool for layer '{layer}'."
-        )
+        cap = contract_for_tool(canonical, auto_discovered=category == "auto_discovered")
         contract = ""
         probe = getattr(adapter, "arg_contract", None)
         if callable(probe):
@@ -311,22 +395,62 @@ def build_live_tool_catalog(
                 contract = str(probe() or "")
             except Exception:
                 contract = ""
-        entries.append(
-            ToolCatalogEntry(
-                name=name,
-                category=category,
-                layer=layer,
-                ready=ready,
-                risk=risk,
-                is_heavy=is_heavy,
-                best_for=desc,
-                arg_contract=contract,
-            )
+        entry = ToolCatalogEntry(
+            name=canonical,
+            category=category,
+            layer=layer,
+            ready=ready,
+            risk=risk,
+            is_heavy=is_heavy,
+            best_for=_describe(canonical, adapter, cap, layer),
+            arg_contract=contract,
+            aliases=[str(a).lower() for a in (getattr(adapter, "aliases", ()) or ()) if str(a).lower() != canonical],
+            proves=list(cap.proves),
+            evidences=list(cap.evidences),
+            needs=list(cap.needs),
+            useless_when=list(cap.useless_when),
+            cost=cap.cost,
+            use_for=cap.use_for,
+            notes=list(cap.notes),
+            proof_ceiling=cap.proof_ceiling(),
+            relevance=cap.relevance(),
         )
-    # Sort: builtin probes first, then ready host tools, then ready secondary harnesses, then auto-discovered
+        alias_of[identity] = entry.aliases
+        by_identity[identity] = entry
+        entries.append(entry)
+
+    # Sort: builtin probes first, then ready host tools, then ready secondary harnesses, then
+    # auto-discovered; inside a group by proof power (what it can certify) and then by name.
     cat_order = {"builtin_probe": 0, "host_tool": 1, "secondary_harness": 2, "auto_discovered": 3}
-    entries.sort(key=lambda e: (not e.ready, cat_order.get(e.category, 9), e.name))
+    entries.sort(key=lambda e: (not e.ready, cat_order.get(e.category, 9), -e.relevance, e.name))
     return entries
+
+
+def _entry_lines(e: ToolCatalogEntry, *, verbose: bool) -> list[str]:
+    """Prompt lines for one capability. `accepts:` stays the first sub-line (tests depend on it)."""
+    flags = f"layer={e.layer}, risk={e.risk}, proves={e.proof_ceiling}"
+    if e.is_heavy:
+        flags += ", heavy"
+    lines = [f"- `{e.name}` [{flags}]: {e.best_for}"]
+    if e.arg_contract:
+        lines.append(f"  accepts: {e.arg_contract}")
+    if e.aliases:
+        lines.append(f"  aliases (same tool): {', '.join(e.aliases)}")
+    lines.append("  proves: " + (", ".join(e.proves) if e.proves else "nothing directly (evidence-only tool)"))
+    if verbose and e.evidences:
+        lines.append("  records as evidence: " + ", ".join(e.evidences))
+    if e.needs:
+        lines.append("  needs first: " + ", ".join(e.needs))
+    if e.useless_when:
+        lines.append("  USELESS WHEN: " + "; ".join(e.useless_when))
+    if e.cost and (verbose or e.relevance >= 2):
+        lines.append("  cost: " + e.cost)
+    if verbose and e.use_for:
+        lines.append("  use for: " + e.use_for)
+    if verbose:
+        for note in e.notes:
+            lines.append("  note: " + note)
+    return lines
 
 
 def format_tool_catalog_for_prompt(
@@ -335,9 +459,20 @@ def format_tool_catalog_for_prompt(
     target_kind: str = "url",
     check_availability: bool = True,
     max_tools: int = 45,
+    runtime_facts: dict[str, Any] | None = None,
+    verbose_contracts: bool = False,
+    include_decision_rules: bool = True,
 ) -> str:
-    """Render a concise, LLM-friendly catalog of READY tools, scripts, and secondary harnesses."""
-    entries = [e for e in build_live_tool_catalog(adapters, check_availability=check_availability) if e.ready]
+    """Render a concise, LLM-friendly catalog of READY tools, scripts, and secondary harnesses.
+
+    Rendering rules that exist because of observed planner mistakes:
+    * capabilities are deduplicated by adapter identity (aliases listed once, honest ready count);
+    * nothing that can certify a Tier-A finding is ever truncated away, and groups are ranked by
+      proof power instead of alphabetically (an alphabetical cap hid race_engine and oast_daemon);
+    * every row states what it can prove, what it needs first, and when it is useless.
+    """
+    all_entries = build_live_tool_catalog(adapters, check_availability=check_availability)
+    entries = [e for e in all_entries if e.ready]
     if not entries:
         return "No ready tools discovered."
 
@@ -345,28 +480,60 @@ def format_tool_catalog_for_prompt(
     harnesses = [e for e in entries if e.category == "secondary_harness"]
     host_tools = [e for e in entries if e.category == "host_tool"]
     auto_tools = [e for e in entries if e.category == "auto_discovered"]
+    alias_count = sum(len(e.aliases) for e in entries)
 
     lines: list[str] = [
-        f"## Live Accessible Tools & Secondary Harnesses on This Host ({len(entries)} READY for target_kind={target_kind})",
-        "Choose whichever READY tool or secondary harness best advances the bounty reward goal:",
+        f"## Live Capabilities & Secondary Harnesses on This Host "
+        f"({len(entries)} distinct READY tools for target_kind={target_kind}; {alias_count} aliases folded in)",
+        "Each row states what the tool CAN PROVE (proof tier), what it NEEDS first, and when it is "
+        "USELESS — pick by proof power and satisfied needs, not by tool familiarity.",
     ]
+    if include_decision_rules:
+        lines.append(decision_rules_text())
+
+    budget = max(0, int(max_tools))
+    used_codes: set[str] = set()
+
+    def emit(group: list[ToolCatalogEntry], *, cap_exempt: bool, verbose: bool) -> list[str]:
+        nonlocal budget
+        out: list[str] = []
+        omitted: list[str] = []
+        for e in group:
+            if not (cap_exempt or e.relevance >= 3) and budget <= 0:
+                omitted.append(e.name)
+                continue
+            budget -= 1
+            used_codes.update(e.needs)
+            out.extend(_entry_lines(e, verbose=verbose or verbose_contracts))
+        if omitted:
+            out.append(f"  (not detailed, still available: {', '.join(omitted)})")
+        return out
+
     if builtins:
-        lines.append("### Built-In Probes (fast, always ready)")
-        for e in builtins[:10]:
-            lines.append(f"- `{e.name}` [layer={e.layer}, risk={e.risk}]: {e.best_for}")
-            if e.arg_contract:
-                lines.append(f"  accepts: {e.arg_contract}")
+        lines.append("### Built-In Probes (fast, always ready, no external binary)")
+        lines.extend(emit(builtins, cap_exempt=True, verbose=True))
     if host_tools:
-        lines.append("### Installed Security Tools")
-        for e in host_tools[:20]:
-            lines.append(f"- `{e.name}` [layer={e.layer}, risk={e.risk}]: {e.best_for}")
+        lines.append("### Installed Security Tools (ranked by what they can certify)")
+        lines.extend(emit(host_tools, cap_exempt=False, verbose=False))
     if harnesses:
-        lines.append("### Secondary Autonomous Harnesses (deploy on promising leads)")
-        for e in harnesses[:10]:
-            lines.append(f"- `{e.name}` [layer={e.layer}, heavy={e.is_heavy}]: {e.best_for}")
-    remaining = max(0, max_tools - len(builtins[:10]) - len(host_tools[:20]) - len(harnesses[:10]))
-    if auto_tools and remaining > 0:
-        names = ", ".join(f"`{e.name}`" for e in auto_tools[:remaining])
+        lines.append("### Secondary Autonomous Harnesses (deploy on a concrete lead, never on a blank target)")
+        lines.extend(emit(harnesses, cap_exempt=True, verbose=True))
+    if auto_tools and budget > 0:
+        shown = auto_tools[:budget]
         lines.append(f"### Additional Auto-Discovered Host Binaries ({len(auto_tools)} ready)")
-        lines.append(names)
+        lines.append(", ".join(f"`{e.name}`" for e in shown))
+        if len(auto_tools) > len(shown):
+            lines.append(f"(undetailed: {', '.join(e.name for e in auto_tools[len(shown):])})")
+        lines.append(
+            "  Auto-discovered binaries can only certify what their output maps to (typically "
+            "cve_kev_match@TIER_B); if the runner does not know the binary it reports TOOL_UNAVAILABLE."
+        )
+
+    if used_codes:
+        lines.append("### What `needs first` codes mean")
+        lines.append(precondition_glossary_text(only=used_codes))
+
+    facts_block = render_runtime_facts(runtime_facts or {})
+    if facts_block:
+        lines.append(facts_block)
     return "\n".join(lines)
