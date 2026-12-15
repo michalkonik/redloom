@@ -9,6 +9,7 @@ which is exactly what these tests make impossible to introduce silently.
 from __future__ import annotations
 
 import ast
+import importlib
 import inspect
 import re
 
@@ -157,3 +158,78 @@ def test_runtime_facts_and_rules_reach_the_planner_prompt() -> None:
     assert "Mission facts relevant to tool preconditions" in rendered
     glossary = cc.precondition_glossary_text(only=["write_consent"])
     assert "write_consent" in glossary and "oast_listener_live" not in glossary
+
+
+# Types the VERIFIER renames on the way to a finding: no tool source contains them because the
+# promotion itself is the proof (the OOB tool emits oob_callback_unverified and only a recomputable
+# canary match turns it into the certified type).
+_VERIFIER_NORMALIZED_TYPES: dict[str, set[str]] = {"oast_daemon": {"oob_callback_confirmed"}}
+
+
+def test_claimed_proof_types_are_emitted_by_the_module_that_runs_the_tool() -> None:
+    """`proves` is what the catalog ranks tools by, so each claimed verifier type must be a string the
+    adapter, or the tool module that adapter launches, can actually put into a candidate.  A claim with
+    no emitting code behind it is an over-claim: the tool can only ever return evidence, yet the row
+    still outranks the tools that really can certify (the http_probe / dns_email_audit / httpx bugs)."""
+    registry = AdapterRegistry(auto_discover=False)
+    sources: dict[str, str] = {}
+    for name, adapter in registry._adapters.items():
+        canon = cc.canonical_tool_name(name)
+        try:
+            src = inspect.getsource(type(adapter))
+        except (TypeError, OSError):  # pragma: no cover - dynamically built adapter classes
+            continue
+        module = getattr(adapter, "module", None)
+        if module:
+            try:
+                src += inspect.getsource(importlib.import_module(str(module)))
+            except Exception:
+                pass  # auto-discovered host binaries have no module behind them
+        sources[canon] = sources.get(canon, "") + src
+
+    offenders: list[str] = []
+    for tool, source in sorted(sources.items()):
+        for claimed in cc.contract_for_tool(tool).proves:
+            verifier_type = claimed.split("@")[0]
+            if verifier_type in source:
+                continue
+            if verifier_type in _VERIFIER_NORMALIZED_TYPES.get(tool, set()):
+                continue
+            offenders.append(f"{tool} promises {claimed} but nothing it runs emits that string")
+    assert not offenders, offenders
+
+
+# Arguments the tools genuinely ignore, or do not accept at all.  The planner may still seed them (the
+# mechanism stays in the code), but then the row's variation_hint -- which is what the model actually
+# reads -- has to say the argument is inert, and the tool's contract prose has to name the flag.
+_INERT_ARGS: dict[str, tuple[str, ...]] = {
+    "http_probe": ("auth_diff", "idor_check", "sqli_check", "api_enum", "headers"),
+    "db_client": ("--check-banner",),
+    "netexec": ("--signing",),
+    "wifite2": ("--passive-audit",),
+    "dns_email_audit": ("--check",),
+    "local_browser_audit": ("--check",),
+}
+_HONESTY_MARKERS = (
+    "no ", "not a", "is not", "accepted but", "usage error", "expect exit 2", "inert",
+    "instead", "plain get", "flag gap", "wrapper gap",
+)
+
+
+def test_planner_tier_rows_do_not_promise_inert_arguments() -> None:
+    """A tier row that passes a flag the tool ignores still costs an iteration, so the hint the model
+    reads must not describe an attack angle that the code does not implement."""
+    checked = 0
+    for layer, entries in TECHNIQUE_TIERS.items():
+        for tool, args, _risk, hint in entries:
+            inert = [flag for flag in _INERT_ARGS.get(cc.canonical_tool_name(tool), ()) if flag in args]
+            if not inert:
+                continue
+            checked += 1
+            lowered = hint.lower()
+            assert any(marker in lowered for marker in _HONESTY_MARKERS), (layer, tool, args, hint)
+            contract = cc.contract_for_tool(tool)
+            prose = " | ".join([*contract.useless_when, *contract.notes])
+            for flag in inert:
+                assert flag in prose, (tool, flag, "flag not named in the contract prose")
+    assert checked >= 15, checked

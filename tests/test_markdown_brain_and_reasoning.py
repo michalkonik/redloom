@@ -114,8 +114,17 @@ def test_catalog_states_preconditions_proof_ceiling_and_dead_ends():
     rows = [ln for ln in rendered.splitlines() if ln.startswith("- `")]
     names = [ln.split("`")[1] for ln in rows]
     # Ranked by what a tool can certify, so truncating at max_tools drops the least certifiable
-    # rows (binary noise, evidence-only feeders) instead of the ones that win bounties.
-    assert {"auth_fuzz", "autorize_engine", "oast_daemon", "race_engine", "sqlmap"} <= set(names[:10])
+    # rows (binary noise, evidence-only feeders) instead of the ones that win bounties. The rank is
+    # derived from the contracts, so these checks follow the ceilings instead of a hand-kept list.
+    tier_a = {ln.split("`")[1] for ln in rows if "proves=TIER_A" in ln}
+    assert {"auth_fuzz", "autorize_engine", "oast_daemon", "race_engine", "sqlmap", "surface_intel"} <= tier_a
+    assert "proves=TIER_A" in rows[0]  # the strongest certifier is the first row the model reads
+    per_section: dict[str, list[int]] = {}
+    for entry in build_live_tool_catalog(adapters, check_availability=False):
+        per_section.setdefault(entry.category, []).append(entry.relevance)
+    assert all(
+        a >= b for ranks in per_section.values() for a, b in zip(ranks, ranks[1:])
+    ), "relevance must never rise as a section goes on"
     assert names.index("nmap") > names.index("race_engine")  # Tier-B trails Tier-A
     assert "proves=NONE" in rows[-1]                          # the tail is the weakest row
 

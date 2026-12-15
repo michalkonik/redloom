@@ -60,7 +60,7 @@ SECONDARY_HARNESSES: frozenset[str] = frozenset(
 )
 
 TOOL_CAPABILITY_DESCRIPTIONS: dict[str, str] = {
-    "http_probe": "Built-in zero-dep HTTP/HTTPS probe. Valid --mode values: recon, auth-diff, idor, sqli.",
+    "http_probe": "Built-in zero-dep HTTP/HTTPS probe and capture feeder: recon adds robots.txt + same-host JS-chunk mining; every other --mode value is accepted but sends one plain GET. Evidence only -- it emits no candidates, so certification belongs to auth_fuzz, autorize_engine, sqlmap, race_engine or surface_intel --mode baas_mining.",
     "surface_intel": "Built-in Tier-1 probe. Valid --mode values: ct_logs, origin_exposure, subdomain_sweep, baas_mining.",
     "surface_exposure": "Built-in Tier-1 surface exposure probe. Valid --mode values: ct_logs, origin_exposure, subdomain_sweep, baas_mining.",
     "side_door_probe": "Built-in Tier-1 auxiliary portal discovery (auto --mode side_door: helpdesk, wiki, admin panels, open registration).",
@@ -73,7 +73,7 @@ TOOL_CAPABILITY_DESCRIPTIONS: dict[str, str] = {
     "nuclei": "Template-based CVE, misconfiguration, exposed panel, and stack-specific vulnerability verification (use -jsonl, never -json).",
     "ffuf": "Fast web directory, endpoint, vhost, and parameter discovery fuzzer.",
     "arjun": "Hidden HTTP query, JSON, and body parameter discovery on API/web endpoints.",
-    "jwt_tool": "First-class JWT auditor: decodes tokens (or loads from --session-file), audits alg:none / kid / jku / x5u / weak HMAC secrets, and emits structured findings + modified test tokens.",
+    "jwt_tool": "First-class JWT auditor: decodes tokens (or loads from --session-file), audits alg:none / kid / jku / x5u / weak HMAC secrets, and emits structured findings + modified test tokens (evidence only today: no verifier branch accepts jwt_* types yet).",
     "schemathesis": "Authenticated OpenAPI/Swagger/GraphQL property-based fuzzer with Session Vault auth header/cookie injection (--session-file) and strict --rate-limit RPS caps.",
     "dalfox": "Parameter analysis and reflected/DOM XSS verification.",
     "sqlmap": "Automated SQL injection detection and read-only database verification on discovered parameters.",

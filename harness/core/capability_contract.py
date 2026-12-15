@@ -261,32 +261,41 @@ def _c(**kwargs: Any) -> CapabilityContract:
 CONTRACTS: dict[str, CapabilityContract] = {
     # ---- built-in Tier-1 surface / HTTP probes -----------------------------
     "http_probe": _c(
-        proves=("http_auth_bypass_diff@" + TIER_A, "exposed_port_or_service@" + TIER_B),
-        evidences=("endpoint/status/title inventory", "raw requests into the mission capture"),
+        proves=(),
+        evidences=(
+            "endpoint/status/title inventory",
+            "robots.txt and same-host JS-chunk path mining (recon mode only)",
+            "raw requests into the mission capture for http_replay",
+        ),
         needs=("target_reachable",),
         useless_when=(
+            "you need a finding from it: this probe emits no candidates at all, so every run ends as evidence "
+            "or NO_SIGNAL no matter what the response looked like",
+            "--mode auth_diff / idor_check / sqli_check / api_enum / headers are accepted and ignored: only "
+            "recon adds the robots.txt + JS-chunk passes, so those tiers re-send one plain GET — use auth_fuzz, "
+            "autorize_engine or sqlmap, which can certify",
             "the asset already has a full recon pass recorded (same mode + same target is a DUPLICATE_TRY)",
             "you are hunting a blind server-side sink (no response shows the effect) — use oast_daemon",
-            "the mode needs an endpoint you do not have yet (idor/sqli on an unknown parameter returns NO_SIGNAL)",
         ),
         cost="1-5 requests, ~2-30 s",
-        use_for="first contact, auth-diff on a specific protected path, cheap idor/sqli smoke tests",
-        notes=("mode auth-diff is the only built-in that can certify an unauthenticated leak on its own",),
+        use_for="cheap surface widening whose output (endpoints, params) feeds the tools that can certify",
     ),
     "surface_intel": _c(
-        proves=("exposed_port_or_service@" + TIER_B, "account_posture_exposure@" + TIER_B),
-        evidences=("CT-log hostnames", "origin IP behind CDN", "BaaS/config endpoints"),
+        proves=("http_auth_bypass_diff@" + TIER_A, "exposed_port_or_service@" + TIER_B),
+        evidences=("CT-log hostnames", "origin IP behind CDN", "BaaS/config endpoints and the keys in them"),
         needs=("target_reachable", "egress_allowed"),
         useless_when=(
             "the scope is one host with no sub-domain wildcard (CT logs return the same asset)",
-            "you need demonstrable impact — surface exposure is Tier-B and is frequently out of bounty scope",
+            "you need demonstrable impact while staying on --mode ct_logs / origin_exposure / subdomain_sweep: "
+            "those emit only the Tier-B exposure finding, which is frequently out of bounty scope",
             "a prior sweep of the same root domain already yielded no new names (re-running is a no-op)",
         ),
         cost="10-200 lookups, ~10-60 s",
-        use_for="widening scope and finding the real origin; feed the new names into every other tool",
+        use_for="widening scope and finding the real origin; --mode baas_mining is the Tier-A path here — it "
+                "extracts client keys from the bundle and proves a BaaS REST data plane readable unauthenticated",
     ),
     "side_door_probe": _c(
-        proves=("exposed_port_or_service@" + TIER_B, "account_posture_exposure@" + TIER_B),
+        proves=("exposed_port_or_service@" + TIER_B,),
         evidences=("helpdesk/wiki/admin/support portals", "open registration endpoints"),
         needs=("target_reachable",),
         useless_when=(
@@ -297,7 +306,7 @@ CONTRACTS: dict[str, CapabilityContract] = {
         use_for="the unauthenticated side door (support desk, staging, open signup) that is usually weaker than the main app",
     ),
     "api_exhaustion": _c(
-        proves=("exposed_port_or_service@" + TIER_B,),
+        proves=("account_posture_exposure@" + TIER_B, "exposed_port_or_service@" + TIER_B),
         evidences=("missing/absurd rate limits", "unbounded pagination or export"),
         needs=("target_reachable", "waf_clear"),
         useless_when=(
@@ -305,7 +314,9 @@ CONTRACTS: dict[str, CapabilityContract] = {
             "there is no quota or per-tenant limit to measure (nothing to exhaust)",
             "you cannot show a measurable cost delta (the verifier will not accept an assumed impact)",
         ),
-        cost="50-500 requests, can dominate the budget",
+        cost="one spaced request per step until a limit or budget cap trips; the request count is yours to cap",
+        notes=("default --mode exhaustion is the only mode that emits account_posture_exposure (the measured "
+               "limit-absence finding); the other modes are surface_intel's and emit exposure only",),
     ),
     "deep_profiler": _c(
         proves=("cve_kev_match@" + TIER_B,),
@@ -336,8 +347,9 @@ CONTRACTS: dict[str, CapabilityContract] = {
         cost="20-300 requests, ~30-180 s",
         use_for="the highest-value web layer on bounty programs: BOLA, mass assignment, tier/subscription escalation",
         notes=(
-            "needs --auth-header (or --session-file) for every identity; --escalation-field/--escalation-value "
-            "for logic_abuse; without them the decided intent is dropped and the try is wasted",
+            "accepted flags only: --auth-header (with --user-id when the API keys the object by user id), "
+            "--endpoints, --state-file, and for logic_abuse --escalation-field/--escalation-value plus "
+            "--escalation-value; anything else is stripped by the adapter and the decided intent is lost",
         ),
     ),
     "autorize_engine": _c(
@@ -375,6 +387,8 @@ CONTRACTS: dict[str, CapabilityContract] = {
         ),
         cost="one attempt per call, seconds",
         use_for="the cheapest way to turn a suspected finding into an auditable, quotable request/response pair",
+        notes=("takes --manifest plus the mission context the runner supplies, and nothing else: it replays "
+               "what the mission capture already holds, so it has no URL, method or body arguments of its own",),
     ),
     "poc_sandbox_exec": _c(
         proves=(),
@@ -387,6 +401,8 @@ CONTRACTS: dict[str, CapabilityContract] = {
         ),
         cost="one attempt per call; script-dependent",
         use_for="running a recovered public PoC against the live target without polluting the host",
+        notes=("takes --manifest plus the mission context the runner supplies; the manifest must already name "
+               "the script to execute — it is an executor, not a code generator",),
     ),
     # ---- race / concurrency -------------------------------------------------
     "race_engine": _c(
@@ -445,7 +461,7 @@ CONTRACTS: dict[str, CapabilityContract] = {
         notes=(
             "--mode canary mints (one canary per --hypothesis-id + --payload-type, addressed by --endpoint/--param), "
             "--mode daemon keeps the listener alive, --mode poll correlates, --mode events reads the raw "
-            "interactions, --mode stop terminates; --mission-id is mandatory and --no-listener yields "
+            "interactions, --mode stop terminates; --mission-id is supplied by the runner and --no-listener yields "
             "payload_incomplete=true, i.e. nothing plantable",
             "the tool never certifies: it emits oob_callback_unverified at INFO. DeterministicVerifier certifies "
             "TIER_A (as oob_callback_confirmed, severity raised off INFO) only when the callback label has the "
@@ -458,16 +474,17 @@ CONTRACTS: dict[str, CapabilityContract] = {
     # ---- SPA / JS -----------------------------------------------------------
     "browser_crawler": _c(
         proves=(),
-        evidences=("client routes", "XHR/fetch calls with parameters", "auth flow capture", "JS bundle URLs"),
-        needs=("target_reachable", "ram_headroom"),
+        evidences=("client routes and rendered-page capture", "auth flow pages", "JS bundle URLs"),
+        needs=("target_reachable",),
         useless_when=(
             "the target is a plain REST/JSON API with no client-side app (nothing to render)",
             "the same seed was crawled before and the coverage register shows no new routes",
-            "RAM is below the browser gate or another browser is running (it will be deferred)",
             "you need a finding now: a crawler only widens surface",
         ),
         cost="30-300 s, dozens-100s of requests, heaviest built-in after the sub-harnesses",
         use_for="finding the endpoints the docs hide, then handing them to auth_fuzz/autorize_engine/schemathesis",
+        notes=("the resource guard defers only the named heavy set (strix/shannon/hashcat/emba/john/nuclei_full) "
+               "when RAM is orange — a browser run is not in that set, so plan its memory yourself",),
     ),
     "js_reverse": _c(
         proves=(),
@@ -500,12 +517,15 @@ CONTRACTS: dict[str, CapabilityContract] = {
         evidences=("injection point confirmation traces"),
         needs=("injection_surface_known", "target_reachable", "waf_clear", "session_identity"),
         useless_when=(
-            "the concrete parameter + value is unknown (sqlmap sweeps nothing without --data/--param)",
+            "the concrete parameter + value is unknown (sqlmap needs -p and/or --data; there is no --param flag)",
             "the target 429s on volume — sqlmap is the noisiest tool in the toolbox",
             "the same parameter already returned 'not injectable' twice",
         ),
         cost="50-1000+ requests, 1-10 min per parameter",
         use_for="turning one suspicious parameter into read-back data proof (--technique / --sql-query, read-only)",
+        notes=("the verifier needs the injection point plus a DBMS banner (or an extracted marker) in the evidence: "
+               "an 'injectable but no banner' run produces a candidate that is rejected, so re-run with "
+               "--banner/--technique E before spending another iteration",),
     ),
     # ---- knowledge-based scanners (Tier-B advisory) -------------------------
     "nuclei": _c(
@@ -522,12 +542,12 @@ CONTRACTS: dict[str, CapabilityContract] = {
         use_for="cheap, high-precision known-issue verification once the stack is known (use -jsonl, never -json)",
     ),
     "httpx": _c(
-        proves=("exposed_port_or_service@" + TIER_B,),
+        proves=(),
         evidences=("live host list", "status codes, titles, tech detect, TLS metadata"),
         needs=("target_reachable",),
         useless_when=(
             "the live-host list for this asset set is already recorded (it is a feeder, not a finding tool)",
-            "you need impact — a live host is not a finding",
+            "you need impact or a finding: the adapter records signals and discovered hosts, never a candidate",
         ),
         cost="fast, one request per host",
         use_for="gating everything else: which of the 300 discovered names actually answer",
@@ -556,11 +576,16 @@ CONTRACTS: dict[str, CapabilityContract] = {
         cost="30-180 s per endpoint",
     ),
     "netexec": _c(
-        proves=("exposed_port_or_service@" + TIER_B,),
+        proves=("http_auth_bypass_diff@" + TIER_A, "exposed_port_or_service@" + TIER_B),
         evidences=("SMB/WinRM/LDAP/MSSQL access posture"),
         needs=("lan_scope_authorized", "target_reachable"),
         useless_when=("there is no SMB/WinRM/LDAP surface exposed (internet web app) or the scope is URL-only",),
         cost="10-60 s per host",
+        notes=("a (Pwn3d!)/READ-WRITE-ADMIN hit is certified Tier-A (verified_access=True); the title of that "
+               "candidate is SMB-worded even when the protocol was LDAP or MSSQL, so quote the protocol from the "
+               "command, not from the title",
+               "arguments go verbatim to netexec: `smb --shares` is a real module flag, `smb --signing` is not, so a "
+               "call that passes --signing ends in a usage error and yields nothing",),
     ),
     "db_client": _c(
         proves=("db_direct_access@" + TIER_A,),
@@ -572,6 +597,8 @@ CONTRACTS: dict[str, CapabilityContract] = {
         ),
         cost="1-10 s per probe",
         use_for="proving an exposed DB is actually readable, which is the difference between a note and a finding",
+        notes=("arguments go verbatim to the resolved client binary: there is no --check-banner or --attempt flag "
+               "here, pass real client arguments (host/port/user/query) or the process exits with a usage error",),
     ),
     # ---- static / white-box -------------------------------------------------
     "semgrep": _c(
@@ -580,6 +607,8 @@ CONTRACTS: dict[str, CapabilityContract] = {
         needs=("local_source",),
         useless_when=("there is no authorized local source tree (an empty scan looks identical to a clean one)",),
         cost="10-120 s",
+        notes=("the adapter reads JSON: ask for machine output (--json) or the run parses as zero findings and "
+               "looks like a clean tree",),
     ),
     "gitleaks": _c(
         proves=("secret_or_sast_match@" + TIER_B,),
@@ -591,6 +620,8 @@ CONTRACTS: dict[str, CapabilityContract] = {
         ),
         cost="5-60 s",
         use_for="mined sourcemaps and JS bundles — the highest-yield place to find live credentials",
+        notes=("ask for machine output (--format json, plus --no-banner): the adapter parses JSON only and a "
+               "text run yields zero candidates",),
     ),
     "trivy": _c(
         proves=("cve_kev_match@" + TIER_B,),
@@ -598,15 +629,17 @@ CONTRACTS: dict[str, CapabilityContract] = {
         needs=("local_source",),
         useless_when=("you have a lockfile-free remote target: trivy needs a filesystem or image to scan",),
         cost="20-120 s",
+        notes=("emit JSON (--format json): only advisory rows carrying a CVE-shaped id become candidates, so a "
+               "GHSA-only or ecosystem-only report certifies nothing",),
     ),
     "whitebox_audit": _c(
-        proves=(),
+        proves=("secret_or_sast_match@" + TIER_B,),
         evidences=("deduplicated file:line sink candidates (Vulnhuntr + Semgrep)", "advisory leads"),
         needs=("local_source",),
         useless_when=(
             "no source or recovered source maps exist",
-            "you expect a certified finding: whitebox_callgraph_sink candidates are not certifiable today — "
-            "they are inputs to shannon or http_replay",
+            "the only result you have is a Vulnhuntr callgraph sink: whitebox_callgraph_sink has no verifier "
+            "branch today, so it is input for shannon or http_replay, not a finding",
         ),
         cost="1-5 min on a medium repo",
     ),
@@ -641,31 +674,41 @@ CONTRACTS: dict[str, CapabilityContract] = {
     "hexstrike_ai": _c(
         proves=(),
         evidences=("tool output from the loopback HexStrike bridge"),
-        needs=("ram_headroom", "docker_available"),
+        needs=("binary_present", "target_reachable"),
         useless_when=(
-            "another heavy harness is running (it is RAM-gated and will be refused)",
+            "the bridge does not answer `health` (every invoke then ends as INTEGRATION_UNAVAILABLE)",
             "the work is a single cheap HTTP diff — the bridge adds a service hop for nothing",
+            "you expect a certified finding: bridge output is evidence, there is no verifier branch for it",
         ),
-        cost="minutes; keep the idle auto-shutdown in mind",
+        cost="seconds-minutes per invoked tool; keep the idle auto-shutdown in mind",
         use_for="orchestrating the classic CLI tool family through one loopback MCP bridge",
+        notes=("argv is a subcommand (health|list-tools|invoke|stop), not scanner flags; the adapter is not "
+               "RAM-gated and has no container dependency, so the resource guard will not defer it",),
     ),
     # ---- wireless / social / AI-target -------------------------------------
     "wifite2": _c(
-        proves=("wifi_lease_connectivity@" + TIER_A,),
-        evidences=("capture/lease attempts"),
+        proves=("wifi_lease_connectivity@" + TIER_A, "account_posture_exposure@" + TIER_B),
+        evidences=("capture/lease attempts", "weak wireless configuration posture"),
         needs=("lan_scope_authorized",),
         useless_when=("the target is a remote web/API asset — there is no radio interface in scope",),
         cost="minutes and intrusive",
+        notes=("arguments go verbatim to wifite; the seeded --passive-audit is not a wifite flag, so unless real wifite "
+               "arguments (interface/channel selection) are supplied the run exits with a usage error and proves nothing",),
     ),
     "dns_email_audit": _c(
-        proves=("exposed_port_or_service@" + TIER_B, "account_posture_exposure@" + TIER_B),
+        proves=(),
         evidences=("MX/SPF/DMARC posture", "employee identifiers for social/AToT hunts"),
         needs=("egress_allowed",),
         useless_when=(
+            "today: every invocation exits with a usage error, because the launcher has no implementation module "
+            "behind it yet — the posture gaps it would report are coded in the adapter but unreachable",
             "the program does not pay for posture/email-config findings",
             "no user identifiers are needed (no account-takeover or reset-flow hunt)",
         ),
         cost="seconds-minutes, no target load",
+        notes=("this also covers the local_browser_audit / theharvester / sherlock / breach_check aliases, and it "
+               "accepts a --check value of any name without reading it — the argv goes to a launcher with no module "
+               "behind it",),
     ),
 }
 
@@ -857,19 +900,23 @@ def decision_rules_text() -> str:
         f"3. These types are emitted by tools but the deterministic verifier **cannot certify them yet**: "
         f"{dead}. Tools whose `proves` line is empty produce evidence only: they earn nothing by themselves, "
         "so use them to feed a Tier-A tool, never as the last step of a hypothesis.\n"
-        "4. `needs first` lists what must already be true. A tool whose need is unmet returns a deterministic "
-        "error (AUTHZ_DENIED, AUTH_WALL, INTEGRATION_UNAVAILABLE, TOOL_UNAVAILABLE, CONNECTION_ERROR, "
-        "RATE_LIMITED, DEFERRED_RAM) or NO_SIGNAL with 0 requests. Re-issuing identical args is a wasted "
-        "iteration: satisfy the precondition, change the arguments, or switch layer.\n"
+        "4. `needs first` lists what must already be true. The runner skips a call before spawning only for "
+        "needs it has *measured* false in `Measured runtime facts` (today: the OOB listener facts) — that returns "
+        "PRECONDITION_UNMET and costs no iteration. Every other unmet need surfaces only after the run, as a "
+        "deterministic error kind (AUTHZ_DENIED, AUTH_WALL, INTEGRATION_UNAVAILABLE, TOOL_UNAVAILABLE, "
+        "CONNECTION_ERROR, RATE_LIMITED, DEFERRED_RAM) or NO_SIGNAL with 0 requests: a fact absent from the "
+        "measured list is UNKNOWN, not false, so satisfy the precondition or change the arguments rather than "
+        "re-issuing identical args.\n"
         "5. `USELESS WHEN` is the anti-condition: if one of those observations is already in your context, "
         "do not spend the iteration — pick a different tool or move to the next hypothesis.\n"
         "6. Prefer the cheapest tool that can still certify: built-in probe -> host scanner -> secondary "
-        "harness. Secondary harnesses (strixctl/shannon/hexstrike_ai) cost 10-45 min and must be handed a "
-        "concrete lead from an earlier step; deploying them on an unexplored target is the single most "
-        "common budget loss.\n"
-        "7. Evidence-only tools (browser_crawler, js_reverse, http_replay, poc_sandbox_exec, httpx, "
-        "whitebox_audit, schemathesis, jwt_tool) are how a hypothesis becomes *provable* — re-run them only "
-        "when new surface (new routes, params, tokens, bundles) appeared since the last run.\n"
+        "harness. strixctl and shannon cost 10-45 min each and must be handed a concrete lead from an earlier "
+        "step; deploying them on an unexplored target is the single most common budget loss (hexstrike_ai is a "
+        "cheaper per-call bridge, but still buys nothing without a lead).\n"
+        "7. Evidence-only tools (http_probe, browser_crawler, js_reverse, http_replay, poc_sandbox_exec, httpx, "
+        "schemathesis, jwt_tool) are how a hypothesis becomes *provable* — re-run them only when new surface "
+        "(new routes, params, tokens, bundles) appeared since the last run, and never as the last step of a "
+        "hypothesis.\n"
     )
 
 
