@@ -10,8 +10,10 @@ the ones that decide whether a blind injection ever becomes a finding at all:
   scanner on the internet, so foreign labels must be counted as noise, never as proof),
 * correlation is byte-offset based, so a callback that landed before the poll is still seen once,
   and a callback already consumed is never re-reported,
-* the emitted candidate satisfies ``DeterministicVerifier``, i.e. it can actually reach TIER_A
-  instead of silently vanishing (a verifier_type with no branch yields no finding at all).
+* the emitted candidate carries a ``verifier_type`` that ``DeterministicVerifier`` actually
+  dispatches on, so it is never silently swallowed by an unknown branch. Since PR #61 the OOB
+  branch returns None by design ("callbacks lack independently verified same-mission provenance"),
+  so the tool reports the correlation at INFO/``oob_callback_unverified`` instead of self-certifying.
 """
 
 from __future__ import annotations
@@ -393,7 +395,9 @@ def test_poll_correlates_fixture_and_ignores_everything_else(
     assert finding["protocol"] == "http"
     assert finding["payload_type"] == "blind_ssrf"
     assert finding["cve_cwe"] == "CWE-918"
-    assert finding["severity"] == "HIGH"
+    # PR #61 semantics: the tool records the correlation, it does not certify it. Certification is
+    # DeterministicVerifier's job (see test_tool_records_callback_without_certifying_it).
+    assert finding["severity"] == "INFO"
     assert label in finding["title"] or "/api/v1/quote" in finding["title"]
     assert finding["evidence"]["canary"] == mint["canary"]
     assert finding["evidence"]["raw_interaction"]["remote"] == "203.0.113.7"
