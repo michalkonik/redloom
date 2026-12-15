@@ -180,7 +180,13 @@ def test_http_probe_filters_robots_wildcards_and_supports_stealth(monkeypatch: p
 
 
 @pytest.mark.asyncio
-async def test_runner_skips_noop_stealth_retry_and_redacts_password_in_artifact(tmp_path: Path) -> None:
+@pytest.mark.parametrize("auth_args", [
+    ["--auth-header", "Authorization: JWT fake-jwt-secret"],
+    ["--auth-header=X-Fixture: fake-jwt-secret"],
+])
+async def test_runner_skips_noop_stealth_retry_and_redacts_artifact(
+    tmp_path: Path, auth_args: list[str]
+) -> None:
     mission_dir = tmp_path / "m-test"
     store = MissionStore(mission_dir)
     store.create_mission(
@@ -217,7 +223,7 @@ async def test_runner_skips_noop_stealth_retry_and_redacts_password_in_artifact(
         component="auth",
         tool="curl",
         target="https://example.test",
-        args=["-s", "-i", "--password", "SuperSecret123!", "https://example.test/login"],
+        args=["-s", "-i", "--password", "SuperSecret123!", *auth_args, "https://example.test/login"],
         risk_level=RiskLevel.LOW,
     )
     res, _h, _sp = await runner.execute("m-test", 1, action)
@@ -226,11 +232,18 @@ async def test_runner_skips_noop_stealth_retry_and_redacts_password_in_artifact(
     assert len(calls) == 1
     art_text = Path(res.artifact_path).read_text(encoding="utf-8")
     assert "SuperSecret123!" not in art_text
+    assert any("fake-jwt-secret" in arg for arg in calls[0])
+    assert "fake-jwt-secret" not in art_text
     assert REDACTED in art_text
+    assert "fake-jwt-secret" not in (mission_dir / "audit.jsonl").read_text()
+    assert runner.scope_guard.audit.verify_chain()
 
 
 def test_redaction_strips_passwords_from_args_tries_and_lessons(tmp_path: Path) -> None:
-    raw_args = ["--mode", "bootstrap", "--username", "user@example.com", "--password", "sjkfhwiueyui*&F^Av9807"]
+    raw_args = [
+        "--mode", "bootstrap", "--username", "user@example.com", "--password", "sjkfhwiueyui*&F^Av9807",
+        "--auth-header", "X-Fixture: fake-jwt-secret",
+    ]
     safe = redact_cli_args(raw_args)
     assert "sjkfhwiueyui*&F^Av9807" not in " ".join(safe)
     assert REDACTED in safe
@@ -268,6 +281,9 @@ def test_redaction_strips_passwords_from_args_tries_and_lessons(tmp_path: Path) 
     )
     jsonl = (tmp_path / "m-red" / "tries.jsonl").read_text(encoding="utf-8")
     assert "sjkfhwiueyui*&F^Av9807" not in jsonl
+    assert "fake-jwt-secret" not in jsonl
+    assert "fake-jwt-secret" not in store.list_tries("m-red")[0]["args_json"]
+    assert "fake-jwt-secret" not in redact_secrets_in_text("--auth-header=JWT fake-jwt-secret")
     assert REDACTED in jsonl
 
     res = StructuredToolResult(

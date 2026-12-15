@@ -48,6 +48,7 @@ import json
 import os
 import re
 import secrets
+import select
 import signal
 import sqlite3
 import subprocess
@@ -152,48 +153,72 @@ def _server_urls() -> list[str]:
     return servers
 
 
-def _client_cmdline(pid: int) -> str:
+def _process_identity(pid: int) -> dict[str, str] | None:
+    if pid <= 0:
+        return None
+    proc_dir = Path("/proc") / str(pid)
     try:
-        raw = Path(f"/proc/{int(pid)}/cmdline").read_bytes()
-    except (OSError, ValueError):
-        return ""
-    return raw.replace(b"\0", b" ").decode("utf-8", "replace").strip()
+        boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        # The command name in stat is parenthesized and can contain whitespace and parentheses.
+        fields = (proc_dir / "stat").read_text(errors="replace").rsplit(")", 1)[1].split()
+        executable = os.readlink(proc_dir / "exe")
+        return {
+            "pid": str(pid),
+            "boot_id": boot_id,
+            "start_time": fields[19],
+            "executable": executable,
+        }
+    except (OSError, IndexError):
+        return None
 
 
-def _looks_like_client(pid: int) -> bool:
-    return "interactsh-client" in _client_cmdline(pid)
+def _owns_client(session: dict[str, Any]) -> bool:
+    expected = session.get("process_identity")
+    return bool(expected) and _process_identity(int(session.get("pid") or 0)) == expected
 
 
-def _terminate_client(pid: int) -> bool:
-    """SIGTERM the recorded interactsh client, and nothing else.
-
-    The pid comes from a session file that outlives the process it describes, so after a harness
-    restart the number may already belong to an unrelated process. Killing the process group of such
-    a recycled pid would take down an innocent workload (possibly another mission's tool, or even
-    the harness), so the signal is only sent when /proc confirms the pid really is our client.
-    A survivor is left running and the caller marks its session stopped, but the return value says
-    which of the two happened: the caller must not claim a closed listener that is still holding the
-    platform's payload.
-    """
-    if not _pid_alive(pid) or not _looks_like_client(pid):
-        return False
+def _terminate_client(session: dict[str, Any]) -> str:
+    """Signal only the exact child recorded by this session."""
+    pid = int(session.get("pid") or 0)
+    if pid <= 0:
+        return "stopped"
     try:
-        os.killpg(os.getpgid(pid), signal.SIGTERM)
-    except OSError:
-        try:
-            os.kill(pid, signal.SIGTERM)
-        except OSError:
-            return False
-    # A signal is a request, not an outcome — a client wedged in a socket read can survive SIGTERM,
-    # and a session reported "stopped" over a living listener is a silent leak of a payload slot.
-    # Confirm the exit inside a short window.  An empty cmdline counts as gone: a child we spawned
-    # ourselves is a zombie until this process exits, and it is already dead at that point.
-    deadline = time.monotonic() + 2.0
-    while time.monotonic() < deadline:
-        if not _pid_alive(pid) or not _client_cmdline(pid):
-            return True
-        time.sleep(0.05)
-    return False
+        handle = os.pidfd_open(pid)
+    except ProcessLookupError:
+        return "stopped"
+    except (AttributeError, OSError):
+        return "unverified"
+    try:
+        poller = select.poll()
+        poller.register(handle, select.POLLIN)
+        if poller.poll(0):
+            return "stopped"
+        if not _owns_client(session):
+            return "unverified"
+        signal.pidfd_send_signal(handle, signal.SIGTERM)
+        return "terminated" if poller.poll(2000) else "stop_pending"
+    except ProcessLookupError:
+        return "stopped"
+    except (AttributeError, OSError):
+        return "stop_pending"
+    finally:
+        os.close(handle)
+
+
+def _close_session(
+    store: MissionStore, mission_id: str, artifacts: Path, server: str, session: dict[str, Any]
+) -> str:
+    outcome = _terminate_client(session)
+    status = "stopped" if outcome == "terminated" else outcome
+    session["status"] = status
+    _save_session(artifacts, server, session)
+    # SQLite uses its existing active state for any listener whose exit is unconfirmed.
+    store.upsert_oast_session(
+        mission_id, server=server, domain=str(session.get("domain") or ""),
+        tag=str(session.get("tag") or ""), status="stopped" if status == "stopped" else "active",
+        client_pid=int(session.get("pid") or 0),
+    )
+    return outcome
 
 
 def _client_binary(tools_root: str | None) -> str:
@@ -496,18 +521,6 @@ def _save_session(artifacts: Path, server: str, payload: dict[str, Any]) -> None
     _session_file(artifacts, server).write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
-def _pid_alive(pid: int) -> bool:
-    if pid <= 0:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
 def _iter_new_records(jsonl: Path, offset: int) -> tuple[list[dict[str, Any]], int]:
     """Read only the bytes appended since ``offset``; a torn trailing line stays unread."""
     if not jsonl.exists():
@@ -615,16 +628,16 @@ def _findings_for(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         out.append(
             {
                 "candidate_id": f"oob-{row.get('protocol', 'oob')}-{row.get('id', row.get('matched_label', ''))}",
-                "verifier_type": "oob_callback_confirmed",
+                "verifier_type": "oob_callback_unverified",
                 "cve_cwe": shape.get("cwe", "CWE-NONE"),
                 "cwe": shape.get("cwe", "CWE-NONE"),
                 "payload_type": payload_type,
                 "protocol": row.get("protocol"),
-                "severity": "HIGH",
-                "confidence": "high",
+                "severity": "INFO",
+                "confidence": "low",
                 "title": (
-                    f"Out-of-band callback proves {payload_type or 'blind'} execution on "
-                    f"{row.get('endpoint') or row.get('param') or 'an injected parameter'}"
+                    f"Unverified out-of-band callback associated with "
+                    f"{row.get('endpoint') or row.get('param') or 'a canary'}"
                 ),
                 "evidence": {
                     "canary": row.get("canary"),
@@ -688,7 +701,7 @@ def mode_canary(args: argparse.Namespace) -> None:
     # "Live" is a claim about a process, not about a string: a domain read from a stale session file
     # means nothing unless the client behind it is still running, and the planner keeps issuing blind
     # tests for a dead listener otherwise.
-    listener_live = bool(domain) and _pid_alive(int(session.get("pid") or 0))
+    listener_live = bool(domain) and _owns_client(session)
     if domain and not listener_live:
         listener_error = listener_error or (
             f"listener for {domain} is not running any more (pid {int(session.get('pid') or 0)} is gone)")
@@ -717,22 +730,17 @@ def mode_stop(args: argparse.Namespace) -> None:
     store = MissionStore(_mission_dir(args.mission_dir))
     artifacts = _artifacts_dir(store.mission_dir)
     servers = [args.server] if args.server else _server_urls()
-    stopped = 0
-    closed = 0
+    outcomes: list[str] = []
     for server in servers:
         session = _load_session(artifacts, server)
-        if not session:
-            continue
-        if _terminate_client(int(session.get("pid") or 0)):
-            stopped += 1
-        closed += 1
-        session["status"] = "stopped"
-        _save_session(artifacts, server, session)
-        store.upsert_oast_session(args.mission_id, server=server, domain=str(session.get("domain") or ""),
-                                  tag=str(session.get("tag") or ""), status="stopped")
+        if session and session.get("status") != "stopped":
+            outcomes.append(_close_session(store, args.mission_id, artifacts, server, session))
+    terminated = outcomes.count("terminated")
     _emit({"tool": "oast_daemon", "mode": "stop", "candidate_findings": [],
-           "signals": {"sessions_stopped": closed, "clients_terminated": stopped,
-                       "clients_survived": closed - stopped,
+           "signals": {"sessions_stopped": outcomes.count("stopped") + terminated,
+                       "clients_terminated": terminated,
+                       "clients_survived": outcomes.count("stop_pending"),
+                       "clients_unverified": outcomes.count("unverified"),
                        "events_recorded": store.count_oob_events(args.mission_id)}})
 
 
@@ -758,29 +766,34 @@ def _open_session(args: argparse.Namespace, binary: str, artifacts: Path) -> tup
     errors: list[str] = []
     for server in _server_urls():
         session = _load_session(artifacts, server)
-        pid = int(session.get("pid") or 0)
         # Reuse only a session that is *ours and provably alive*: an empty domain means the client
         # never registered, a `stopped` status means a leg already closed it, and a recycled pid can
         # belong to any process at all.  Attaching to such a session yields a listener that receives
         # nothing while every leg reports it as live.
         if (session.get("domain") and str(session.get("status") or "") == "active"
-                and _pid_alive(pid) and _looks_like_client(pid)):
+                and _owns_client(session)):
             return server, session
         jsonl = artifacts / f"interactions-{re.sub(r'[^a-z0-9]', '', server.lower())[:40] or 'srv'}.jsonl"
         log = artifacts / f"client-{re.sub(r'[^a-z0-9]', '', server.lower())[:40] or 'srv'}.log"
         payloads = _payload_file(artifacts, server)
-        if _looks_like_client(pid):
-            _terminate_client(pid)
+        outcome = _terminate_client(session)
+        if outcome in ("unverified", "stop_pending"):
+            errors.append(f"{server}: previous client {outcome}")
+            continue
         jsonl.touch(exist_ok=True)
         try:
             proc = _spawn_client(binary, server, jsonl, log, payloads=payloads)
         except OSError as exc:
             errors.append(f"{server}: spawn failed ({exc})")
             continue
+        identity = _process_identity(proc.pid)
+        if proc.poll() is not None:
+            identity = None
         domain = _learn_domain(jsonl, payloads, log, wait_s=args.handshake_s)
         payload = {
             "server": server,
             "pid": proc.pid,
+            "process_identity": identity,
             "jsonl": str(jsonl),
             "domain": domain,
             "tag": mission_tag(args.mission_id),
@@ -865,14 +878,10 @@ def mode_daemon(args: argparse.Namespace) -> None:
                     raw=record,
                 )
                 if row_id is not None:
-                    # `protocol` must travel with the row: _findings_for() copies it into the
-                    # candidate, and the deterministic verifier rejects an OOB proof whose
-                    # interaction protocol is unknown.
                     row = {"id": row_id, "protocol": protocol or "dns", **hit,
                            "raw_json": record, "observed_at": record.get("timestamp") or ""}
                     events.append(row)
-                    # One finding per canary, not one per retry: drop it from the active set and
-                    # persist `consumed` so neither this process nor a later one re-reports it.
+                    # Record each canary once across polls.
                     label = str(hit["matched_label"])
                     active.pop(label, None)
                     consumed.add(label)
@@ -882,17 +891,12 @@ def mode_daemon(args: argparse.Namespace) -> None:
                 break
             time.sleep(args.poll_interval_s)
     finally:
+        stop_outcome = None
         session["offset"] = safe_offset
         _save_session(artifacts, server, session)
         _consume_canaries(store, args.mission_id, newly_consumed)
         if not args.stay and args.stop_when_done:
-            # The client is only ours while /proc agrees; close the session either way so a finished
-            # poll never leaves a stale 'active' row pointing at a dead or recycled pid.
-            _terminate_client(int(session.get("pid") or 0))
-            store.upsert_oast_session(args.mission_id, server=server, domain=str(session.get("domain") or ""),
-                                      tag=mission_tag(args.mission_id), status="stopped")
-            session["status"] = "stopped"
-            _save_session(artifacts, server, session)
+            stop_outcome = _close_session(store, args.mission_id, artifacts, server, session)
     _emit({
         "tool": "oast_daemon",
         "mode": str(getattr(args, "mode", "") or "daemon"),
@@ -905,6 +909,7 @@ def mode_daemon(args: argparse.Namespace) -> None:
             "untagged_interactions_ignored": unmatched,
             "duplicate_interactions_ignored": duplicate,
             "active_canaries": len(active),
+            "stop_outcome": stop_outcome,
         },
         "events": events[:20],
     })

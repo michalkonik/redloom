@@ -121,3 +121,44 @@ async def test_automatic_refusal_fallback_to_uncensored() -> None:
 def test_rejects_cloud_llm_base_url() -> None:
     with pytest.raises(ValueError, match="Zero-cloud policy violation"):
         LLMConfig(base_url="https://api.openai.com/v1")
+
+
+@pytest.mark.asyncio
+async def test_usage_accounts_for_fallback_and_truncation_retry(tmp_path, monkeypatch) -> None:
+    from harness.core.event_log import EventLogger
+
+    replies = iter([
+        ("fallback fixture", "stop", 50, 15),
+        ('{"label":', "length", 80, 40),
+        ('{"label":"fixture"}', "stop", 90, 8),
+    ])
+    budgets = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        budgets.append(json.loads(request.content)["max_tokens"])
+        content, finish, prompt, completion = next(replies)
+        return httpx.Response(200, json={
+            "choices": [{"message": {"content": content}, "finish_reason": finish}],
+            "usage": {"prompt_tokens": prompt, "completion_tokens": completion},
+        })
+
+    events = tmp_path / "events.jsonl"
+    transport = httpx.MockTransport(handler)
+    async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8080/v1") as client:
+        router = LlamaSwapRouter(LLMConfig(), http_client=client, event_logger=EventLogger(events))
+        router.set_role_model("orchestrator", "fixture-primary")
+        monkeypatch.setattr(router, "is_refusal", lambda content: content == "fallback fixture")
+        response = await router.chat(
+            role="orchestrator",
+            messages=[{"role": "user", "content": "Return a label."}],
+            json_schema={"type": "object", "title": "Label"},
+            max_tokens=1024,
+        )
+    assert response.parsed_json == {"label": "fixture"}
+    assert (response.prompt_tokens, response.completion_tokens) == (220, 63)
+    records = [json.loads(line) for line in events.read_text().splitlines()]
+    decision = next(record for record in records if record["event_code"] == "LLM_DECISION")
+    attempts = decision["details"]["attempts"]
+    assert budgets == [1024, 1024, 2048]
+    assert [attempt["max_tokens"] for attempt in attempts] == budgets
+    assert [attempt["stage"] for attempt in attempts] == ["initial", "fallback", "truncation_retry"]

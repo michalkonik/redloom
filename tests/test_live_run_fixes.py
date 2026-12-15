@@ -607,7 +607,11 @@ def test_prompt_catalog_declares_accepted_flags() -> None:
 #  with INTEGRATION_UNAVAILABLE — the BOLA/BFLA/mass-assignment matrix could never run.)
 
 
-def test_replay_wired_probes_receive_mission_context(tmp_path: Path, monkeypatch) -> None:
+@pytest.mark.parametrize("replay", [False, True])
+@pytest.mark.parametrize("program_writes,mission_writes", [(False, False), (True, False), (False, True), (True, True)])
+def test_runner_owns_mission_context_and_write_consent(
+    tmp_path: Path, monkeypatch, replay: bool, program_writes: bool, mission_writes: bool
+) -> None:
     from harness.core import runner as rmod
 
     captured: dict[str, Any] = {}
@@ -619,17 +623,32 @@ def test_replay_wired_probes_receive_mission_context(tmp_path: Path, monkeypatch
 
     monkeypatch.setattr(rmod.asyncio, "create_subprocess_exec", boom)
     runner, _ev = _runner(tmp_path, None)
-    runner.config.http_replay_enabled = True
+    monkeypatch.delenv("REDLOOM_HTTP_REPLAY_ENABLED", raising=False)
+    runner.config.http_replay_enabled = replay
+    runner.config.http_program_writes = program_writes
+    runner.config.http_mission_writes = mission_writes
     action = PlannedAction(
         hypothesis_id=1, component="auth_fuzz", tool="autorize_engine",
-        target="https://www.decathlon.pl", args=["--mode", "run", "--stealth"],
+        target="https://www.decathlon.pl",
+        args=["--mode", "status", "--mission-dir", "/fixture/other", "--mission-id=other", "--allow-write"],
     )
     asyncio.run(runner.execute("m-fix", 1, action))
-    cmd = captured.get("cmd") or []
-    assert "--mission-dir" in cmd and "--mission-id" in cmd, cmd
-    assert "--allow-write" in cmd  # operator authorized intrusive testing; MA/method swaps must not self-skip
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("--mission-dir") + 1] == str(runner.store.mission_dir)
+    assert cmd[cmd.index("--mission-id") + 1] == "m-fix"
+    assert "/fixture/other" not in cmd and "--mission-id=other" not in cmd
+    assert ("--allow-write" in cmd) == (program_writes and mission_writes)
     assert cmd[-1] == "https://www.decathlon.pl"
-    assert captured["env"].get("REDLOOM_HTTP_REPLAY_ENABLED") == "1"
+    assert (captured["env"].get("REDLOOM_HTTP_REPLAY_ENABLED") == "1") == replay
+    oast_args = runner._runner_owned_args(
+        runner.adapters.get("oast_daemon"), ["--tools-root=/fixture/other", "--mode", "events"]
+    )
+    assert all("/fixture/other" not in arg for arg in oast_args)
+    runner.tools_root = tmp_path / "trusted-tools"
+    oast_args = runner._runner_owned_args(
+        runner.adapters.get("oast_daemon"), ["--tools-root", "/fixture/other"]
+    )
+    assert oast_args[oast_args.index("--tools-root") + 1] == str(runner.tools_root)
 
 
 def test_replay_probes_declare_their_needs() -> None:

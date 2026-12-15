@@ -29,8 +29,8 @@ import pytest
 
 from harness.adapters.registry import AdapterRegistry
 from harness.core.memory import MissionStore
-from harness.core.verifiers import OOB_CANARY_LABEL_RE, DeterministicVerifier
-from harness.models import FindingTier, StructuredToolResult
+from harness.core.verifiers import DeterministicVerifier
+from harness.models import StructuredToolResult
 from harness.tools import oast_daemon as od
 
 MISSION = "m-oasttest"
@@ -186,6 +186,7 @@ def _write_session(mission_dir: Path, jsonl: Path, *, pid: int, offset: int | No
     session: dict[str, Any] = {
         "server": SERVER,
         "pid": pid,
+        "process_identity": od._process_identity(pid),
         "jsonl": str(jsonl),
         "domain": PLATFORM_DOMAIN,
         "tag": od.mission_tag(MISSION),
@@ -210,8 +211,6 @@ def test_canary_labels_are_unique_dns_safe_and_payload_bound() -> None:
         assert mint["canary"] not in seen, "canary nonces must never repeat"
         seen.add(mint["canary"])
         assert od.CANARY_SHAPE_RE.match(label), label
-        # The verifier re-checks the same shape independently; both gates must agree.
-        assert OOB_CANARY_LABEL_RE.match(label), label
         assert label.startswith(od.mission_tag(MISSION) + "-h")
         assert mint["cwe"] == od.PAYLOAD_TEMPLATES[payload_type]["cwe"]
         assert mint["inject"] == od.PAYLOAD_TEMPLATES[payload_type]["inject"]
@@ -231,7 +230,6 @@ def test_mission_tag_always_fits_the_canary_label(mission_id: str) -> None:
     assert len(tag) >= 4 and len(tag) <= 24
     label = f"{tag}-h1-blind_ssrf-a1b2c3d4e5"
     assert od.CANARY_SHAPE_RE.match(label), label
-    assert OOB_CANARY_LABEL_RE.match(label), label
 
 
 def test_canary_lookup_key_strips_platform_domain() -> None:
@@ -391,7 +389,7 @@ def test_poll_correlates_fixture_and_ignores_everything_else(
     assert sig["oast_domain"] == PLATFORM_DOMAIN
 
     finding = out["candidate_findings"][0]
-    assert finding["verifier_type"] == "oob_callback_confirmed"
+    assert finding["verifier_type"] == "oob_callback_unverified"
     assert finding["protocol"] == "http"
     assert finding["payload_type"] == "blind_ssrf"
     assert finding["cve_cwe"] == "CWE-918"
@@ -526,40 +524,22 @@ def _good_candidate() -> dict[str, Any]:
     }
 
 
-def test_verifier_promotes_a_complete_oob_proof_to_tier_a() -> None:
-    finding = DeterministicVerifier().verify_candidate(_good_candidate(), _tool_result(),
-                                                      hypothesis_id=7, try_id=99)
-    assert finding is not None
-    assert finding.tier == FindingTier.TIER_A
-    assert finding.verifier_type == "oob_callback_confirmed"
-    assert finding.cve_cwe == "CWE-918"
-    assert "mmoasttest-h7-blind_ssrf-a1b2c3d4e5" in finding.proof_summary
-    assert "203.0.113.7" in finding.proof_summary
-    assert finding.hypothesis_id == 7 and finding.try_id == 99
-
-
-@pytest.mark.parametrize("mutate", [
-    lambda c: c["evidence"].__setitem__("canary", "short-h7-blind_ssrf-a1b2"),
-    lambda c: c["evidence"].__setitem__("canary", "weird.label.example.com"),
-    lambda c: c["evidence"].__setitem__("canary", ""),
-    lambda c: c["evidence"].__setitem__("protocol", "implicit"),
-    lambda c: c.__setitem__("protocol", "smtp/unknown"),
-    lambda c: c.__setitem__("payload_type", "log4j"),
-    lambda c: c["evidence"].pop("raw_interaction"),
-    lambda c: c["evidence"].__setitem__("raw_interaction", {}),
-    lambda c: c.__setitem__("severity", "info"),
-    lambda c: c.pop("payload_type") or c["evidence"].pop("payload_type", None),
+@pytest.mark.parametrize("record", [
+    None,
+    True,
+    {"note": "unrelated capture"},
+    {"protocol": "dns", "qname": "unrelated.example.test"},
+    _good_candidate()["evidence"]["raw_interaction"],
 ])
-def test_verifier_rejects_incomplete_or_foreign_oob_proof(mutate) -> None:
+def test_verifier_keeps_callbacks_without_trusted_provenance_unverified(record) -> None:
     candidate = _good_candidate()
-    mutate(candidate)
+    candidate["evidence"]["raw_interaction"] = record
     assert DeterministicVerifier().verify_candidate(candidate, _tool_result()) is None
 
 
-def test_findings_from_the_tool_pass_the_verifier_without_edits(
+def test_tool_records_callback_without_certifying_it(
     tmp_path: Path, capsys: pytest.CaptureFixture[str], procs: _ProcJar
 ) -> None:
-    """End-to-end contract: what oast_daemon emits is what the verifier accepts."""
     mission_dir = _mission(tmp_path)
     mint = _seed_canary(mission_dir, payload_type="cmdi", nonce="3131313131")
     artifacts = od._artifacts_dir(mission_dir)
@@ -570,37 +550,29 @@ def test_findings_from_the_tool_pass_the_verifier_without_edits(
                  "--tools-root", _fake_tools_root(tmp_path), "--poll-window-s", 5,
                  "--poll-interval-s", 0.2]) == 0
     out = _report(capsys)
-    finding = DeterministicVerifier().verify_candidate(out["candidate_findings"][0], _tool_result(),
-                                                       hypothesis_id=7, try_id=1)
-    assert finding is not None and finding.tier == FindingTier.TIER_A
-    assert finding.cve_cwe == "CWE-78"
+    candidate = out["candidate_findings"][0]
+    assert candidate["severity"] == "INFO"
+    assert candidate["verifier_type"] == "oob_callback_unverified"
+    assert out["signals"]["oob_events"] == 1
+    assert DeterministicVerifier().verify_candidate(candidate, _tool_result()) is None
 
 
 # ------------------------------------------------------------------ client plumbing
 
 def test_terminate_client_never_touches_a_recycled_pid(tmp_path: Path, procs: _ProcJar) -> None:
-    """Session files outlive their client; a recycled pid must not be killed by us.
-
-    Without the /proc identity check a stale pid read back after a harness restart would take down
-    the whole process group of an unrelated workload - possibly another mission's tool.
-    """
-    stranger = procs.idle()
-    assert od._looks_like_client(stranger.pid) is False
-    assert od._terminate_client(stranger.pid) is False
-    assert stranger.poll() is None, "a recycled pid must survive untouched"
-
-    assert od._looks_like_client(0) is False
-    assert od._terminate_client(0) is False
-    assert od._terminate_client(-1) is False
-    # Dead pids are reported as "nothing to stop" rather than raising.
-    gone = procs.spawn([sys.executable, "-c", "pass"])
-    gone.wait(timeout=10)
-    assert od._terminate_client(gone.pid) is False
-
     ours = procs.client(tmp_path)
-    assert od._looks_like_client(ours.pid) is True
-    assert od._terminate_client(ours.pid) is True
+    session = {"pid": ours.pid, "process_identity": od._process_identity(ours.pid)}
+    same_executable = procs.client(tmp_path)
+    unrelated = procs.idle()
+    for stranger in (same_executable, unrelated):
+        assert od._terminate_client({**session, "pid": stranger.pid}) == "unverified"
+        assert stranger.poll() is None
+
+    assert od._terminate_client({"pid": ours.pid}) == "unverified"
+    assert ours.poll() is None
+    assert od._terminate_client(session) == "terminated"
     assert _dead(ours)
+    assert od._terminate_client(session) == "stopped"
 
 
 def test_stop_mode_closes_sessions_and_reports_truthfully(
@@ -635,6 +607,19 @@ def test_stop_mode_closes_sessions_and_reports_truthfully(
     assert _cli(["--mode", "stop", "--mission-dir", mission_dir, "--mission-id", MISSION,
                  "--server", "https://never-used.oast.local"]) == 0
     assert _report(capsys)["signals"]["sessions_stopped"] == 0
+
+    legacy_client = procs.client(tmp_path)
+    session = _write_session(mission_dir, jsonl, pid=legacy_client.pid)
+    session.pop("process_identity")
+    od._save_session(artifacts, SERVER, session)
+    assert _cli(["--mode", "stop", "--mission-dir", mission_dir, "--mission-id", MISSION,
+                 "--server", SERVER]) == 0
+    out = _report(capsys)
+    assert out["signals"]["sessions_stopped"] == 0
+    assert out["signals"]["clients_unverified"] == 1
+    assert legacy_client.poll() is None
+    assert od._load_session(artifacts, SERVER)["status"] == "unverified"
+    assert store.list_oast_sessions(MISSION, status="active")[0]["stopped_at"] is None
 
 
 def test_client_binary_missing_is_reported_as_tool_unavailable(tmp_path: Path, monkeypatch) -> None:
@@ -703,7 +688,9 @@ def test_open_session_refuses_a_recycled_pid_and_a_stopped_session(tmp_path: Pat
     jsonl.write_text("", encoding="utf-8")
 
     stranger = procs.idle()
-    _write_session(mission_dir, jsonl, pid=stranger.pid)
+    stale_session = _write_session(mission_dir, jsonl, pid=stranger.pid)
+    stale_session.pop("process_identity")
+    od._save_session(artifacts, SERVER, stale_session)
     args = _args(mission_dir, extra=["--handshake-s", "1"])
     try:
         od._open_session(args, "/nonexistent/interactsh-client", artifacts)

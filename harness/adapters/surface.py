@@ -21,6 +21,9 @@ from harness.adapters.base import ToolAdapter
 from harness.models import RiskLevel, StructuredToolResult
 
 
+RUNNER_CONTEXT_FLAGS = frozenset({"--mission-dir", "--mission-id", "--tools-root"})
+
+
 class BuiltinProbeAdapter(ToolAdapter):
     """Shared plumbing for built-in python -m probes emitting the http_probe JSON contract."""
 
@@ -37,8 +40,7 @@ class BuiltinProbeAdapter(ToolAdapter):
     # Probe needs the mission directory/id to wire its evidence transport; the runner injects
     # --mission-dir/--mission-id so the probe never fails INTEGRATION_UNAVAILABLE on its own.
     requires_mission_context: bool = False
-    # Probe's productive modes are writes; grant --allow-write when the operator's scope already
-    # allows intrusive testing, otherwise the probe self-skips and the step yields nothing.
+    # The runner owns --allow-write and grants it only with scope, program, and mission consent.
     auto_grant_write: bool = False
 
     def binary_available(self, tools_root: Path | None = None) -> bool:
@@ -55,11 +57,12 @@ class BuiltinProbeAdapter(ToolAdapter):
         if modes:
             parts.append("--mode " + "|".join(modes))
         if self.allowed_value_flags:
-            vf = [f for f in self.allowed_value_flags if f != "--mode"]
+            vf = [f for f in self.allowed_value_flags if f != "--mode" and f not in RUNNER_CONTEXT_FLAGS]
             if vf:
                 parts.append("flags: " + " ".join(vf))
-        if self.allowed_bool_flags:
-            parts.append("switches: " + " ".join(self.allowed_bool_flags))
+        switches = [f for f in self.allowed_bool_flags if not self.auto_grant_write or f != "--allow-write"]
+        if switches:
+            parts.append("switches: " + " ".join(switches))
         parts.append("never pass --url/--target (appended); unlisted flags are dropped")
         return "; ".join(parts)
 
