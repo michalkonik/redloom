@@ -88,6 +88,29 @@ HOST_RE = re.compile(
     r"\b([a-z0-9_][a-z0-9_\-]{0,62}(?:\.[a-z0-9_][a-z0-9_\-]{0,62})+)\b", re.IGNORECASE
 )
 CANARY_SHAPE_RE = re.compile(r"^(?P<tag>[a-z0-9]{4,24})-h(?P<hypothesis>\d{1,9})-(?P<payload>[a-z0-9_]{1,24})-(?P<nonce>[a-z0-9]{6,16})$")
+BARE_LABEL_RE = re.compile(r"^[a-z0-9_][a-z0-9_\-]{0,62}$", re.IGNORECASE)
+
+# Where an interaction record hides the hostname we are looking for. interactsh has renamed these
+# fields across releases: older builds emit `qname`/`url`, while 1.4.1 writes only `raw-request`
+# (the literal request line, with the canary inside the `Host:` header / QUESTION SECTION) plus a
+# dot-less `full-id`. Reading one field name only is a silent failure: the record parses fine, the
+# canary really did fire, and the mission still reports zero findings, so the correlator reads
+# every shape it has ever seen.
+HOST_KEYS = (
+    "qname", "host", "url", "path", "full-id", "full_id", "full-text", "fulltext", "raw",
+    "raw-request", "raw_request", "raw-response", "raw_response", "payload", "uri", "matcher-name",
+    "extra", "metadata",
+)
+LABEL_KEYS = ("full-id", "full_id", "unique-id", "unique_id", "qname", "host")
+
+# Flags accepted by the pinned interactsh-client 1.4.1 (verified against `-h`). There is no
+# `-silent` in this release: passing one makes the client print "flag provided but not defined" and
+# exit before registering, which used to look like a quiet server with no callbacks. `-duc` keeps
+# the client from phoning home for an update check inside a probe window, and `-ps/-psf` is the
+# only machine-readable channel for the interaction domain the platform assigned us.
+CLIENT_FLAGS = (
+    "-json", "-o", "-server", "-token", "-duc", "-ps", "-psf", "-pi", "-n", "-nf", "-t", "-s",
+)
 
 
 class OastError(Exception):
@@ -250,8 +273,18 @@ def candidate_hosts(record: dict[str, Any]) -> list[str]:
             for item in value:
                 add(item)
 
-    for key in ("qname", "host", "url", "path", "full-text", "fulltext", "raw", "payload", "matcher-name"):
+    for key in HOST_KEYS:
         add(record.get(key))
+    # interactsh 1.4.x also reports the id as a *bare* label (`full-id` without the zone), which
+    # HOST_RE cannot see because it demands a dot. Without this pass a canary that fired over DNS
+    # is invisible on builds that omit the qname field.
+    for key in LABEL_KEYS:
+        value = record.get(key)
+        if not isinstance(value, str):
+            continue
+        low = value.strip().strip(".").lower()
+        if "." not in low and BARE_LABEL_RE.match(low) and low not in out:
+            out.append(low)
     return out
 
 
@@ -355,11 +388,69 @@ def _domain_from(record: dict[str, Any]) -> str:
     return ""
 
 
-def _spawn_client(binary: str, server: str, jsonl: Path, log: Path) -> subprocess.Popen[bytes]:
-    cmd = [binary, "-silent", "-json", "-o", str(jsonl), "-server", server]
+def _domain_from_text(text: str) -> str:
+    """Interaction zone (``oast.fun``) from any text that mentions the assigned host.
+
+    The payload the platform hands out is ``<correlation-id>.<zone>``, and a minted canary is
+    ``<label>.<zone>`` — the zone is what turns a canary into a URL a target can actually fetch.
+    At least three labels are required so a stray ``Server: oast.fun`` cannot be mistaken for one.
+    """
+    for host in HOST_RE.findall(text or ""):
+        parts = host.lower().strip(".").split(".")
+        if len(parts) >= 3:
+            return ".".join(parts[1:])
+    return ""
+
+
+def _payload_file(artifacts: Path, server: str) -> Path:
+    slug = re.sub(r"[^a-z0-9]", "", server.lower())[:40] or "srv"
+    return artifacts / f"payloads-{slug}.txt"
+
+
+def _learn_domain(jsonl: Path, payloads: Path, log: Path, *, wait_s: float) -> str:
+    """Learn the interaction zone by every channel this client build offers.
+
+    ``-psf`` (payload store) is the supported machine-readable channel; the registration record in
+    the interaction file covers older builds; the banner line in the client log covers builds that
+    write neither. Each channel is checked every tick because the client may take seconds to
+    register, and giving up early silently produced payloads with no zone in them — a canary that
+    can never fire, reported as a successful canary issue.
+    """
+    deadline = time.monotonic() + max(1.0, wait_s)
+    while time.monotonic() < deadline:
+        try:
+            if payloads.is_file():
+                domain = _domain_from_text(payloads.read_text(encoding="utf-8", errors="replace"))
+                if domain:
+                    return domain
+        except OSError:
+            pass
+        registration = _read_registration(jsonl, wait_s=0.0)
+        domain = _domain_from(registration) if registration else ""
+        if domain:
+            return domain
+        try:
+            domain = _domain_from_text(log.read_text(encoding="utf-8", errors="replace"))
+        except OSError:
+            domain = ""
+        if domain:
+            return domain
+        time.sleep(0.25)
+    return ""
+
+
+def _spawn_client(
+    binary: str, server: str, jsonl: Path, log: Path, *, payloads: Path | None = None
+) -> subprocess.Popen[bytes]:
+    cmd = [binary, "-json", "-o", str(jsonl), "-server", server, "-duc"]
+    if payloads is not None:
+        cmd += ["-ps", "-psf", str(payloads)]
     token = os.environ.get("REDLOOM_OAST_TOKEN", "").strip()
     if token:
         cmd += ["-token", token]
+    unknown = [flag for flag in cmd[1:] if flag.startswith("-") and flag not in CLIENT_FLAGS]
+    if unknown:
+        raise OastError("TOOL_UNAVAILABLE", f"interactsh-client flag not in the pinned flag set: {unknown[0]}")
     out = open(log, "ab")  # noqa: SIM173 - client needs an inheritable fd, not a pipe
     try:
         return subprocess.Popen(  # noqa: S603
@@ -623,16 +714,16 @@ def _open_session(args: argparse.Namespace, binary: str, artifacts: Path) -> tup
             return server, session
         jsonl = artifacts / f"interactions-{re.sub(r'[^a-z0-9]', '', server.lower())[:40] or 'srv'}.jsonl"
         log = artifacts / f"client-{re.sub(r'[^a-z0-9]', '', server.lower())[:40] or 'srv'}.log"
+        payloads = _payload_file(artifacts, server)
         if _looks_like_client(pid):
             _terminate_client(pid)
         jsonl.touch(exist_ok=True)
         try:
-            proc = _spawn_client(binary, server, jsonl, log)
+            proc = _spawn_client(binary, server, jsonl, log, payloads=payloads)
         except OSError as exc:
             errors.append(f"{server}: spawn failed ({exc})")
             continue
-        registration = _read_registration(jsonl, wait_s=args.handshake_s)
-        domain = _domain_from(registration) if registration else ""
+        domain = _learn_domain(jsonl, payloads, log, wait_s=args.handshake_s)
         payload = {
             "server": server,
             "pid": proc.pid,
