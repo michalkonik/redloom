@@ -304,3 +304,43 @@ CREATE TABLE IF NOT EXISTS poc_runs (
     created_at TEXT NOT NULL,
     payload_json TEXT NOT NULL
 );
+
+-- TASK-18: out-of-band (OAST) correlation for blind vulnerability proof.
+-- One row per interaction-platform session; one row per correlated callback.
+-- A canary is a mission-tagged unique DNS label handed to the target inside a payload
+-- (blind SSRF / XXE / SSTI / cmdi / SQLi-DNS / header injection). An event row means the
+-- target actually resolved or requested that label, which is proof of execution rather than
+-- a timing or error-string guess.
+CREATE TABLE IF NOT EXISTS oast_sessions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+    server TEXT NOT NULL DEFAULT '',
+    domain TEXT NOT NULL DEFAULT '',
+    tag TEXT NOT NULL DEFAULT '',
+    client_pid INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'stopped', 'failed')),
+    started_at TEXT NOT NULL,
+    stopped_at TEXT,
+    UNIQUE (mission_id, server)
+);
+
+CREATE INDEX IF NOT EXISTS idx_oast_sessions_mission ON oast_sessions(mission_id, status);
+
+CREATE TABLE IF NOT EXISTS oob_callback_events (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mission_id TEXT NOT NULL REFERENCES missions(id) ON DELETE CASCADE,
+    canary TEXT NOT NULL,
+    hypothesis_id INTEGER,
+    endpoint TEXT NOT NULL DEFAULT '',
+    param TEXT NOT NULL DEFAULT '',
+    payload_type TEXT NOT NULL DEFAULT '',
+    protocol TEXT NOT NULL DEFAULT '',
+    matched_label TEXT NOT NULL DEFAULT '',
+    raw_json TEXT NOT NULL DEFAULT '{}',
+    evidence_id TEXT NOT NULL DEFAULT '',
+    observed_at TEXT NOT NULL,
+    UNIQUE (mission_id, protocol, matched_label)
+);
+
+CREATE INDEX IF NOT EXISTS idx_oob_events_mission ON oob_callback_events(mission_id, observed_at DESC);
+CREATE INDEX IF NOT EXISTS idx_oob_events_hypothesis ON oob_callback_events(mission_id, hypothesis_id);

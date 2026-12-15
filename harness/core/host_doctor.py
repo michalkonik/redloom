@@ -235,6 +235,13 @@ SECTION_7_TOOLS: tuple[ToolSpec, ...] = (
     ToolSpec("dalfox", "web_exploit", "go", "dalfox", "github.com/hahwul/dalfox/v2@latest", probe_args=("version", "--help")),
     ToolSpec("gitleaks", "secrets", "go", "gitleaks", "github.com/gitleaks/gitleaks/v8@latest", probe_args=("version", "--help")),
     ToolSpec("trivy", "host_cve", "binary", "trivy", "https://raw.githubusercontent.com/aquasecurity/trivy/main/contrib/install.sh"),
+    # TASK-18: OOB callback platform driven by harness/tools/oast_daemon.py.
+    ToolSpec("interactsh-client", "blind_injection", "binary", "interactsh-client",
+             "https://github.com/projectdiscovery/interactsh/releases/download/v1.4.1/interactsh-client_1.4.1_linux_amd64.zip",
+             probe_args=("-version", "-h")),
+    ToolSpec("interactsh-server", "blind_injection", "binary", "interactsh-server",
+             "https://github.com/projectdiscovery/interactsh/releases/download/v1.4.1/interactsh-server_1.4.1_linux_amd64.zip",
+             probe_args=("-version", "-h"), optional=True),
     ToolSpec("sqlmap", "web_sqli", "venv", "sqlmap", "sqlmap"),
     ToolSpec("arjun", "web_recon", "venv", "arjun", "arjun", probe_args=("--help",)),
     ToolSpec("wafw00f", "web_recon", "venv", "wafw00f", "wafw00f"),

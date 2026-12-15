@@ -22,6 +22,17 @@ from harness.models import (
 
 CVE_PATTERN = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
 
+#: TASK-18 — first DNS label of an OOB canary: <mission-tag>-h<hypothesis>-<payload>-<nonce>.
+#: Mirrors CANARY_SHAPE_RE in harness/tools/oast_daemon.py; a label that does not fit this shape
+#: was not minted by this harness, so it can never certify a finding (public OAST domains are
+#: shared with other tenants' scanners).
+OOB_CANARY_LABEL_RE = re.compile(r"^[a-z0-9]{4,24}-h\d{1,9}-[a-z0-9_]{1,24}-[a-z0-9]{6,16}$")
+#: Protocols that actually prove server-side execution (an "implicit" record is the platform's
+#: own unclassified bucket and is therefore not accepted as proof).
+OOB_PROTOCOLS: frozenset[str] = frozenset({"dns", "http", "https", "smtp", "ftp", "file", "ldap"})
+#: Payload classes oast_daemon.py knows how to mint and inject.
+OOB_PAYLOAD_TYPES: frozenset[str] = frozenset({"blind_ssrf", "xxe", "ssti", "cmdi", "sqli_dns", "header"})
+
 
 class EvidenceStore:
     """Stores raw artifacts on disk and maintains deterministic SHA256SUMS."""
@@ -83,6 +94,7 @@ class DeterministicVerifier:
             "mass_assignment_readback",
             "logic_abuse_readback",
             "race_state_diff",
+            "oob_callback_confirmed",
             "strix_poc_validated",
             "shannon_exploit_verified",
         }
@@ -264,6 +276,76 @@ class DeterministicVerifier:
                     "Serialize the check and the mutation atomically (SELECT ... FOR UPDATE / a unique "
                     "single-use constraint / an atomic compare-and-set on the counter) and honour an "
                     "Idempotency-Key so concurrent duplicates cannot double-apply."
+                ))),
+                hypothesis_id=hypothesis_id,
+                try_id=try_id,
+            )
+
+        if vtype == "oob_callback_confirmed":
+            # TASK-18 out-of-band proof of a blind injection. The evidence is not a response the
+            # model interpreted: the target itself resolved/fetched a unique canary label that
+            # encodes this mission, so the payload demonstrably executed server-side. Accept only
+            # when (a) the canary label is shape-valid for a harness-minted mission tag, (b) the
+            # interaction protocol proves execution, (c) a known payload type was injected, and
+            # (d) the raw interaction record captured by the client binary is attached verbatim.
+            ev_raw = candidate.get("evidence")
+            ev: dict[str, Any] = ev_raw if isinstance(ev_raw, dict) else {}
+            canary = str(ev.get("canary") or candidate.get("canary") or "").strip().lower()
+            # Evidence is what the client binary captured; the candidate's own top-level fields are
+            # what the model is claiming. Prefer the capture, but never let a claim contradict it:
+            # an "smtp/unknown" protocol or a payload type the canary never carried is a fabricated
+            # proof, exactly the failure the dual-proof standard exists to catch.
+            ev_protocol = str(ev.get("protocol") or "").strip().lower()
+            claim_protocol = str(candidate.get("protocol") or "").strip().lower()
+            protocol = ev_protocol or claim_protocol
+            ev_payload = str(ev.get("payload_type") or "").strip().lower()
+            claim_payload = str(candidate.get("payload_type") or "").strip().lower()
+            payload_type = claim_payload or ev_payload
+            raw_interaction = ev.get("raw_interaction")
+            first_label = canary.split(".")[0] if canary else ""
+            if not first_label or not OOB_CANARY_LABEL_RE.match(first_label):
+                return None
+            if protocol not in OOB_PROTOCOLS or payload_type not in OOB_PAYLOAD_TYPES:
+                return None
+            if ev_protocol and claim_protocol and ev_protocol != claim_protocol:
+                return None
+            if ev_payload and claim_payload and ev_payload != claim_payload:
+                return None
+            if not raw_interaction:
+                return None
+            if str(candidate.get("severity", "")).strip().upper() in ("INFO", "INFORMATIONAL"):
+                return None
+            where = str(candidate.get("affected_asset") or result.target).strip()
+            remote = ""
+            raw_host = ""
+            if isinstance(raw_interaction, dict):
+                remote = str(raw_interaction.get("remote") or raw_interaction.get("ip") or "")
+                raw_host = str(raw_interaction.get("host") or raw_interaction.get("matched") or "")
+            return VerifiedFinding(
+                tier=FindingTier.TIER_A,
+                severity=_parse_severity(candidate.get("severity", "HIGH")),
+                title=title,
+                cve_cwe=str(candidate.get("cve_cwe") or candidate.get("cwe") or "CWE-918"),
+                affected_asset=asset,
+                verifier_type=vtype,
+                proof_summary=proof or (
+                    f"Target-initiated {protocol.upper()} interaction reached the mission-scoped canary "
+                    f"{canary} injected as {payload_type} against {where}"
+                    + (f" (source {remote})" if remote else "")
+                    + ". A blind injection is only provable out-of-band: the callback itself is the "
+                      "execution evidence, captured verbatim from the interaction platform."
+                ),
+                evidence_paths=evidence_paths,
+                evidence_sha256=evidence_sha256,
+                root_cause=str(candidate.get("root_cause", (
+                    "Server-side evaluation of an untrusted value (SSRF fetch, XXE external entity, "
+                    "SSTI/expression evaluation, command execution or DNS-side SQL evaluation) with no "
+                    "result reflected back to the client."
+                ))),
+                recommended_action=str(candidate.get("recommended_action", (
+                    "Validate/allowlist the injected value server-side, resolve outbound targets from a "
+                    "fixed allowlist, disable external entity resolution and expression interpolation in "
+                    "user data, and egress-block the application tier."
                 ))),
                 hypothesis_id=hypothesis_id,
                 try_id=try_id,

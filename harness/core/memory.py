@@ -1387,6 +1387,130 @@ class MissionStore:
             cur = conn.execute("DELETE FROM authz_matrix WHERE mission_id = ?", (mission_id,))
             return int(cur.rowcount or 0)
 
+    # --- TASK-18 out-of-band (OAST) correlation ---
+
+    def upsert_oast_session(
+        self,
+        mission_id: str,
+        *,
+        server: str,
+        domain: str = "",
+        tag: str = "",
+        client_pid: int | None = None,
+        status: str = "active",
+    ) -> int:
+        """Register (or refresh) the mission's interaction session for one OAST server."""
+        if status not in ("active", "stopped", "failed"):
+            raise ValueError(f"invalid oast_sessions status: {status!r}")
+        now = utc_now_iso()
+        with self._connect() as conn:
+            # Explicit conflict target on purpose: `INSERT OR IGNORE` also swallows NOT NULL and
+            # FK violations, which silently loses the session row and with it the only handle for
+            # resuming or stopping the client after a harness restart.
+            conn.execute(
+                """
+                INSERT INTO oast_sessions (mission_id, server, domain, tag, client_pid, status, started_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (mission_id, server) DO NOTHING
+                """,
+                (mission_id, server, domain, tag, int(client_pid or 0), status, now),
+            )
+            # Refresh in place: a re-registration keeps the original started_at, keeps a
+            # previously discovered domain when the caller has nothing newer, and stamps the
+            # first stop/failure time once.
+            conn.execute(
+                """
+                UPDATE oast_sessions SET
+                    domain = CASE WHEN ? <> '' THEN ? ELSE domain END,
+                    tag = CASE WHEN ? <> '' THEN ? ELSE tag END,
+                    client_pid = COALESCE(?, client_pid),
+                    status = ?,
+                    stopped_at = CASE WHEN ? = 'active' THEN NULL ELSE COALESCE(stopped_at, ?) END
+                WHERE mission_id = ? AND server = ?
+                """,
+                (domain, domain, tag, tag, client_pid, status, status, now, mission_id, server),
+            )
+            row = conn.execute(
+                "SELECT id FROM oast_sessions WHERE mission_id = ? AND server = ?", (mission_id, server)
+            ).fetchone()
+            return int(row["id"]) if row else 0
+
+    def list_oast_sessions(self, mission_id: str, *, status: str | None = None) -> list[dict[str, Any]]:
+        sql = "SELECT * FROM oast_sessions WHERE mission_id = ?"
+        params: list[Any] = [mission_id]
+        if status:
+            sql += " AND status = ?"
+            params.append(status)
+        sql += " ORDER BY id DESC"
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def record_oob_event(
+        self,
+        mission_id: str,
+        *,
+        canary: str,
+        hypothesis_id: int | None,
+        endpoint: str,
+        param: str,
+        payload_type: str,
+        protocol: str,
+        matched_label: str,
+        raw: dict[str, Any],
+        evidence_id: str = "",
+    ) -> int | None:
+        """Persist one correlated callback. Returns the row id, or None if already recorded."""
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO oob_callback_events (
+                    mission_id, canary, hypothesis_id, endpoint, param, payload_type,
+                    protocol, matched_label, raw_json, evidence_id, observed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT (mission_id, protocol, matched_label) DO NOTHING
+                """,
+                (
+                    mission_id, canary, hypothesis_id, endpoint, param, payload_type, protocol,
+                    matched_label, json.dumps(raw, ensure_ascii=False, default=str)[:20000],
+                    evidence_id, utc_now_iso(),
+                ),
+            )
+            return int(cur.lastrowid) if cur.rowcount else None
+
+    def list_oob_events(
+        self,
+        mission_id: str,
+        *,
+        hypothesis_id: int | None = None,
+        canary: str | None = None,
+        limit: int = 200,
+    ) -> list[dict[str, Any]]:
+        clauses = ["mission_id = ?"]
+        params: list[Any] = [mission_id]
+        if hypothesis_id is not None:
+            clauses.append("hypothesis_id = ?")
+            params.append(hypothesis_id)
+        if canary:
+            clauses.append("canary = ?")
+            params.append(canary)
+        params.append(max(1, int(limit)))
+        sql = (
+            "SELECT * FROM oob_callback_events WHERE " + " AND ".join(clauses)
+            + " ORDER BY observed_at DESC LIMIT ?"
+        )
+        with self._connect() as conn:
+            return [dict(r) for r in conn.execute(sql, params).fetchall()]
+
+    def count_oob_events(self, mission_id: str) -> int:
+        with self._connect() as conn:
+            row = conn.execute("SELECT COUNT(*) AS cnt FROM oob_callback_events WHERE mission_id = ?", (mission_id,)).fetchone()
+            return int(row["cnt"]) if row else 0
+
+    def delete_oob_events(self, mission_id: str) -> int:
+        with self._connect() as conn:
+            cur = conn.execute("DELETE FROM oob_callback_events WHERE mission_id = ?", (mission_id,))
+            return int(cur.rowcount or 0)
+
 
 class PlaybookMemoryStore:
     """Anonymized cross-mission technique priors (`~/.tools/playbook_memory.db`)."""

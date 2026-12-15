@@ -184,6 +184,17 @@ TECHNIQUE_TIERS: dict[str, list[tuple[str, list[str], RiskLevel, str]]] = {
         ("race_engine", ["--n", "50", "--allow-write", "--stealth"], RiskLevel.INTRUSIVE, "higher stream count (N=50) under WAF-safe pacing"),
         ("race_engine", ["--n", "20", "--protocol", "h2", "--allow-write", "--stealth"], RiskLevel.INTRUSIVE, "smaller HTTP/2 wave re-run on a second discovered endpoint"),
     ],
+    # --- TASK-18 out-of-band proof channel for blind injections (interactsh-backed) ---
+    "blind_injection": [
+        ("oast_daemon", ["--mode", "canary", "--payload-type", "blind_ssrf"], RiskLevel.PASSIVE, "mint a mission-tagged canary + ready-to-inject SSRF URL (unique label per hypothesis/parameter)"),
+        ("oast_daemon", ["--mode", "canary", "--payload-type", "xxe"], RiskLevel.PASSIVE, "mint an XXE external-entity payload bound to a fresh canary"),
+        ("oast_daemon", ["--mode", "canary", "--payload-type", "ssti"], RiskLevel.PASSIVE, "mint an SSTI/JNDI lookup payload bound to a fresh canary"),
+        ("oast_daemon", ["--mode", "canary", "--payload-type", "cmdi"], RiskLevel.PASSIVE, "mint a blind command-injection payload bound to a fresh canary"),
+        ("oast_daemon", ["--mode", "daemon", "--budget-s", "120", "--stop-when-done"], RiskLevel.LOW, "hold the interaction session open and correlate arriving callbacks to issued canaries"),
+        ("oast_daemon", ["--mode", "poll", "--poll-window-s", "45"], RiskLevel.LOW, "collect this window's callbacks (blind SSRF/XXE/SSTI/cmdi/SQLi-DNS proof of execution)"),
+        ("oast_daemon", ["--mode", "events"], RiskLevel.PASSIVE, "re-read persisted OOB evidence as TIER_A candidates (no traffic)"),
+        ("oast_daemon", ["--mode", "stop"], RiskLevel.PASSIVE, "close the interaction session and release the platform domain"),
+    ],
     # --- Deep exploitation via detached Strix/Shannon agent teams & HexStrike specialist workflows ---
     "deep_exploit": [
         ("strixctl", ["start"], RiskLevel.INTRUSIVE, "spawn detached Strix quick scan (docker sandbox, local router model, wall-clock capped)"),
