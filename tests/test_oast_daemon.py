@@ -40,6 +40,32 @@ PLATFORM_DOMAIN = "abc123.oast.fun"
 ART_SLUG = "httpsoastfun"
 
 
+def _registering_tools_root(tmp_path: Path, payload_host: str) -> Path:
+    """A fake interactsh-client that publishes *payload_host* through the payload-store file.
+
+    The real client writes the payload the platform assigned it into the file named by `-psf`, and
+    that file is the only place the daemon can learn the correlation zone from. The fixture imitates
+    exactly that contract (and nothing else), so the listener-bootstrap path is covered without a
+    network, without the real binary and without an arbitrary sleep.
+    """
+    bin_dir = tmp_path / "tools" / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    script = bin_dir / "interactsh-client"
+    script.write_text(
+        "#!/bin/sh\n"
+        'psf=""\nprev=""\n'
+        'for a in "$@"; do\n'
+        '  if [ "$prev" = "-psf" ]; then psf="$a"; fi\n'
+        '  prev="$a"\n'
+        'done\n'
+        f'[ -n "$psf" ] && printf "%s\\n" "{payload_host}" > "$psf"\n'
+        "sleep 25\n",
+        encoding="utf-8",
+    )
+    script.chmod(0o755)
+    return tmp_path / "tools"
+
+
 # ------------------------------------------------------------------ helpers
 
 def _mission(tmp_path: Path) -> Path:
@@ -246,11 +272,58 @@ def test_cli_canary_mode_mints_every_requested_payload(tmp_path: Path, capsys: p
     mission_dir = _mission(tmp_path)
     assert _cli(["--mode", "canary", "--mission-dir", mission_dir, "--mission-id", MISSION,
                  "--hypothesis-id", 3, "--endpoint", "/import", "--param", "xml",
-                 "--payload-type", "xxe", "--payload-type", "ssti", "--payload-type", "cmdi"]) == 0
+                 "--payload-type", "xxe", "--payload-type", "ssti", "--payload-type", "cmdi",
+                 "--no-listener", "--handshake-s", "1"]) == 0
     out = _report(capsys)
     assert out["signals"]["canaries_issued"] == 3
     assert {c["payload_type"] for c in out["canaries"]} == {"xxe", "ssti", "cmdi"}
     assert {c["cwe"] for c in out["canaries"]} == {"CWE-611", "CWE-1336", "CWE-78"}
+    # --no-listener is the hermetic/offline path: label-only canaries, no client, no session file.
+    assert out["signals"]["domain_known"] is False
+    assert out["signals"]["listener_live"] is False
+    assert out["signals"]["payload_incomplete"] is True
+    assert all(c["canary"] == c["label"] for c in out["canaries"])
+    assert not list(od._artifacts_dir(mission_dir).glob("session-*.json"))
+
+
+def test_canary_mode_boots_its_own_listener_and_mints_under_the_payload(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The decisive live behaviour: a minted canary must live *below* the assigned payload host.
+
+    The first live run reported "canary issued" while the target was handed a hostname nothing could
+    resolve, because the correlation zone was taken to be the shared platform zone (`oast.fun`) and
+    the client had not even started.  A label under the zone apex never arrives; only names below
+    the payload the platform handed out do, so this pins the whole bootstrap: start the client, read
+    the payload back from the store file, mint `<label>.<payload>`, persist it, report it live.
+    """
+    payload_host = "dcggji79vnnrm8iambp0aunhgzxns5wjx.oast.fun"
+    mission_dir = _mission(tmp_path)
+    root = _registering_tools_root(tmp_path, payload_host)
+    artifacts = od._artifacts_dir(mission_dir)
+    code = _cli(["--mode", "canary", "--mission-dir", mission_dir, "--mission-id", MISSION,
+                 "--tools-root", root, "--hypothesis-id", 5, "--endpoint", "/api/fetch",
+                 "--param", "url", "--payload-type", "blind_ssrf", "--handshake-s", "6"])
+    out = _report(capsys)
+    sessions = MissionStore(mission_dir).list_oast_sessions(MISSION)
+    pid = int(sessions[0]["client_pid"]) if sessions else 0
+    if pid:  # the CLI exited and left its listener detached: reap it here, not in the next session
+        try:
+            os.killpg(os.getpgid(pid), signal.SIGKILL)
+        except OSError:
+            pass
+    assert code == 0, out
+    sig = out["signals"]
+    assert sig["domain_known"] is True
+    assert sig["listener_live"] is True
+    assert sig["payload_incomplete"] is False
+    assert sig["listener_error"] == ""
+    canary = out["canaries"][0]["canary"]
+    assert canary.endswith("." + payload_host)
+    assert canary.split(".")[0] == out["canaries"][0]["label"]
+    assert canary == f"{out['canaries'][0]['label']}.{payload_host}"
+    assert sessions and sessions[0]["domain"] == payload_host
+    assert sessions[0]["status"] == "active"
 
 
 def test_cli_reports_unusable_mission_dir_as_integration_error(
@@ -299,7 +372,7 @@ def test_poll_correlates_fixture_and_ignores_everything_else(
         _interaction(label),
     ]
     jsonl.write_text("".join(json.dumps(r) + "\n" for r in rows), encoding="utf-8")
-    _write_session(mission_dir, jsonl, pid=procs.idle().pid)
+    _write_session(mission_dir, jsonl, pid=procs.client(tmp_path).pid)
 
     argv = ["--mode", "poll", "--mission-dir", mission_dir, "--mission-id", MISSION,
             "--tools-root", _fake_tools_root(tmp_path), "--poll-window-s", 5,
@@ -353,7 +426,7 @@ def test_poll_sees_a_callback_that_arrived_before_the_poll(
     artifacts = od._artifacts_dir(mission_dir)
     jsonl = artifacts / f"interactions-{ART_SLUG}.jsonl"
     jsonl.write_text(json.dumps(_interaction(mint["label"], protocol="https")) + "\n", encoding="utf-8")
-    _write_session(mission_dir, jsonl, pid=procs.idle().pid)  # no offset key at all
+    _write_session(mission_dir, jsonl, pid=procs.client(tmp_path).pid)  # no offset key at all
 
     assert _cli(["--mode", "poll", "--mission-dir", mission_dir, "--mission-id", MISSION,
                  "--tools-root", _fake_tools_root(tmp_path), "--poll-window-s", 5,
@@ -402,7 +475,7 @@ def test_torn_trailing_line_is_left_for_the_next_poll(
     jsonl = artifacts / f"interactions-{ART_SLUG}.jsonl"
     complete = json.dumps(_interaction(mint["label"])) + "\n"
     jsonl.write_text(complete, encoding="utf-8")
-    _write_session(mission_dir, jsonl, pid=procs.idle().pid)
+    _write_session(mission_dir, jsonl, pid=procs.client(tmp_path).pid)
     assert _cli(["--mode", "poll", "--mission-dir", mission_dir, "--mission-id", MISSION,
                  "--tools-root", _fake_tools_root(tmp_path), "--poll-window-s", 5,
                  "--poll-interval-s", 0.2]) == 0
@@ -492,7 +565,7 @@ def test_findings_from_the_tool_pass_the_verifier_without_edits(
     artifacts = od._artifacts_dir(mission_dir)
     jsonl = artifacts / f"interactions-{ART_SLUG}.jsonl"
     jsonl.write_text(json.dumps(_interaction(mint["label"], protocol="http")) + "\n", encoding="utf-8")
-    _write_session(mission_dir, jsonl, pid=procs.idle().pid)
+    _write_session(mission_dir, jsonl, pid=procs.client(tmp_path).pid)
     assert _cli(["--mode", "poll", "--mission-dir", mission_dir, "--mission-id", MISSION,
                  "--tools-root", _fake_tools_root(tmp_path), "--poll-window-s", 5,
                  "--poll-interval-s", 0.2]) == 0
@@ -590,21 +663,69 @@ def test_server_url_precedence_favors_self_hosted(monkeypatch) -> None:
     assert "https://oast.pro" in urls  # public fallback always retained
 
 
-def test_registration_record_yields_the_interaction_domain() -> None:
-    reg = {"protocol": "registration", "qname": "zz1k9d2.oast.pro", "timestamp": "x"}
-    assert od._domain_from(reg) == "oast.pro"
+def test_registration_record_yields_the_payload_host_verbatim() -> None:
+    # The platform correlates hosts that carry the payload id as a label, so the payload host is
+    # returned whole: stripping it down to the zone produced canaries that were resolved by the
+    # platform's catch-all wildcard yet delivered no interaction to the owning client.
+    payload = "dcggji79vnnrm8iambp0aunhgzxns5wjx.oast.pro"
+    reg = {"protocol": "registration", "qname": payload, "timestamp": "x"}
+    assert od._domain_from(reg) == payload
     assert od._domain_from({"protocol": "registration", "remote": "1.2.3.4"}) == ""
+    # A bare zone is not a payload: two labels cannot host a correlation id.
+    assert od._domain_from({"protocol": "http", "host": "oast.pro"}) == ""
+    assert od._domain_from_text("x\n[INF] " + payload + "\nServer: oast.pro\n") == payload
+    assert od._domain_from_text("banner without any host") == ""
 
 
-def test_open_session_reuses_a_live_client_without_spawning(tmp_path: Path) -> None:
+def test_open_session_reuses_a_live_client_without_spawning(tmp_path: Path, procs: _ProcJar) -> None:
     mission_dir = _mission(tmp_path)
     artifacts = od._artifacts_dir(mission_dir)
     jsonl = artifacts / f"interactions-{ART_SLUG}.jsonl"
     jsonl.write_text("", encoding="utf-8")
-    _write_session(mission_dir, jsonl, pid=os.getpid())
+    holder = procs.client(tmp_path)
+    _write_session(mission_dir, jsonl, pid=holder.pid)
     args = _args(mission_dir, extra=["--handshake-s", "1"])
     server, session = od._open_session(args, "/nonexistent/interactsh-client", artifacts)
-    assert server == SERVER and session["pid"] == os.getpid()
+    assert server == SERVER and session["pid"] == holder.pid
+
+
+def test_open_session_refuses_a_recycled_pid_and_a_stopped_session(tmp_path: Path, procs: _ProcJar) -> None:
+    """A session is only reusable when /proc still proves it is our listener and it was left open.
+
+    After a harness restart the recorded pid may belong to any process, and a session written by a
+    leg that already ran `--mode stop` describes a closed listener.  Reattaching to either reports a
+    live listener to the planner while nothing is listening, which is the failure that made the
+    first live blind-injection run look successful with zero interactions on disk.
+    """
+    mission_dir = _mission(tmp_path)
+    artifacts = od._artifacts_dir(mission_dir)
+    jsonl = artifacts / f"interactions-{ART_SLUG}.jsonl"
+    jsonl.write_text("", encoding="utf-8")
+
+    stranger = procs.idle()
+    _write_session(mission_dir, jsonl, pid=stranger.pid)
+    args = _args(mission_dir, extra=["--handshake-s", "1"])
+    try:
+        od._open_session(args, "/nonexistent/interactsh-client", artifacts)
+        raise AssertionError("a recycled pid must not be adopted as our listener")
+    except od.OastError as exc:
+        assert exc.kind == "INTEGRATION_UNAVAILABLE"
+    assert stranger.poll() is None, "an unrelated workload must survive the rejection"
+
+    holder = procs.client(tmp_path)
+    session = _write_session(mission_dir, jsonl, pid=holder.pid)
+    session["status"] = "stopped"
+    od._save_session(artifacts, SERVER, session)
+    try:
+        od._open_session(args, "/nonexistent/interactsh-client", artifacts)
+        raise AssertionError("a stopped session must not be adopted as a live listener")
+    except od.OastError as exc:
+        assert exc.kind == "INTEGRATION_UNAVAILABLE"
+    # A stopped session we wrote ourselves describes *our own* client: it is closed before a fresh
+    # listener is started so the platform is never left holding two payloads for one mission.  The
+    # unrelated pid above survives, because /proc says it was never ours.
+    holder.wait(timeout=10)
+    assert holder.poll() == -signal.SIGTERM
 
 
 # ------------------------------------------------------------------ adapter wiring

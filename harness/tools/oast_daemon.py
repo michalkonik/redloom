@@ -171,20 +171,29 @@ def _terminate_client(pid: int) -> bool:
     restart the number may already belong to an unrelated process. Killing the process group of such
     a recycled pid would take down an innocent workload (possibly another mission's tool, or even
     the harness), so the signal is only sent when /proc confirms the pid really is our client.
-    A survivor is left running and the caller simply marks its session stopped.
+    A survivor is left running and the caller marks its session stopped, but the return value says
+    which of the two happened: the caller must not claim a closed listener that is still holding the
+    platform's payload.
     """
     if not _pid_alive(pid) or not _looks_like_client(pid):
         return False
     try:
         os.killpg(os.getpgid(pid), signal.SIGTERM)
-        return True
     except OSError:
-        pass
-    try:
-        os.kill(pid, signal.SIGTERM)
-        return True
-    except OSError:
-        return False
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except OSError:
+            return False
+    # A signal is a request, not an outcome — a client wedged in a socket read can survive SIGTERM,
+    # and a session reported "stopped" over a living listener is a silent leak of a payload slot.
+    # Confirm the exit inside a short window.  An empty cmdline counts as gone: a child we spawned
+    # ourselves is a zombie until this process exits, and it is already dead at that point.
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if not _pid_alive(pid) or not _client_cmdline(pid):
+            return True
+        time.sleep(0.05)
+    return False
 
 
 def _client_binary(tools_root: str | None) -> str:
@@ -381,24 +390,27 @@ def _read_registration(jsonl: Path, *, wait_s: float) -> dict[str, Any]:
 
 
 def _domain_from(record: dict[str, Any]) -> str:
+    """Payload host (``<33-char-id>.oast.fun``) announced by a registration record, verbatim.
+
+    Measured against the live platform: the payload store hands out ``<correlation-id>.<zone>`` and
+    the server correlates *any* host containing that payload id as a label or label prefix
+    (``probe.<id>.<zone>``, ``x.y.<id>.<zone>`` and ``<prefix>-<id>.<zone>`` all fired, while a
+    label under the bare zone ``<label>.<zone>`` produced an HTTP 200 from the catch-all resolver and
+    zero delivered interactions).  So the payload host, not the zone, is what a canary must be
+    prefixed with.  Three labels minimum, so a stray ``Server: oast.fun`` is never mistaken for one.
+    """
     for host in candidate_hosts(record):
-        parts = host.split(".")
-        if len(parts) >= 3:
-            return ".".join(parts[1:])
+        if len(host.split(".")) >= 3:
+            return host
     return ""
 
 
 def _domain_from_text(text: str) -> str:
-    """Interaction zone (``oast.fun``) from any text that mentions the assigned host.
-
-    The payload the platform hands out is ``<correlation-id>.<zone>``, and a minted canary is
-    ``<label>.<zone>`` — the zone is what turns a canary into a URL a target can actually fetch.
-    At least three labels are required so a stray ``Server: oast.fun`` cannot be mistaken for one.
-    """
+    """Payload host from any text that mentions it (payload store file, or client banner)."""
     for host in HOST_RE.findall(text or ""):
-        parts = host.lower().strip(".").split(".")
-        if len(parts) >= 3:
-            return ".".join(parts[1:])
+        host = host.lower().strip(".")
+        if len(host.split(".")) >= 3:
+            return host
     return ""
 
 
@@ -628,9 +640,35 @@ def _findings_for(events: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def mode_canary(args: argparse.Namespace) -> None:
-    store = MissionStore(_mission_dir(args.mission_dir))
-    session = _load_session(_artifacts_dir(store.mission_dir), args.server or "") or {}
+    mission_dir = _mission_dir(args.mission_dir)
+    store = MissionStore(mission_dir)
+    artifacts = _artifacts_dir(mission_dir)
+    session = _load_session(artifacts, args.server or "") or {}
     domain = args.domain or str(session.get("domain") or "")
+    listener_error = ""
+    if not domain and not args.no_listener:
+        # A canary without an interaction zone is a hostname nothing can resolve. Handing one to the
+        # planner reported "blind test issued" for a test that could never fire, so the listener is
+        # bootstrapped (or reused) here, bounded by --handshake-s, and the failure is reported when
+        # it cannot be — a label-only payload is still minted, it is simply marked incomplete.
+        # This leg runs inside a planner step budget, so it must not inherit a handshake wait long
+        # enough to eat the step: 3 s floor (a healthy platform hands out a payload in well under a
+        # second), 25 s ceiling.  The daemon leg keeps whatever budget it was given.
+        probe_args = argparse.Namespace(**vars(args))
+        probe_args.handshake_s = min(max(3.0, float(args.handshake_s)), 25.0)
+        try:
+            server, session = _open_session(probe_args, _client_binary(args.tools_root), artifacts)
+            domain = str(session.get("domain") or "")
+            store.upsert_oast_session(
+                args.mission_id,
+                server=server,
+                domain=domain,
+                tag=mission_tag(args.mission_id),
+                client_pid=int(session.get("pid") or 0),
+                status="active",
+            )
+        except OastError as exc:
+            listener_error = f"{exc.kind}: {exc.message}"
     try:
         minted = [
             new_canary(
@@ -647,6 +685,13 @@ def mode_canary(args: argparse.Namespace) -> None:
         _emit({"tool": "oast_daemon", "mode": "canary", "error_kind": exc.kind, "error": exc.message,
                "candidate_findings": [], "signals": {}}, 2)
     added = _register_canaries(store, args.mission_id, minted)
+    # "Live" is a claim about a process, not about a string: a domain read from a stale session file
+    # means nothing unless the client behind it is still running, and the planner keeps issuing blind
+    # tests for a dead listener otherwise.
+    listener_live = bool(domain) and _pid_alive(int(session.get("pid") or 0))
+    if domain and not listener_live:
+        listener_error = listener_error or (
+            f"listener for {domain} is not running any more (pid {int(session.get('pid') or 0)} is gone)")
     _emit({
         "tool": "oast_daemon",
         "mode": "canary",
@@ -654,6 +699,9 @@ def mode_canary(args: argparse.Namespace) -> None:
         "signals": {
             "canaries_issued": added,
             "domain_known": bool(domain),
+            "listener_live": listener_live,
+            "listener_error": listener_error,
+            "payload_incomplete": bool(not domain),
             "mission_tag": mission_tag(args.mission_id),
             "canary": minted[0]["canary"] if minted else "",
             "payload": minted[0]["payload"] if minted else "",
@@ -684,6 +732,7 @@ def mode_stop(args: argparse.Namespace) -> None:
                                   tag=str(session.get("tag") or ""), status="stopped")
     _emit({"tool": "oast_daemon", "mode": "stop", "candidate_findings": [],
            "signals": {"sessions_stopped": closed, "clients_terminated": stopped,
+                       "clients_survived": closed - stopped,
                        "events_recorded": store.count_oob_events(args.mission_id)}})
 
 
@@ -710,7 +759,12 @@ def _open_session(args: argparse.Namespace, binary: str, artifacts: Path) -> tup
     for server in _server_urls():
         session = _load_session(artifacts, server)
         pid = int(session.get("pid") or 0)
-        if session.get("domain") and pid and _pid_alive(pid):
+        # Reuse only a session that is *ours and provably alive*: an empty domain means the client
+        # never registered, a `stopped` status means a leg already closed it, and a recycled pid can
+        # belong to any process at all.  Attaching to such a session yields a listener that receives
+        # nothing while every leg reports it as live.
+        if (session.get("domain") and str(session.get("status") or "") == "active"
+                and _pid_alive(pid) and _looks_like_client(pid)):
             return server, session
         jsonl = artifacts / f"interactions-{re.sub(r'[^a-z0-9]', '', server.lower())[:40] or 'srv'}.jsonl"
         log = artifacts / f"client-{re.sub(r'[^a-z0-9]', '', server.lower())[:40] or 'srv'}.log"
@@ -765,15 +819,27 @@ def mode_daemon(args: argparse.Namespace) -> None:
     unmatched = 0
     duplicate = 0
     deadline = time.monotonic() + max(5.0, args.budget_s)
-    active = _active_canaries(store, args.mission_id)
     own_tag = mission_tag(args.mission_id)
+    # Evidence, not intent, decides what is still outstanding: the file cursor may only advance past
+    # records this process actually finished handling.  A batch interrupted by a database error is
+    # therefore re-read by the next leg, where the rows already inserted are absorbed by the
+    # uniqueness constraint and the missing ones are finally correlated.
+    safe_offset = offset
     # Seeds the duplicate class across process boundaries: a callback correlated by an earlier
     # invocation is not "an unmatched canary still waiting", it is evidence we already have.
     consumed = _recorded_labels(store, args.mission_id)
+    active = {k: v for k, v in _active_canaries(store, args.mission_id).items() if k not in consumed}
     newly_consumed: set[str] = set()
     try:
         while time.monotonic() < deadline:
             records, offset = _iter_new_records(jsonl, offset)
+            if records:
+                # Canaries are minted by other legs while this listener is running, and a canary
+                # issued after this process started was not in the opening snapshot: without the
+                # refresh a callback that arrived for it is filed as "our own unknown traffic" and
+                # lost.  Already-recorded labels stay excluded so a re-read batch cannot re-report.
+                fresh = _active_canaries(store, args.mission_id)
+                active = {k: v for k, v in fresh.items() if k not in consumed} | active
             for record in records:
                 protocol = str(record.get("protocol") or "").lower()
                 if protocol in ("registration", "session", "registered"):
@@ -811,11 +877,12 @@ def mode_daemon(args: argparse.Namespace) -> None:
                     active.pop(label, None)
                     consumed.add(label)
                     newly_consumed.add(label)
+            safe_offset = offset
             if events and not args.stay:
                 break
             time.sleep(args.poll_interval_s)
     finally:
-        session["offset"] = offset
+        session["offset"] = safe_offset
         _save_session(artifacts, server, session)
         _consume_canaries(store, args.mission_id, newly_consumed)
         if not args.stay and args.stop_when_done:
@@ -872,6 +939,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--poll-window-s", type=float, default=45.0)
     parser.add_argument("--poll-interval-s", type=float, default=1.0)
     parser.add_argument("--handshake-s", type=float, default=20.0)
+    parser.add_argument("--no-listener", action="store_true",
+                        help="--mode canary: mint label-only canaries without starting a listener")
     parser.add_argument("--tools-root", default=os.environ.get("REDLOOM_TOOLS_ROOT", ""))
     parser.add_argument("--stay", action="store_true", help="keep polling for the whole budget even after a hit")
     parser.add_argument("--stop-when-done", action="store_true", help="terminate the client when the window closes")
