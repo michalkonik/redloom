@@ -87,15 +87,15 @@ class _FakeSmartRouter:
     def __init__(self, handler) -> None:
         self._handler = handler
         self.config = SimpleNamespace(base_url="http://127.0.0.1:8080/v1")
-        self.role_assignments = {"orchestrator": "qwen3.8-flash-next-uncensored"}
+        self.role_assignments = {"orchestrator": "deepseek-v4.1-flash-tp4"}
         self.single_model_mode = False
         self.calls: list[dict[str, Any]] = []
 
     def get_model_for_role(self, role: str) -> str:
-        return "qwen3.8-flash-next-uncensored"
+        return "deepseek-v4.1-flash-tp4"
 
     def get_cached_models(self) -> list[dict[str, Any]]:
-        return [{"id": "qwen3.8-flash-next-uncensored", "loaded": True}]
+        return [{"id": "deepseek-v4.1-flash-tp4", "loaded": True}]
 
     def get_parallel_capacity(self) -> dict[str, int]:
         return {"max_parallel_llm_instances": 2, "max_parallel_agents": 4, "slots_per_llm": 2}

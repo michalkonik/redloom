@@ -31,7 +31,7 @@ Env knobs:
 - BH_STRIX_BIN (default ~/.tools/venvs/strix/bin/strix)
 - BH_STRIX_REQUIRE_DOCKER=0 to skip the docker precheck (unit tests/CI)
 - BH_STRIX_SKIP_RESOURCE_GUARD=1 to skip host RAM check (unit tests/CI)
-- STRIX_LLM (default openai/qwen3.8-flash-next-uncensored-2)
+- STRIX_LLM (default openai/deepseek-v4.1-flash-tp4)
 - LLM_API_BASE (default http://127.0.0.1:8080/v1)
 - LLM_API_KEY (default local-llama-swap)
 - STRIX_API_TYPE (default chat_completions)
@@ -57,7 +57,7 @@ from urllib.parse import urljoin, urlparse
 
 USER_AGENT_NOTE = "redloom strixctl"
 DEFAULT_STRIX_BIN = "~/.tools/venvs/strix/bin/strix"
-DEFAULT_STRIX_LLM = "openai/qwen3.8-flash-next-uncensored-2"
+DEFAULT_STRIX_LLM = "openai/deepseek-v4.1-flash-tp4"
 DEFAULT_LLM_API_BASE = "http://127.0.0.1:8080/v1"
 DEFAULT_LLM_API_KEY = "dummy"
 DEFAULT_STRIX_API_TYPE = "chat_completions"

@@ -184,10 +184,10 @@ class LlamaSwapRouter:
                         f"Utility model '{assigned}' evicts other loaded models; routing to '{orch_model}' to prevent RAM thrashing.",
                         component="llm_router",
                         details={"assigned_utility": assigned, "routed_to": orch_model},
-                        remediation_hint="Use qwen3.8-flash-next-uncensored (or a co-grouped pool model) to avoid evicting the primary LLM.",
+                        remediation_hint="Use deepseek-v4.1-flash-tp4 (or a co-grouped pool model) to avoid evicting the primary LLM.",
                     )
                 return orch_model
-        # If a secondary parallel instance (e.g. qwen3.8-flash-next-uncensored-2) is assigned
+        # If a secondary parallel instance (e.g. deepseek-v4.1-flash-tp4) is assigned
         # but not discovered on this host's llama-swap, fall back cleanly to the primary flagship.
         if self._discovered_models and assigned != orch_model:
             known_ids = {m.id for m in self._discovered_models}

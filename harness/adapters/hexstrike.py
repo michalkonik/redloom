@@ -168,6 +168,14 @@ class HexStrikeAdapter(BuiltinProbeAdapter):
 
         return [subcommand, *clean_flags]
 
+    def dropped_builtin_args(self, target: str, args: list[str]) -> list[str]:
+        """Tokens the HexStrike sanitizer will discard (used by the runner's arg-drop ledger)."""
+        try:
+            clean = self._sanitize_hexstrike_args(target, args)
+        except Exception:
+            return []
+        return [str(tok) for tok in args if str(tok) not in clean]
+
     def build_command(
         self,
         target: str,

@@ -322,14 +322,14 @@ def test_whitebox_audit_command_building_routes_to_local_llama_swap(tmp_path: Pa
         env_overrides={
             "OPENAI_API_BASE": "http://127.0.0.1:8080/v1",
             "OPENAI_API_KEY": "local-key",
-            "HARNESS_LLM_MODEL": "qwen3.8-flash-next-uncensored-2",
+            "HARNESS_LLM_MODEL": "deepseek-v4.1-flash-tp4",
         },
     )
     assert cmd[:3] == [sys.executable, "-m", "harness.adapters.whitebox_audit"]
     assert str(src_dir) in cmd
     assert "--analyze" in cmd and "app/routes.py" in cmd
     assert env["OPENAI_BASE_URL"] == "http://127.0.0.1:8080/v1"
-    assert env["OPENAI_MODEL"] == "qwen3.8-flash-next-uncensored-2"
+    assert env["OPENAI_MODEL"] == "deepseek-v4.1-flash-tp4"
     assert env["OPENAI_API_KEY"] == "local-key"
 
 

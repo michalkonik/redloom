@@ -146,7 +146,11 @@ class LearningRatchet:
         verified_findings: list[VerifiedFinding],
     ) -> str:
         fallback = self.deterministic_lesson(outcome, result, component, verified_findings)
-        if self.router is None:
+        # Economics: a cheap deterministic lesson already carries the concrete outcome for
+        # NO_SIGNAL/SIGNAL_GAIN/AUTH_REQUIRED/SYNTAX/TIMEOUT/WAF. Spend LLM tokens only on
+        # proofs (PROOF_A/PROOF_B), where the strategic lesson materially shapes chaining;
+        # prior live logs spent 264 utility_compactor calls for 269 tries and 4.8M tokens.
+        if self.router is None or outcome not in (OutcomeClass.PROOF_A, OutcomeClass.PROOF_B):
             return fallback
         try:
             resp = await self.router.chat(
@@ -169,7 +173,7 @@ class LearningRatchet:
                     },
                 ],
                 temperature=0.1,
-                max_tokens=256,
+                max_tokens=180,
             )
             text = redact_secrets_in_text(resp.content.strip().replace("\n", " "))
             if 15 <= len(text) <= 320 and not self.router.is_refusal(text):

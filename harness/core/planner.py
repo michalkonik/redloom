@@ -14,7 +14,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from harness.adapters.registry import AdapterRegistry
 from harness.core.coverage import CoverageMatrix
@@ -79,13 +81,24 @@ TECHNIQUE_TIERS: dict[str, list[tuple[str, list[str], RiskLevel, str]]] = {
         ("testssl", ["--ellipticcurves", "--compression", "--http2"], RiskLevel.PASSIVE, "curves/compression/ALPN depth"),
     ],
     "web_recon": [
-        ("http_probe", ["--mode", "recon", "--depth", "1"], RiskLevel.LOW, "shallow route map"),
+        ("httpx", ["-json", "-tech-detect", "-status-code", "-silent", "--timeout", "10", "-retries", "1"],
+         RiskLevel.LOW, "live HTTPX endpoint/status/tech/WAF fingerprint (one request chain)"),
+        ("katana", ["-u", "{target}", "-d", "2", "-jsonl", "-silent", "--timeout", "15"],
+         RiskLevel.LOW, "stateful katana crawl to depth 2 (JS + link extraction)"),
+        ("ffuf", ["-u", "{target}/FUZZ", "-w", "{wordlist}", "-mc", "200,204,301,302,307,401,403,429",
+                  "-t", "10", "-timeout", "10", "-silent"], RiskLevel.LOW,
+         "bounded content discovery with a small common wordlist"),
+        ("arjun", ["-u", "{target}", "--stable", "--rate-limit", "5", "-T", "15"],
+         RiskLevel.LOW, "parameter mining on the root URL (method-aware, no large wordlist)"),
+        ("subfinder", ["-d", "{host}", "-silent", "-timeout", "20"],
+         RiskLevel.PASSIVE, "passive subdomain enumeration for wildcard targets"),
+        ("wafw00f", ["-a", "-f", "json"], RiskLevel.PASSIVE, "WAF fingerprint + vendor detection"),
+        ("whatweb", ["-a", "1"], RiskLevel.PASSIVE, "technology fingerprint including headers/libs"),
+        ("http_probe", ["--mode", "recon", "--depth", "1"], RiskLevel.LOW, "shallow built-in route map"),
         ("hexstrike_ai", ["invoke", "analyze_target"], RiskLevel.LOW, "HexStrike AI target profiling & tech/route analysis"),
         ("js_reverse", ["--max-bundles", "25"], RiskLevel.LOW, "static JS bundle & sourcemap route/API extraction"),
-        ("http_probe", ["--mode", "recon", "--depth", "3", "--stealth"], RiskLevel.LOW,
-        "same recon pass at a slower rate (--depth is accepted but does not deepen the walk)"),
-        ("http_probe", ["--mode", "headers"], RiskLevel.PASSIVE,
-        "one plain GET whose headers you read yourself (no built-in header analysis; evidence, never a finding)"),
+        ("http_probe", ["--mode", "recon", "--depth", "2"], RiskLevel.LOW,
+         "second built-in route map at depth 2 for link/script extraction"),
     ],
     "web_spa": [
         ("js_reverse", ["--max-bundles", "30"], RiskLevel.LOW, "static JS bundle & sourcemap reverse-engineering (WAF-safe)"),
@@ -102,32 +115,105 @@ TECHNIQUE_TIERS: dict[str, list[tuple[str, list[str], RiskLevel, str]]] = {
         ("nuclei", ["-tags", "websocket,sse,debug"], RiskLevel.LOW, "non-HTTP protocol templates"),
     ],
     "web_probe": [
-        ("http_probe", ["--mode", "auth_diff"], RiskLevel.INTRUSIVE,
-        "one plain GET - http_probe implements no auth diff; autorize_engine / auth_fuzz are the real differential"),
-        ("hexstrike_ai", ["invoke", "business_logic_workflow"], RiskLevel.LOW, "HexStrike AI structured business-logic & auth workflow"),
         ("autorize", [], RiskLevel.LOW, "automated multi-account authorization differential oracle"),
         ("jwt_tool", [], RiskLevel.LOW, "JWT alg:none / kid / weak-secret audit"),
-        ("http_probe", ["--mode", "idor_check"], RiskLevel.INTRUSIVE,
-        "one plain GET - no IDOR logic inside http_probe; autorize_engine proves the cross-identity read"),
+        ("auth_fuzz", ["--mode", "bola"], RiskLevel.LOW,
+         "two-identity BOLA/IDOR differential oracle with GET read-back proof"),
         ("hexstrike_ai", ["invoke", "jwt_analyzer"], RiskLevel.LOW, "HexStrike AI JWT & session posture audit"),
+        ("hexstrike_ai", ["invoke", "business_logic_workflow"], RiskLevel.LOW,
+         "HexStrike AI structured business-logic & auth workflow"),
+        ("http_probe", ["--mode", "headers"], RiskLevel.PASSIVE,
+         "plain GET capture to inspect auth headers/cookies for the chaining LLM"),
+        ("auth_fuzz", ["--mode", "bootstrap", "--allow-write"], RiskLevel.INTRUSIVE,
+         "identity bootstrap from env creds/openapi/JS discovery/register/login"),
     ],
     "web_sqli": [
-        ("http_probe", ["--mode", "sqli_check", "--attempt", "1"], RiskLevel.INTRUSIVE,
-        "one plain GET per attempt - http_probe injects nothing; sqlmap is the tool that proves injection"),
-        ("http_probe", ["--mode", "sqli_check", "--attempt", "2"], RiskLevel.INTRUSIVE,
-        "repeat plain GET to widen the capture (no payload is sent)"),
-        ("http_probe", ["--mode", "sqli_check", "--attempt", "3"], RiskLevel.INTRUSIVE,
-        "repeat plain GET against another captured parameter"),
-        ("http_probe", ["--mode", "sqli_check", "--attempt", "4", "--stealth"], RiskLevel.INTRUSIVE,
-        "low-rate repeat of the same plain request - no encoding bypass is applied"),
+        ("sqlmap", [], RiskLevel.INTRUSIVE,
+         "sqlmap deterministic boolean/error/time injection probe on the target URL and its parameters"),
+        ("sqlmap", ["--level", "2", "--risk", "1", "--forms", "--batch"], RiskLevel.INTRUSIVE,
+         "widened parameter/form coverage at level 2, risk 1"),
+        ("sqlmap", ["--level", "2", "--risk", "2", "--threads", "2", "--batch"], RiskLevel.INTRUSIVE,
+         "risk-2 payload set for filtered/double-quoted sinks"),
+        ("sqlmap", ["--level", "1", "--risk", "2", "--crawl", "2", "--batch"], RiskLevel.INTRUSIVE,
+         "bounded crawl (depth 2) to find injectable links/forms before probing"),
+        ("sqlmap", ["--level", "2", "--risk", "2", "--technique", "B", "--batch"], RiskLevel.INTRUSIVE,
+         "Boolean-based blind technique sweep (stable differential oracle)"),
+        ("sqlmap", ["--level", "1", "--risk", "3", "--batch"], RiskLevel.INTRUSIVE,
+         "risk-3 payload sweep for heavily filtered sinks"),
     ],
     "api_surface": [
+        ("httpx", ["-json", "-tech-detect", "-status-code", "-silent", "--timeout", "10"],
+         RiskLevel.LOW, "HTTPX API root + status/tech fingerprint"),
         ("hexstrike_ai", ["invoke", "api_schema_analyzer"], RiskLevel.LOW, "HexStrike AI OpenAPI/Swagger/REST schema analysis"),
         ("hexstrike_ai", ["invoke", "graphql_scanner"], RiskLevel.LOW, "HexStrike AI GraphQL introspection & schema audit"),
         ("schemathesis", [], RiskLevel.LOW, "property-based OpenAPI/GraphQL fuzzing with strict RPS cap"),
         ("js_reverse", ["--max-bundles", "25"], RiskLevel.LOW, "extract hidden REST/GraphQL endpoints from JS bundles"),
+        ("katana", ["-u", "{target}", "-d", "3", "-jsonl", "-silent", "--timeout", "20"],
+         RiskLevel.LOW, "depth-3 route/API discovery for REST/GraphQL endpoints"),
+        ("ffuf", ["-u", "{target}/api/FUZZ", "-w", "{wordlist}", "-mc", "200,201,204,301,302,401,403",
+                  "-t", "10", "-timeout", "10", "-silent"], RiskLevel.LOW,
+         "bounded API path discovery under /api/FUZZ"),
+        ("arjun", ["-u", "{target}", "--stable", "--rate-limit", "5", "-T", "15"],
+         RiskLevel.LOW, "API parameter mining on discovered routes"),
         ("http_probe", ["--mode", "api_enum", "--depth", "1"], RiskLevel.LOW,
-        "one plain GET of an api root (mode inert) - js_reverse / schemathesis turn a found schema into findings"),
+         "plain GET API-root enumeration helper (mode inert; js_reverse/schemathesis prove schema findings)"),
+    ],
+    "web_xss": [
+        ("dalfox", ["url", "{target}", "--deep-domxss", "--format", "json", "--worker", "2", "--timeout", "15"],
+         RiskLevel.INTRUSIVE, "dalfox deep DOM-XSS + reflected XSS scan with JSON evidence"),
+        ("dalfox", ["url", "{target}", "--format", "json", "--worker", "1", "--timeout", "10"],
+         RiskLevel.INTRUSIVE, "fast single-worker reflected-XSS sweep"),
+        ("dalfox", ["url", "{target}", "--deep-domxss", "--format", "jsonl", "--timeout", "20"],
+         RiskLevel.INTRUSIVE, "deeper DOM-XSS/reflected-XSS scan (second payload set)"),
+        ("hexstrike_ai", ["invoke", "vuln_hunting_workflow"], RiskLevel.LOW,
+         "HexStrike AI XSS/injection workflow for discovered parameters"),
+    ],
+    "web_injection": [
+        ("commix", ["-u", "{target}", "--batch", "--level", "1"],
+         RiskLevel.INTRUSIVE, "commix command-injection probe on the target URL/parameters"),
+        ("commix", ["-u", "{target}", "--batch", "--level", "2", "--random-agent"],
+         RiskLevel.INTRUSIVE, "level-2 commix probe with randomized UA"),
+        ("commix", ["-u", "{target}", "--batch", "--level", "3", "--delay", "1"],
+         RiskLevel.INTRUSIVE, "slow level-3 commix sweep"),
+    ],
+    "web_fuzz": [
+        ("ffuf", ["-u", "{target}/FUZZ", "-w", "{wordlist}", "-mc", "200,204,301,302,307,401,403",
+                  "-t", "10", "-timeout", "10", "-silent"], RiskLevel.LOW,
+         "bounded wordlist content discovery"),
+        ("arjun", ["-u", "{target}", "--stable", "--rate-limit", "5", "-T", "15"],
+         RiskLevel.LOW, "parameter mining"),
+        ("katana", ["-u", "{target}", "-d", "2", "-jsonl", "-silent", "--timeout", "15"],
+         RiskLevel.LOW, "link/JS crawl to find fuzzable routes"),
+    ],
+    "web_auth": [
+        ("jwt_tool", [], RiskLevel.LOW, "JWT alg:none/kid/secret audit"),
+        ("auth_fuzz", ["--mode", "bola"], RiskLevel.LOW, "two-identity authorization differential"),
+        ("autorize", [], RiskLevel.LOW, "automated authorization differential oracle"),
+        ("auth_fuzz", ["--mode", "bootstrap", "--allow-write"], RiskLevel.INTRUSIVE, "identity bootstrap"),
+        ("hexstrike_ai", ["invoke", "jwt_analyzer"], RiskLevel.LOW, "HexStrike AI JWT posture"),
+    ],
+    "api_schema": [
+        ("schemathesis", [], RiskLevel.LOW, "property-based OpenAPI/GraphQL schema fuzzing"),
+        ("hexstrike_ai", ["invoke", "api_schema_analyzer"], RiskLevel.LOW, "OpenAPI/Swagger schema analysis"),
+        ("hexstrike_ai", ["invoke", "graphql_scanner"], RiskLevel.LOW, "GraphQL introspection/schema audit"),
+        ("js_reverse", ["--max-bundles", "25"], RiskLevel.LOW, "extract API schemas/endpoints from JS"),
+        ("httpx", ["-json", "-tech-detect", "-status-code", "-silent", "--timeout", "10"],
+         RiskLevel.LOW, "schema endpoint discovery"),
+    ],
+    "business_logic": [
+        ("auth_fuzz", ["--mode", "logic_abuse", "--allow-write"], RiskLevel.INTRUSIVE,
+         "coupon replay/checkout tampering read-back oracle"),
+        ("auth_fuzz", ["--mode", "mass_assign", "--allow-write"], RiskLevel.INTRUSIVE,
+         "mass assignment + read-back/restore oracle"),
+        ("autorize", [], RiskLevel.LOW, "authorization differential oracle"),
+        ("hexstrike_ai", ["invoke", "business_logic_workflow"], RiskLevel.LOW, "business-logic workflow"),
+        ("http_replay", [], RiskLevel.INTRUSIVE, "targeted replay of state-changing requests"),
+    ],
+    "waf": [
+        ("wafw00f", ["-a", "-f", "json"], RiskLevel.PASSIVE, "WAF fingerprint + vendor detection"),
+        ("httpx", ["-json", "-tech-detect", "-status-code", "-silent", "--timeout", "10"],
+         RiskLevel.LOW, "edge/CDN/WAF header fingerprint"),
+        ("nuclei", ["-tags", "waf", "-jsonl"], RiskLevel.LOW, "WAF/edge detection templates"),
     ],
     "database": [
         ("db_client", ["--check-banner"], RiskLevel.INTRUSIVE,
@@ -217,16 +303,35 @@ TECHNIQUE_TIERS: dict[str, list[tuple[str, list[str], RiskLevel, str]]] = {
     # --- Deep exploitation via detached Strix/Shannon agent teams & HexStrike specialist workflows ---
     "deep_exploit": [
         ("strixctl", ["start"], RiskLevel.INTRUSIVE, "spawn detached Strix quick scan (docker sandbox, local router model, wall-clock capped)"),
+        ("hexstrike_ai", ["invoke", "business_logic_workflow"], RiskLevel.LOW, "HexStrike AI business-logic & auth-bypass workflow"),
         ("hexstrike_ai", ["invoke", "vuln_hunting_workflow"], RiskLevel.LOW, "HexStrike AI multi-tool vulnerability hunting workflow"),
         ("strixctl", ["status"], RiskLevel.LOW, "poll the running Strix scan (liveness + wall-clock enforcement, no network)"),
         ("strixctl", ["collect"], RiskLevel.LOW, "ingest finished Strix run: PoC-backed findings -> TIER_A candidates"),
-        ("hexstrike_ai", ["invoke", "business_logic_workflow"], RiskLevel.LOW, "HexStrike AI business-logic & auth-bypass workflow"),
         ("shannonctl", ["start"], RiskLevel.INTRUSIVE, "spawn detached Shannon white-box/gray-box exploit verification when source/sourcemaps are available"),
         ("strixctl", ["start", "--scan-mode", "standard", "--max-turns", "120", "--skills", "idor,mass_assignment"], RiskLevel.INTRUSIVE, "deeper Strix engagement after a lead was found (skills preloaded, more turns)"),
     ],
 }
 
 CONFIGS_PER_TIER = 2
+
+
+def _expand_placeholders(args: list[str], target: str) -> list[str]:
+    """Materialize target/host/wordlist placeholders for generic CLI adapters.
+
+    Generic CLI tools such as katana/ffuf/arjun/dalfox need their target embedded next to a
+    flag (or after a subcommand); substituting it here keeps the command hash deterministic
+    and avoids the generic adapter appending a stray positional argument after the URL value.
+    """
+    parsed = urlparse(target if "://" in target else f"//{target}")
+    host = str(parsed.hostname or target)
+    wordlist = str(Path("~/.tools/wordlists/SecLists/Discovery/Web-Content/common.txt").expanduser())
+    out: list[str] = []
+    for arg in args:
+        a = str(arg)
+        a = a.replace("{target}", target).replace("{host}", host).replace("{wordlist}", wordlist)
+        a = a.replace("{data}", "")
+        out.append(a)
+    return [a for a in out if a != ""]
 
 
 def _tiered_variation(layer: str, tier: int, attempt_idx: int) -> tuple[str, list[str], RiskLevel, str] | None:
@@ -386,7 +491,7 @@ class HypothesisPlanner:
         candidates.sort(key=score, reverse=True)
         return candidates[0]
 
-    def seed_from_coverage(self, mission_id: str, *, target: str) -> list[int]:
+    def seed_from_coverage(self, mission_id: str, *, target: str, max_attempts: int = 11) -> list[int]:
         """Seed one tier-1 hypothesis per APPLICABLE coverage area (area-by-area queue)."""
         matrix = CoverageMatrix(self.store)
         existing = {str(h["component"]) for h in self.store.list_hypotheses(mission_id)}
@@ -403,6 +508,7 @@ class HypothesisPlanner:
                 component=component,
                 layer=str(row["layer"]),
                 priority=float(row["priority"]),
+                max_attempts=max_attempts,
                 tier=1,
                 rationale=f"Coverage area {row['area_key']}: every plausibly vulnerable area is tested one by one.",
             )
@@ -871,7 +977,7 @@ class HypothesisPlanner:
             variation = None
         if variation is not None:
             tool, args, risk, hint = variation
-            args = list(args)
+            args = _expand_placeholders(list(args), target)
             has_waf_lesson = any(
                 "waf" in str(l["lesson_text"]).lower() or "rate" in str(l["lesson_text"]).lower() for l in lessons
             )
@@ -966,6 +1072,7 @@ class HypothesisPlanner:
                 cleaned_args.append(tok)
                 ai += 1
             args = cleaned_args
+            args = _expand_placeholders(args, target)
             if waf_limited and layer in ("web_recon", "web_cve", "web_probe", "web_sqli", "api_surface"):
                 args = self._apply_stealth(tool, args)
                 risk = RiskLevel.LOW
@@ -1015,6 +1122,14 @@ class HypothesisPlanner:
             lessons=lessons,
             mission_id=mission_id,
         )
+
+        # Deterministic-first execution: every curated layer entry is a genuinely different
+        # READY tool/config, so returning the first novel candidate guarantees installed
+        # tools/harnesses (katana, ffuf, arjun, sqlmap, dalfox, commix, subfinder, schemathesis,
+        # hexstrike, strix, shannon) are exercised. The LLM plans only once the deterministic
+        # genealogy is exhausted/blocked, when it can target discovered endpoints and parameters.
+        if novel:
+            return novel[0]
 
         if self.router is not None:
             try:
@@ -1112,8 +1227,6 @@ class HypothesisPlanner:
             except Exception:
                 pass
 
-        if novel:
-            return novel[0]
         return self._deterministic_plan(
             hypothesis, target, past_tries, lessons, blocked_tools=blocked_tools
         )

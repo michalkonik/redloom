@@ -5,7 +5,7 @@ HackenProof, HackerOne, Bugcrowd, and generic program pages, plus optional
 operator-attached policy text), extracts scope, financial reward qualification
 matrices, strict disqualification/legal guardrails, and recommended `redloom`
 configuration, and persists `bounties/<slug>.md` inside the private vault repository
-(`michalkonik/bounties-hunter-vault`).
+(`michalkonik/redloom-vault`).
 """
 
 from __future__ import annotations

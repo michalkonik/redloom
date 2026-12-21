@@ -26,36 +26,38 @@ def test_host_doctor_never_picks_evicting_gemma_model() -> None:
                 "bielik-11b",
                 "gemma-4-26b-a4b",
                 "gemma-4-26b-a4b-pool",
-                "qwen3.8-flash-next-uncensored",
+                "deepseek-v4.1-flash-tp4",
             ],
             "model_details": [
                 {"id": "bielik-11b", "description": "Polish model. Unloads everything else."},
                 {"id": "gemma-4-26b-a4b", "description": "Starts in ~20 s. Unloads everything else."},
                 {"id": "gemma-4-26b-a4b-pool", "description": "Group pedro with flash-unc on 0+1."},
-                {"id": "qwen3.8-flash-next-uncensored", "description": "Flagship uncensored model. Group pedro."},
+                {"id": "deepseek-v4.1-flash-tp4", "description": "Flagship uncensored model. Group pedro."},
             ],
             "reachable": True,
         }
     ]
     rec = HostDoctor.calibrate_config_for_host(60.5, detected)
-    assert rec["llm"]["primary_model"] == "qwen3.8-flash-next-uncensored"
-    assert rec["llm"]["utility_model"] == "gemma-4-26b-a4b-pool"
+    assert rec["llm"]["primary_model"] == "deepseek-v4.1-flash-tp4"
+    # DeepSeek-V4.1-Flash-TP4 is exclusive: utility must stay on the primary (one loaded instance),
+    # never a co-grouped Gemma pool that would force a model reload/evict.
+    assert rec["llm"]["utility_model"] == "deepseek-v4.1-flash-tp4"
 
     # When NO pool model exists, must fall back to primary_model instead of evicting gemma-4-26b-a4b!
     detected_no_pool = [
         {
             "provider": "llama-swap",
             "base_url": "http://127.0.0.1:8080/v1",
-            "models": ["gemma-4-26b-a4b", "qwen3.8-flash-next-uncensored"],
+            "models": ["gemma-4-26b-a4b", "deepseek-v4.1-flash-tp4"],
             "model_details": [
                 {"id": "gemma-4-26b-a4b", "description": "Unloads everything else."},
-                {"id": "qwen3.8-flash-next-uncensored", "description": "Flagship uncensored model."},
+                {"id": "deepseek-v4.1-flash-tp4", "description": "Flagship uncensored model."},
             ],
             "reachable": True,
         }
     ]
     rec2 = HostDoctor.calibrate_config_for_host(60.5, detected_no_pool)
-    assert rec2["llm"]["utility_model"] == "qwen3.8-flash-next-uncensored"
+    assert rec2["llm"]["utility_model"] == "deepseek-v4.1-flash-tp4"
 
 
 @pytest.mark.asyncio
@@ -70,7 +72,7 @@ async def test_router_avoids_evicting_utility_model_and_handles_reasoning_conten
                 json={
                     "data": [
                         {"id": "gemma-4-26b-a4b", "description": "Unloads everything else."},
-                        {"id": "qwen3.8-flash-next-uncensored", "description": "Flagship uncensored."},
+                        {"id": "deepseek-v4.1-flash-tp4", "description": "Flagship uncensored."},
                     ]
                 },
             )
@@ -111,7 +113,7 @@ async def test_router_avoids_evicting_utility_model_and_handles_reasoning_conten
         await router.discover_models()
 
         # Must avoid evicting gemma-4-26b-a4b and route to orchestrator instead
-        assert router.get_model_for_role("utility_compactor") == "qwen3.8-flash-next-uncensored"
+        assert router.get_model_for_role("utility_compactor") == "deepseek-v4.1-flash-tp4"
         assert any(e["event_code"] == "LLM_EVICTING_MODEL_AVOIDED" for e in ev.read_events())
 
         # Structured JSON call recovers from empty content + finish_reason=length
@@ -209,7 +211,7 @@ async def test_flexible_chat_qa_discovery_and_auto_mission_start(tmp_path: Path)
 
     def mock_llm(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/models"):
-            return httpx.Response(200, json={"data": [{"id": "qwen3.8-flash-next-uncensored"}]})
+            return httpx.Response(200, json={"data": [{"id": "deepseek-v4.1-flash-tp4"}]})
         return httpx.Response(
             200,
             json={
@@ -357,7 +359,7 @@ async def test_stagnation_escalation_cap_terminates_degenerate_mission(tmp_path:
 
     async def mock_llm(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/models"):
-            return httpx.Response(200, json={"data": [{"id": "qwen3.8-flash-next-uncensored"}]})
+            return httpx.Response(200, json={"data": [{"id": "deepseek-v4.1-flash-tp4"}]})
         return httpx.Response(
             200,
             json={"choices": [{"finish_reason": "stop", "message": {"content": "no new ideas to add"}}]},

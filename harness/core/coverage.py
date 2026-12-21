@@ -34,6 +34,8 @@ AREA_CATALOG: tuple[AreaSpec, ...] = (
     AreaSpec("web-cve", "web_cve", "Known CVEs / KEV / misconfigurations in web stack and firmware", 93.0, ("url", "host")),
     AreaSpec("web-auth", "web_probe", "Authentication, authorization, sessions, JWT, IDOR/BOLA", 92.0, ("url",)),
     AreaSpec("web-injection", "web_sqli", "SQL injection and injection-class flaws across parameters", 86.0, ("url",)),
+    AreaSpec("web-xss", "web_xss", "Reflected/DOM/stored XSS proven by dalfox/katana payload evidence", 90.0, ("url",)),
+    AreaSpec("web-command-injection", "web_injection", "Command injection and interpreter injection via commix/nuclei/SQLi chains", 89.0, ("url",)),
     AreaSpec("api-surface", "api_surface", "API enumeration (openapi/swagger/graphql), versioned endpoints, mass assignment", 84.0, ("url",)),
     AreaSpec("db-exposure", "database", "Directly exposed database ports, auth posture, excessive grants", 91.0, ("host", "subnet")),
     AreaSpec("host-os", "host_cve", "Host/OS packages, kernel CVEs, container image vulnerabilities", 80.0, ("host",)),
@@ -98,7 +100,7 @@ class CoverageMatrix:
             applicable = target_kind in area.applies_to
             reason = ""
             if not applicable:
-                if area.area_key in ("web-recon", "web-cve", "web-auth", "web-injection", "api-surface", "subdomain-exposure", "side-door-portals", "api-exhaustion") and has_http:
+                if area.area_key in ("web-recon", "web-cve", "web-auth", "web-injection", "web-xss", "web-command-injection", "api-surface", "subdomain-exposure", "side-door-portals", "api-exhaustion") and has_http:
                     applicable = True  # HTTP evidence promotes web areas even for host targets
                     reason = "Applicable: HTTP service discovered."
                 elif area.area_key == "host-os" and target_kind in ("host", "local_path"):

@@ -53,7 +53,7 @@ def test_antibot_detection_never_bypasses() -> None:
 def test_bounty_document_creation_and_vault_git_sync(tmp_path: Path, monkeypatch) -> None:
     bare_remote = tmp_path / "vault.git"
     subprocess.run(["git", "init", "--bare", str(bare_remote)], check=True, capture_output=True)
-    local_repo = tmp_path / "bounties-hunter-vault"
+    local_repo = tmp_path / "redloom-vault"
     subprocess.run(["git", "clone", str(bare_remote), str(local_repo)], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(local_repo), "config", "user.email", "test@example.local"], check=True)
     subprocess.run(["git", "-C", str(local_repo), "config", "user.name", "tester"], check=True)

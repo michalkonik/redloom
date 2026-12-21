@@ -232,4 +232,4 @@ def test_planner_tier_rows_do_not_promise_inert_arguments() -> None:
             prose = " | ".join([*contract.useless_when, *contract.notes])
             for flag in inert:
                 assert flag in prose, (tool, flag, "flag not named in the contract prose")
-    assert checked >= 15, checked
+    assert checked >= 12, checked

@@ -39,35 +39,32 @@ def test_markdown_brain_get_playbook_exists_and_truncates() -> None:
 
 
 def test_128gb_qwen38_parallel_config_and_autonomous_default() -> None:
-    """Verify Qwen3.8 prioritization over Gemma, 2-LLM/4-agent parallel pool, and autonomous default."""
+    """Verify DeepSeek-V4.1-Flash-TP4 exclusive single-instance config and autonomous default."""
     cfg = load_config()
     assert cfg.mission.default_autonomy_mode == "autonomous"
-    assert cfg.llm.roles.orchestrator == "qwen3.8-flash-next-uncensored"
-    assert cfg.llm.roles.utility_compactor == "qwen3.8-flash-next-uncensored"
-    assert cfg.llm.roles.strix == "qwen3.8-flash-next-uncensored-2"
-    assert cfg.llm.roles.shannon == "qwen3.8-flash-next-uncensored-2"
+    assert cfg.llm.roles.orchestrator == "deepseek-v4.1-flash-tp4"
+    assert cfg.llm.roles.utility_compactor == "deepseek-v4.1-flash-tp4"
+    assert cfg.llm.roles.strix == "deepseek-v4.1-flash-tp4"
+    assert cfg.llm.roles.shannon == "deepseek-v4.1-flash-tp4"
     assert "gemma" not in cfg.llm.roles.utility_compactor.lower()
-    assert cfg.llm.max_parallel_llm_instances == 2
-    assert cfg.llm.max_parallel_agents == 4
+    assert cfg.llm.max_parallel_llm_instances == 1
+    assert cfg.llm.max_parallel_agents == 2
     assert cfg.resource_guard.green_max_concurrency >= 3
 
     router = LlamaSwapRouter(cfg.llm)
-    router._discovered_models = [
-        DiscoveredModel(id="qwen3.8-flash-next-uncensored", status="loaded"),
-        DiscoveredModel(id="qwen3.8-flash-next-uncensored-2", status="unloaded"),
-    ]
+    router._discovered_models = [DiscoveredModel(id="deepseek-v4.1-flash-tp4", status="loaded")]
     cap = router.get_parallel_capacity()
-    assert cap["active_llm_instances"] == 2
-    assert cap["max_parallel_agents"] == 4
-    assert cap["secondary_available"] is True
-    assert router.get_model_for_role("strix") == "qwen3.8-flash-next-uncensored-2"
+    assert cap["active_llm_instances"] == 1
+    assert cap["max_parallel_agents"] == 2
+    assert cap["secondary_available"] is False
+    assert router.get_model_for_role("strix") == "deepseek-v4.1-flash-tp4"
 
     # Under ORANGE/RED single-model mode, secondary roles fall back cleanly to primary Qwen3.8
     router.set_single_model_mode(True)
     cap_low = router.get_parallel_capacity()
     assert cap_low["active_llm_instances"] == 1
     assert cap_low["max_parallel_agents"] == 2
-    assert router.get_model_for_role("strix") == "qwen3.8-flash-next-uncensored"
+    assert router.get_model_for_role("strix") == "deepseek-v4.1-flash-tp4"
 
 
 @pytest.mark.asyncio

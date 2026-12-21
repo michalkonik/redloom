@@ -19,8 +19,8 @@ paths:
   tools_root: "~/.tools"
   missions_dir: "~/.tools/missions"
   playbook_memory_db: "~/.tools/playbook_memory.db"
-  profiles_repo_dir: "~/.tools/bounties-hunter-vault"
-  profiles_repo_url: "git@github.com:michalkonik/bounties-hunter-vault.git"
+  profiles_repo_dir: "~/.tools/redloom-vault"
+  profiles_repo_url: "git@github.com:michalkonik/redloom-vault.git"
   profiles_auto_sync: true
   program_md: "program.md"
   kali_image: "cybersec-kali"
@@ -28,24 +28,23 @@ paths:
 llm:
   base_url: "http://127.0.0.1:8080/v1"
   api_key: "local-llama-swap"
-  timeout_s: 120.0
-  fallback_uncensored_model: "qwen3.8-flash-next-uncensored"
-  # 128 GB RAM rig: 2 parallel Qwen3.8 flagship instances (GPU 0+1 + GPU 2+3),
-  # 2 slots each = up to 4 concurrent agents/harnesses. Qwen3.8 is prioritized over Gemma.
+  timeout_s: 300.0
+  fallback_uncensored_model: "deepseek-v4.1-flash-tp4"
+  # DeepSeek V4.1 Flash TP4 is exclusive: one loaded route/instance, two slots.
+  # Keep every role pinned to the same canonical ID to prevent model-swap thrashing.
   parallel_models:
-    - "qwen3.8-flash-next-uncensored"
-    - "qwen3.8-flash-next-uncensored-2"
-  max_parallel_llm_instances: 2
-  max_parallel_agents: 4
+    - "deepseek-v4.1-flash-tp4"
+  max_parallel_llm_instances: 1
+  max_parallel_agents: 2
   slots_per_llm: 2
   # Operator-selectable per-component mapping (overridable live in the localhost UI)
   roles:
-    orchestrator: "qwen3.8-flash-next-uncensored"
-    strix: "qwen3.8-flash-next-uncensored"
-    shannon: "qwen3.8-flash-next-uncensored"
-    stride_gpt: "qwen3.8-flash-next-uncensored"
-    vulnhuntr: "qwen3.8-flash-next-uncensored"
-    utility_compactor: "qwen3.8-flash-next-uncensored"
+    orchestrator: "deepseek-v4.1-flash-tp4"
+    strix: "deepseek-v4.1-flash-tp4"
+    shannon: "deepseek-v4.1-flash-tp4"
+    stride_gpt: "deepseek-v4.1-flash-tp4"
+    vulnhuntr: "deepseek-v4.1-flash-tp4"
+    utility_compactor: "deepseek-v4.1-flash-tp4"
   context_window_tokens: 65536
   max_context_ratio: 0.60
   yellow_context_ratio: 0.30
@@ -54,8 +53,8 @@ mission:
   default_autonomy_mode: "autonomous"       # interactive | semi-autonomous | autonomous
   default_max_hours: null                   # null = unlimited (keep testing until bounty earned or operator stops)
   compaction_interval_tries: 8
-  reflection_interval_tries: 6              # periodic LLM self-reflection & log audit interval (also triggers early on anomalies)
-  max_hypothesis_attempts: 5
+  reflection_interval_tries: 12             # periodic LLM self-reflection & log audit interval (also triggers early on anomalies)
+  max_hypothesis_attempts: 11
   max_synthesis_rounds: 15
   global_stagnation_tries: 25
   max_stagnation_escalations: 3         # livelock cap: wave escalations on global stagnation before reporting

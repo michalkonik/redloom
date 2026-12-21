@@ -41,7 +41,7 @@ strixctl stop <target>     # kill process group, remove labeled Docker container
 - **Mission Context & Secret Safety:** `--brief-summary`, `--scope-in`, `--scope-out`, `--instruction`, `--instruction-file`, `--session-header`, and `--session-file` are composed into `<run_dir>/strix_instruction.md` with `0600` permissions and passed via `--instruction-file`. Session headers/cookies are never echoed to stdout JSON or `run.json`.
 - **Docker Container Lifecycle & Memory Limits:** Every run sets `STRIX_RUN_ID=<run_id>` and `STRIX_SANDBOX_MEM_LIMIT` (`--mem-limit`, default `4g`). On `stop` or wall-clock `timeout`, `strixctl` terminates the process group and force-removes any container matching `label=strix-run-id=<run_id>`.
 - **Local Benchmark Network Support:** Pass `--sandbox-network <network>` (or `STRIX_DOCKER_SANDBOX_NETWORK`, e.g. `bh-bench-net`) when testing loopback Docker benchmark containers while keeping published host ports strictly bound to `127.0.0.1`.
-- **Local LLM Routing:** `StrixCtlAdapter` (`role_key = "strix"`, `is_heavy = True`) routes Strix strictly to local `llama-swap` (`LLM_API_BASE=http://127.0.0.1:8080/v1`, `STRIX_LLM=openai/qwen3.8-flash-next-uncensored-2`, `STRIX_API_TYPE=chat_completions`) with zero cloud API calls.
+- **Local LLM Routing:** `StrixCtlAdapter` (`role_key = "strix"`, `is_heavy = True`) routes Strix strictly to local `llama-swap` (`LLM_API_BASE=http://127.0.0.1:8080/v1`, `STRIX_LLM=openai/deepseek-v4.1-flash-tp4`, `STRIX_API_TYPE=chat_completions`) with zero cloud API calls.
 
 ---
 
@@ -64,7 +64,7 @@ Findings without full inline PoC evidence remain in `signals.strix_raw_sample` (
 
 ```bash
 export LLM_API_BASE="http://127.0.0.1:8080/v1"
-export STRIX_LLM="openai/qwen3.8-flash-next-uncensored-2"
+export STRIX_LLM="openai/deepseek-v4.1-flash-tp4"
 export LLM_API_KEY="local-llama-swap"
 export STRIX_API_TYPE="chat_completions"
 ```

@@ -25,7 +25,7 @@ async def test_lan_device_investigation_rejects_generic_answer_and_iterates_tool
 
     def lazy_llm(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/models"):
-            return httpx.Response(200, json={"data": [{"id": "qwen3.8-flash-next-uncensored"}]})
+            return httpx.Response(200, json={"data": [{"id": "deepseek-v4.1-flash-tp4"}]})
         # Simulate a lazy LLM that tries to return a generic text answer on step 1
         return httpx.Response(
             200,
@@ -131,7 +131,7 @@ async def test_question_mark_with_target_ip_still_investigates_with_tools(tmp_pa
 
     def smart_llm(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/models"):
-            return httpx.Response(200, json={"data": [{"id": "qwen3.8-flash-next-uncensored"}]})
+            return httpx.Response(200, json={"data": [{"id": "deepseek-v4.1-flash-tp4"}]})
         call_idx["n"] += 1
         if call_idx["n"] == 1:
             content = json.dumps(
@@ -204,7 +204,7 @@ async def test_chat_api_returns_tool_runs_and_stop_endpoint_works(tmp_path: Path
 
     def mock_llm(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/models"):
-            return httpx.Response(200, json={"data": [{"id": "qwen3.8-flash-next-uncensored"}]})
+            return httpx.Response(200, json={"data": [{"id": "deepseek-v4.1-flash-tp4"}]})
         return httpx.Response(
             200,
             json={
@@ -308,7 +308,7 @@ async def test_ssh_lan_host_runs_diverse_networking_tools(tmp_path: Path) -> Non
 
     def offline_llm(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/models"):
-            return httpx.Response(200, json={"data": [{"id": "qwen3.8-flash-next-uncensored"}]})
+            return httpx.Response(200, json={"data": [{"id": "deepseek-v4.1-flash-tp4"}]})
         return httpx.Response(503, text="busy")
 
     async def fake_exec(adapter, target, args, timeout_s):

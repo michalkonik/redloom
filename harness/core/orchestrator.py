@@ -230,6 +230,11 @@ class MissionOrchestrator:
         self._stop_requested = False
         self._stop_reason = ""
         self._detached_strix_started = False
+        # Cost gate for LLM chaining: synthesize once per genuinely new lead batch, spaced by
+        # >=12 steps and capped per mission. Prior logs ran 121 chaining LLM calls for 269 tries.
+        self._chained_leads_seen: set[str] = set()
+        self._last_chained_step = -100
+        self._chaining_calls = 0
         self._steering_hints: list[str] = []
         if self.additional_context:
             self._steering_hints.append(f"Operator additional context: {self.additional_context[:1500]}")
@@ -751,7 +756,9 @@ class MissionOrchestrator:
                     command_type=self.command_type,
                     evidence={"ports": profile.get("open_ports") or []},
                 )
-                self.planner.seed_from_coverage(self.mission_id, target=self.target)
+                self.planner.seed_from_coverage(
+                    self.mission_id, target=self.target, max_attempts=self.config.mission.max_hypothesis_attempts
+                )
             return
         # Phase 0a: Check all existing knowns (bounty brief, attached .md files, existing vault profile)
         bounty_ctx = self.bounty_context or self._intake_bounty_knowledge()
@@ -945,7 +952,9 @@ class MissionOrchestrator:
                         reason=excluded_reasons[rlayer],
                     )
 
-        seeded = self.planner.seed_from_coverage(self.mission_id, target=self.target)
+        seeded = self.planner.seed_from_coverage(
+            self.mission_id, target=self.target, max_attempts=self.config.mission.max_hypothesis_attempts
+        )
         # Seed high-priority CVE exploitation hypotheses directly from Phase-0 deep_profiler findings!
         known_cves = list(profile.get("known_cves") or [])
         for cve in known_cves[:8]:
@@ -1639,19 +1648,27 @@ class MissionOrchestrator:
                     fresh_leads.append(f"ENDPOINT: {ep}")
                 for prm in (result.discovered_params or [])[:4]:
                     fresh_leads.append(f"PARAM: {prm}")
-                if fresh_leads:
+                new_leads = [lead for lead in fresh_leads if lead not in self._chained_leads_seen]
+                if (
+                    new_leads
+                    and self._chaining_calls < 16
+                    and (self._chaining_calls == 0 or self.step_num - self._last_chained_step >= 12)
+                ):
+                    self._chained_leads_seen.update(new_leads)
+                    self._last_chained_step = self.step_num
+                    self._chaining_calls += 1
                     chained_ids = await self.planner.synthesize_chaining_followups(
                         self.mission_id,
                         target=self.target,
                         source_tool=action.tool,
-                        discoveries=fresh_leads,
+                        discoveries=new_leads[:8],
                         bounty_goal_summary=self._bounty_goal_summary(),
                         target_kind=self.target_kind,
                     )
                     if chained_ids:
                         await self._emit_ui(
                             "finding_chain_synthesized",
-                            {"source_tool": action.tool, "hypothesis_ids": chained_ids, "leads": fresh_leads[:6]},
+                            {"source_tool": action.tool, "hypothesis_ids": chained_ids, "leads": new_leads[:6]},
                         )
             if self.profile_library is not None:
                 inc_ports: list[dict[str, Any]] = []

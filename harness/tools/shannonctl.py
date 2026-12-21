@@ -35,7 +35,7 @@ Env knobs:
 - BH_SHANNON_REQUIRE_DOCKER=0 to skip Docker prechecks (unit tests/CI)
 - BH_SHANNON_SKIP_RESOURCE_GUARD=1 to skip host RAM check (unit tests/CI)
 - BH_SHANNON_REWRITE_LOCALHOST=1 (default 1) to map 127.0.0.1/localhost -> host.docker.internal
-- SHANNON_AI_MODEL (default llama-swap:qwen3.8-flash-next-uncensored-2)
+- SHANNON_AI_MODEL (default llama-swap:deepseek-v4.1-flash-tp4)
 - SHANNON_AI_BASE_URL / OPENAI_API_BASE (default http://host.docker.internal:8080/v1)
 - SHANNON_AI_API_KEY / OPENAI_API_KEY (default dummy)
 - SHANNON_MAX_CONCURRENCY (default 1)
@@ -60,7 +60,7 @@ from urllib.parse import urljoin, urlparse, urlunparse
 
 DEFAULT_SHANNON_BIN = "~/.tools/src/shannon/shannon"
 DEFAULT_SHANNON_PROVIDER = "llama-swap"
-DEFAULT_SHANNON_MODEL = "qwen3.8-flash-next-uncensored-2"
+DEFAULT_SHANNON_MODEL = "deepseek-v4.1-flash-tp4"
 DEFAULT_LLM_API_BASE = "http://host.docker.internal:8080/v1"
 DEFAULT_LLM_API_KEY = "dummy"
 DEFAULT_MAX_CONCURRENCY = "1"

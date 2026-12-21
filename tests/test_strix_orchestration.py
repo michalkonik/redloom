@@ -291,7 +291,7 @@ def test_strix_adapter_build_command_preserves_subcommand_flags_and_local_llm(tm
         env_overrides={
             "OPENAI_API_BASE": "http://127.0.0.1:8080/v1",
             "OPENAI_API_KEY": "local-llama-swap",
-            "HARNESS_LLM_MODEL": "qwen3.8-flash-next-uncensored-2",
+            "HARNESS_LLM_MODEL": "deepseek-v4.1-flash-tp4",
             "KALI_MEM_LIMIT": "6g",
         },
     )
@@ -304,7 +304,7 @@ def test_strix_adapter_build_command_preserves_subcommand_flags_and_local_llm(tm
     assert "--scope-in" in cmd and "127.0.0.1:18082" in cmd
     assert "--hallucinated-flag" not in cmd
 
-    assert env["STRIX_LLM"] == "openai/qwen3.8-flash-next-uncensored-2"
+    assert env["STRIX_LLM"] == "openai/deepseek-v4.1-flash-tp4"
     assert env["LLM_API_BASE"] == "http://127.0.0.1:8080/v1"
     assert env["LLM_API_KEY"] == "local-llama-swap"
     assert env["STRIX_API_TYPE"] == "chat_completions"
@@ -407,7 +407,7 @@ sys.exit(2)
             "BH_STRIX_STATE_DIR": str(state_dir),
             "BH_STRIX_REQUIRE_DOCKER": "0",
             "BH_STRIX_SKIP_RESOURCE_GUARD": "1",
-            "STRIX_LLM": "openai/qwen3.8-flash-next-uncensored-2",
+            "STRIX_LLM": "openai/deepseek-v4.1-flash-tp4",
             "LLM_API_BASE": "http://127.0.0.1:8080/v1",
         }
     )
@@ -470,7 +470,7 @@ sys.exit(2)
     assert (run_dir / "exit_code").exists()
 
     meta = json.loads((run_dir / "strix_runs" / "juice-run-1" / "meta.json").read_text(encoding="utf-8"))
-    assert meta["STRIX_LLM"] == "openai/qwen3.8-flash-next-uncensored-2"
+    assert meta["STRIX_LLM"] == "openai/deepseek-v4.1-flash-tp4"
     assert meta["LLM_API_BASE"] == "http://127.0.0.1:8080/v1"
     assert meta["STRIX_API_TYPE"] == "chat_completions"
     assert meta["STRIX_RUN_ID"] == run_id

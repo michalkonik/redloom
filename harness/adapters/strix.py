@@ -7,7 +7,7 @@ findings as TIER_A `strix_poc_validated` candidates.
 
 Architectural notes:
 - Uses `role_key = "strix"` so Runner resolves `config.yaml`'s `llm.roles.strix`
-  (`qwen3.8-flash-next-uncensored-2` on local `llama-swap`) and routes Strix strictly locally.
+  (`deepseek-v4.1-flash-tp4` on local `llama-swap`) and routes Strix strictly locally.
 - Overrides `build_command()` cleanly instead of inheriting `BuiltinProbeAdapter._sanitize_builtin_args()`
   so subcommands (`start` / `status` / `collect` / `stop`) and Strix control flags are preserved.
 - Uses active executable verification via `HostDoctor.probe_executable()` so empty virtualenvs
