@@ -43,6 +43,28 @@ PLAN_ACTION_SCHEMA: dict[str, Any] = {
     },
 }
 
+HYPOTHESIS_BATCH_SCHEMA: dict[str, Any] = {
+    "title": "HypothesisBatch",
+    "type": "object",
+    "required": ["hypotheses"],
+    "properties": {
+        "hypotheses": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "required": ["title", "layer", "component", "priority", "rationale"],
+                "properties": {
+                    "title": {"type": "string"},
+                    "layer": {"type": "string"},
+                    "component": {"type": "string"},
+                    "priority": {"type": "number"},
+                    "rationale": {"type": "string"},
+                },
+            },
+        },
+    },
+}
+
 
 def detect_command_type(prompt: str) -> str:
     low = prompt.strip().lower()
@@ -159,22 +181,22 @@ TECHNIQUE_TIERS: dict[str, list[tuple[str, list[str], RiskLevel, str]]] = {
          "plain GET API-root enumeration helper (mode inert; js_reverse/schemathesis prove schema findings)"),
     ],
     "web_xss": [
-        ("dalfox", ["url", "{target}", "--deep-domxss", "--format", "json", "--worker", "2", "--timeout", "15"],
-         RiskLevel.INTRUSIVE, "dalfox deep DOM-XSS + reflected XSS scan with JSON evidence"),
-        ("dalfox", ["url", "{target}", "--format", "json", "--worker", "1", "--timeout", "10"],
+        ("dalfox", ["url", "{target}", "--skip-headless", "--skip-bav", "--format", "json", "--worker", "1", "--timeout", "10"],
+         RiskLevel.INTRUSIVE, "dalfox reflected-XSS scan with JSON evidence (headless/BAV disabled for WAF-safe bounded requests)"),
+        ("dalfox", ["url", "{target}", "--skip-headless", "--skip-bav", "--format", "json", "--worker", "1", "--timeout", "10"],
          RiskLevel.INTRUSIVE, "fast single-worker reflected-XSS sweep"),
-        ("dalfox", ["url", "{target}", "--deep-domxss", "--format", "jsonl", "--timeout", "20"],
-         RiskLevel.INTRUSIVE, "deeper DOM-XSS/reflected-XSS scan (second payload set)"),
+        ("dalfox", ["url", "{target}", "--skip-headless", "--skip-bav", "--format", "jsonl", "--worker", "1", "--timeout", "10"],
+         RiskLevel.INTRUSIVE, "JSONL reflected-XSS verification pass (second payload set)"),
         ("hexstrike_ai", ["invoke", "vuln_hunting_workflow"], RiskLevel.LOW,
          "HexStrike AI XSS/injection workflow for discovered parameters"),
     ],
     "web_injection": [
-        ("commix", ["-u", "{target}", "--batch", "--level", "1"],
-         RiskLevel.INTRUSIVE, "commix command-injection probe on the target URL/parameters"),
-        ("commix", ["-u", "{target}", "--batch", "--level", "2", "--random-agent"],
-         RiskLevel.INTRUSIVE, "level-2 commix probe with randomized UA"),
-        ("commix", ["-u", "{target}", "--batch", "--level", "3", "--delay", "1"],
-         RiskLevel.INTRUSIVE, "slow level-3 commix sweep"),
+        ("commix", ["-u", "{target}", "--batch", "--crawl=2", "--level", "1"],
+         RiskLevel.INTRUSIVE, "commix crawler-assisted command-injection probe on discovered target parameters"),
+        ("commix", ["-u", "{target}", "--batch", "--crawl=2", "--level", "2", "--random-agent"],
+         RiskLevel.INTRUSIVE, "level-2 commix crawler probe with randomized UA"),
+        ("commix", ["-u", "{target}", "--batch", "--crawl=2", "--level", "3", "--delay", "1"],
+         RiskLevel.INTRUSIVE, "slow level-3 commix crawler sweep"),
     ],
     "web_fuzz": [
         ("ffuf", ["-u", "{target}/FUZZ", "-w", "{wordlist}", "-mc", "200,204,301,302,307,401,403",
@@ -746,8 +768,9 @@ class HypothesisPlanner:
                             ),
                         },
                     ],
+                    json_schema=HYPOTHESIS_BATCH_SCHEMA,
                     temperature=0.25,
-                    max_tokens=450,
+                    max_tokens=1200,
                 )
                 data = resp.parsed_json or {}
                 for item in (data.get("hypotheses") or [])[:2]:
@@ -843,8 +866,9 @@ class HypothesisPlanner:
                             ),
                         },
                     ],
+                    json_schema=HYPOTHESIS_BATCH_SCHEMA,
                     temperature=0.3,
-                    max_tokens=750,
+                    max_tokens=1400,
                 )
                 data = resp.parsed_json or {}
                 existing_titles = {h["title"] for h in self.store.list_hypotheses(mission_id)}

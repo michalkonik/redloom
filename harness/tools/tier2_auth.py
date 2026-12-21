@@ -92,7 +92,7 @@ REGISTER_VOCAB = (
     "/create-account", "/api/users/register", "/api/accounts/register",
 )
 LOGIN_VOCAB = (
-    "/api/auth/login", "/api/login", "/auth/login", "/login", "/api/auth/session",
+    "/login/auth", "/api/auth/login", "/api/login", "/auth/login", "/login", "/api/auth/session",
     "/api/session", "/api/auth/signin", "/signin", "/api/users/login", "/api/accounts/login",
 )
 # Object-identifier parameter names (BOLA pivot keys) and object nouns.
@@ -708,6 +708,28 @@ def mode_bootstrap(target: str, client, *, timeout_s: float, deadline: float, st
                     ident_a = got
                 else:
                     ident_b = got
+        # A token-kind operator session skips the password loop above. If Firebase auth is
+        # available and no second identity was supplied, mint one via accounts:signUp so
+        # differential (BOLA/Autorize) modes have two real sessions to compare.
+        if (
+            ident_a
+            and not ident_b
+            and fb_key
+            and allow_write
+            and not _expired(deadline)
+            and ident_a.get("obtained_via") in ("operator_env", "firebase:refreshToken")
+        ):
+            _email_a, _pw_a, email_b, pw_b = _probe_emails(origin)
+            got_b, _reason_b, _used_b = _try_auth_post(
+                target, client, "", {"email": email_b, "password": pw_b}, deadline, pause, fb_key
+            )
+            signals["requests"] = int(signals["requests"]) + int(_used_b)
+            if got_b:
+                got_b["email"] = email_b
+                got_b["password"] = pw_b
+                got_b["obtained_via"] = "firebase:accounts:signUp"
+                ident_b = got_b
+            signals["firebase_key_fingerprint"] = _fingerprint(fb_key)
         if ident_a:
             signals["auth_mode"] = "env_credentials"
             signals["identity_a"], signals["identity_b"] = _identity_view(ident_a), _identity_view(ident_b)

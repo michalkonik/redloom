@@ -487,9 +487,9 @@ class LlamaSwapRouter:
             content, reasoning, finish_reason = await request(
                 "truncation_retry",
                 used_model,
-                schema=None,
+                schema=json_schema,
                 request_temperature=0.1,
-                token_limit=max(effective_max_tokens * 2, 2048),
+                token_limit=max(effective_max_tokens * 2, 4096),
                 no_thinking=True,
             )
             parsed = self.extract_json(content)

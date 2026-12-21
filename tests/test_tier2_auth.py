@@ -252,7 +252,10 @@ def test_bootstrap_operator_refresh_token_self_heals_session(monkeypatch, tmp_pa
     assert sig.get("auth_token_source") == "firebase_refresh_token", sig
     urls = [u for (_m, u, _k) in client.calls]
     assert any("securetoken.googleapis.com" in u for u in urls), urls
-    assert not any("signInWithPassword" in u or "signUp" in u for u in urls), urls
+    # Refresh-token self-heal mints identity A; accounts:signUp is only used to mint a
+    # differential identity B so two-session BOLA/Autorize probes can run. The operator's
+    # existing account is never re-submitted through signInWithPassword here.
+    assert not any("signInWithPassword" in u for u in urls), urls
     blob = json.dumps(out)
     assert "rt-operator-refresh" not in blob and "eyJhbGciOi-refreshed" not in blob  # no secret leak
     state = json.loads((tmp_path / "s.json").read_text())

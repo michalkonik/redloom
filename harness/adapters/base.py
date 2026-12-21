@@ -252,11 +252,12 @@ class GenericCliAdapter(ToolAdapter):
         if json_records:
             # Dalfox JSON shape: {"type": "R"|"V", "param": "...", "payload": "...",
             # "data": "https://...?q=...", "cwe": "CWE-79", "severity": "Medium|High"}.
-            # R = reflected payload, V = verified (DOM-triggered) XSS; older POC labels are accepted too.
+            # R = reflected payload (observation only, e.g. inJS-none); V = verified executable
+            # XSS. Only verified types become candidate findings; older explicit POC labels are accepted.
             seen_findings: set[tuple[str, str]] = set()
             for obj in json_records:
                 dtype = str(obj.get("type") or "").upper()
-                if not (self.name == "dalfox" and dtype in ("R", "V", "POC", "XSS", "DOMXSS", "XSS_DOM") and obj.get("payload")):
+                if not (self.name == "dalfox" and dtype in ("V", "POC", "XSS", "DOMXSS", "XSS_DOM") and obj.get("payload")):
                     continue
                 durl = str(obj.get("data") or obj.get("url") or obj.get("target") or target)
                 payload = str(obj.get("payload") or "")
@@ -288,13 +289,27 @@ class GenericCliAdapter(ToolAdapter):
                         urls.append(u)
         if self.name == "commix":
             combined = f"{stdout}\n{stderr}"
-            cmdi_marker = re.search(
-                r"(?:is vulnerable|injectable|injection success|command injection found|vulnerable to command)",
-                combined,
-                re.IGNORECASE,
-            )
-            payload_m = re.search(r"(?:--payload|payload|injection)[^\n]{0,300}", combined, re.IGNORECASE)
-            if cmdi_marker and payload_m:
+            # Commix prints the banner ("OS Command Injection Exploitation Tool") and a
+            # heuristic warning containing "injectable parameter is detected" even when no
+            # parameter was tested. Require a real confirmation line ("... is vulnerable")
+            # and avoid matching banner/disclaimer/warning/no-parameter prose.
+            combined_lines = combined.splitlines()
+            vuln_lines = [
+                ln
+                for ln in combined_lines
+                if re.search(
+                    r"(?:is vulnerable|vulnerable to command|injection success|confirmed(?: command)? injection)",
+                    ln,
+                    re.IGNORECASE,
+                )
+                and not re.search(
+                    r"(?:warning|no parameter|exploitation tool|disclaimer|how do you want)",
+                    ln,
+                    re.IGNORECASE,
+                )
+            ]
+            if vuln_lines:
+                evidence = vuln_lines[0].strip()[:240]
                 candidate_findings.append(
                     {
                         "verifier_type": "command_injection_detected",
@@ -302,7 +317,7 @@ class GenericCliAdapter(ToolAdapter):
                         "title": f"commix confirmed command injection on {target}",
                         "severity": "HIGH",
                         "affected_asset": target,
-                        "proof_summary": f"commix reported injectable parameter/command evidence: {payload_m.group(0)[:180]}.",
+                        "proof_summary": f"commix reported injectable parameter/command evidence: {evidence}.",
                     }
                 )
         for u in list(urls):

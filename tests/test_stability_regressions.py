@@ -9,6 +9,7 @@ import httpx
 import pytest
 
 from harness.adapters.web import HttpProbeAdapter, NucleiAdapter, SqlmapAdapter
+from harness.adapters.base import GenericCliAdapter
 from harness.config import HarnessConfig, LLMConfig, ResourceGuardConfig
 from harness.core.event_log import EventCategory, EventLogger
 from harness.core.host_doctor import HostDoctor
@@ -392,3 +393,40 @@ async def test_stagnation_escalation_cap_terminates_degenerate_mission(tmp_path:
     assert len(tries) <= 200, f"mission did not terminate promptly ({len(tries)} tries)"
     cap_events = EventLogger(tmp_path / "events.jsonl").read_events(min_severity="WARNING")
     assert any(e["event_code"] == "STAGNATION_ESCALATION_LIMIT" for e in cap_events)
+
+
+def test_parser_false_positive_regressions_for_commix_and_dalfox() -> None:
+    commix = GenericCliAdapter("commix", binary_name="commix")
+    banner_stdout = (
+        "Automated All-in-One OS Command Injection Exploitation Tool\n"
+        "[warning] Target URL content is not stable. If no dynamic nor injectable parameter is detected...\n"
+        "[critical] No parameter(s) found for testing in the provided data. Re-run with '--crawl=2'.\n"
+    )
+    commix_result = commix.parse_output(
+        target="https://target.test", args=[], exit_code=1, duration_s=1.0,
+        stdout=banner_stdout, stderr="",
+    )
+    assert commix_result.candidate_findings == []
+
+    dalfox = GenericCliAdapter("dalfox", binary_name="dalfox")
+    reflection_only = json.dumps(
+        [{"type": "R", "inject_type": "inJS-none(3)", "param": "", "payload": "alert(1)",
+          "data": "https://target.test/alert(1)?=", "cwe": "CWE-79"}]
+    )
+    reflection_result = dalfox.parse_output(
+        target="https://target.test", args=[], exit_code=0, duration_s=1.0,
+        stdout=reflection_only, stderr="",
+    )
+    assert reflection_result.candidate_findings == []
+
+    verified_and_reflected = json.dumps(
+        [{"type": "R", "param": "q", "payload": "x", "data": "https://target.test/?q=x"},
+         {"type": "V", "param": "q", "payload": "x", "data": "https://target.test/?q=x",
+          "cwe": "CWE-79", "severity": "High"}]
+    )
+    verified_result = dalfox.parse_output(
+        target="https://target.test", args=[], exit_code=0, duration_s=1.0,
+        stdout=verified_and_reflected, stderr="",
+    )
+    assert len(verified_result.candidate_findings) == 1
+    assert verified_result.candidate_findings[0]["title"].startswith("dalfox V")

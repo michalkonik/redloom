@@ -70,6 +70,7 @@ class StartMissionRequest(BaseModel):
     local_paths: list[str] = Field(default_factory=list)
     excluded_hosts: list[str] = Field(default_factory=list)
     max_steps: int | None = None
+    max_rps: float | None = None
     attachments: list[AttachmentPayload] = Field(default_factory=list)
     additional_context: str = ""
     bounty_id: str = ""
@@ -1323,7 +1324,11 @@ def create_app(
                 ssids=req.ssids,
                 local_paths=req.local_paths,
                 excluded_hosts=req.excluded_hosts,
-                max_rps=rt.config.runner.default_rate_limit_rps,
+                max_rps=(
+                    float(req.max_rps)
+                    if req.max_rps is not None and req.max_rps > 0
+                    else rt.config.runner.default_rate_limit_rps
+                ),
             )
             resolved_bid = (req.bounty_id or "").strip().upper()
             if not resolved_bid:
