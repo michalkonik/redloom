@@ -39,7 +39,7 @@ shannonctl stop <target_url>                      # `./shannon stop <workspace> 
 
 ## 3. Local `llama-swap` Routing & Control Behavior (`python3 -m harness.tools.shannonctl`)
 
-- **Strict Local LLM Routing:** `ShannonAdapter` (`role_key = "shannon"`, `is_heavy = True`) bridges `config.yaml`'s `llm.roles.shannon` (`qwen3.8-flash-next-uncensored-2`) into a generated `<run_dir>/models.json` (`api: "openai-completions"`, `compat: {supportsDeveloperRole: false, supportsReasoningEffort: false}`) and sets `SHANNON_AI_MODEL=llama-swap:<model>`, `SHANNON_MAX_CONCURRENCY=1`. Because Shannon executes LLM calls inside its Docker worker container, `127.0.0.1`/`localhost` API base URLs are automatically rewritten to `host.docker.internal` in `models.json`.
+- **Strict Local LLM Routing:** `ShannonAdapter` (`role_key = "shannon"`, `is_heavy = True`) bridges `config.yaml`'s `llm.roles.shannon` (`deepseek-v4.1-flash-tp4`) into a generated `<run_dir>/models.json` (`api: "openai-completions"`, `compat: {supportsDeveloperRole: false, supportsReasoningEffort: false}`) and sets `SHANNON_AI_MODEL=llama-swap:<model>`, `SHANNON_MAX_CONCURRENCY=1`. Because Shannon executes LLM calls inside its Docker worker container, `127.0.0.1`/`localhost` API base URLs are automatically rewritten to `host.docker.internal` in `models.json`.
 - **Fast Model Preflight:** Pass `--validate-model` to `shannonctl start` to verify model resolution and local `llama-swap` connectivity synchronously without launching a full pentest.
 - **Prechecks & Graceful Pivot:** Verifies an executable Shannon CLI (`BH_SHANNON_BIN`, default `~/.tools/src/shannon/shannon`), an existing `--repo-path` directory, host RAM via `ResourceGuard` (`BH_SHANNON_SKIP_RESOURCE_GUARD=1` for unit tests), and `docker info` (`BH_SHANNON_REQUIRE_DOCKER=0` for unit tests/CI). Failures return `shannon_skipped` with exit code `0` so the orchestrator pivots cleanly.
 - **Mission Context & Secret Safety:** `--auth-config`, `--description`, `--scope-in`, `--scope-out`, `--rules-of-engagement`, `--agentic-sast`, and `--exploit` are merged into `<run_dir>/shannon_config.yaml` with `0600` permissions. Auth credentials are never echoed to stdout JSON or `run.json`.
@@ -61,7 +61,7 @@ To uphold both **Zero LLM Self-Grading** and **Intelligent Orchestration**:
 
 ```bash
 export SHANNON_AI_BASE_URL="http://host.docker.internal:8080/v1"
-export SHANNON_AI_MODEL="llama-swap:qwen3.8-flash-next-uncensored-2"
+export SHANNON_AI_MODEL="llama-swap:deepseek-v4.1-flash-tp4"
 export SHANNON_AI_API_KEY="dummy"
 export SHANNON_MAX_CONCURRENCY="1"
 ```

@@ -8,7 +8,7 @@ When a verified finding (Tier A or Tier B) is discovered during a mission, this 
      finding qualifies, complete with technical evidence, safe reproduction steps,
      security/business impact, and remediation guidance.
   3. Persists the report under `reports/<BP-XXXX>-RPT-<NN>-<slug>.md` (plus
-     `.meta.json`) inside the private vault repository (`michalkonik/bounties-hunter-vault`)
+     `.meta.json`) inside the private vault repository (`michalkonik/redloom-vault`)
      and syncs it automatically so the operator can submit it directly to the bounty
      provider or application owner.
 """

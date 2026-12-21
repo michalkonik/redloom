@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import json
 import re
 import shutil
 import subprocess
@@ -207,6 +208,123 @@ class GenericCliAdapter(ToolAdapter):
                 }
             )
         lines = [ln.strip() for ln in stdout.splitlines() if ln.strip()]
+        urls: list[str] = []
+        params: list[str] = []
+        # Dalfox `--format json` emits a top-level JSON array (pretty-printed across lines),
+        # while ProjectDiscovery tools emit JSONL. Normalize both into dict records before
+        # extracting endpoints/findings so array-wrapped output is not silently discarded.
+        json_records: list[dict[str, Any]] = []
+        stripped_out = stdout.strip()
+        if stripped_out.startswith("["):
+            try:
+                parsed_array = json.loads(stripped_out)
+            except Exception:
+                parsed_array = None
+            if isinstance(parsed_array, list):
+                for item in parsed_array:
+                    if isinstance(item, dict):
+                        json_records.append(item)
+            else:
+                # Malformed/truncated array: fall back to per-line object parsing below.
+                json_records = []
+        else:
+            for raw in stdout.splitlines():
+                stripped = raw.strip()
+                if not stripped.startswith("{"):
+                    continue
+                try:
+                    obj = json.loads(stripped)
+                except Exception:
+                    continue
+                if isinstance(obj, dict):
+                    json_records.append(obj)
+        seen_json: set[str] = set()
+        for obj in json_records:
+            for key in ("url", "endpoint", "target", "data"):
+                val = str(obj.get(key) or "").strip()
+                if val.startswith("http"):
+                    urls.append(val)
+                    seen_json.add(val)
+            for key in ("parameter", "param", "parameter_name"):
+                val = str(obj.get(key) or "").strip()
+                if val:
+                    params.append(val)
+        if json_records:
+            # Dalfox JSON shape: {"type": "R"|"V", "param": "...", "payload": "...",
+            # "data": "https://...?q=...", "cwe": "CWE-79", "severity": "Medium|High"}.
+            # R = reflected payload (observation only, e.g. inJS-none); V = verified executable
+            # XSS. Only verified types become candidate findings; older explicit POC labels are accepted.
+            seen_findings: set[tuple[str, str]] = set()
+            for obj in json_records:
+                dtype = str(obj.get("type") or "").upper()
+                if not (self.name == "dalfox" and dtype in ("V", "POC", "XSS", "DOMXSS", "XSS_DOM") and obj.get("payload")):
+                    continue
+                durl = str(obj.get("data") or obj.get("url") or obj.get("target") or target)
+                payload = str(obj.get("payload") or "")
+                key = (durl, payload)
+                if key in seen_findings:
+                    continue
+                seen_findings.add(key)
+                verified = dtype == "V" or dtype in ("XSS", "DOMXSS", "XSS_DOM")
+                sev = "HIGH" if verified or str(obj.get("severity") or "").lower() == "high" else "MEDIUM"
+                evidence = str(obj.get("evidence") or obj.get("message_str") or "").strip()
+                candidate_findings.append(
+                    {
+                        "verifier_type": "xss_poc_detected",
+                        "cve_cwe": str(obj.get("cwe") or "CWE-79"),
+                        "title": f"dalfox {dtype} payload evidence on {durl}",
+                        "severity": sev,
+                        "affected_asset": durl,
+                        "parameter": str(obj.get("param") or obj.get("parameter") or ""),
+                        "payload": payload,
+                        "proof_summary": f"dalfox {dtype} payload '{payload[:180]}' at {durl}" + (f" evidence={evidence[:300]}" if evidence else ""),
+                    }
+                )
+        else:
+            # Generic line-based tools emit URLs inline (e.g. httpx/katana/ffuf output).
+            for stripped in lines:
+                for u in re.findall(r"https?://[^\s\]\)\"'<>]+", stripped):
+                    u = u.rstrip(".,;")
+                    if u:
+                        urls.append(u)
+        if self.name == "commix":
+            combined = f"{stdout}\n{stderr}"
+            # Commix prints the banner ("OS Command Injection Exploitation Tool") and a
+            # heuristic warning containing "injectable parameter is detected" even when no
+            # parameter was tested. Require a real confirmation line ("... is vulnerable")
+            # and avoid matching banner/disclaimer/warning/no-parameter prose.
+            combined_lines = combined.splitlines()
+            vuln_lines = [
+                ln
+                for ln in combined_lines
+                if re.search(
+                    r"(?:is vulnerable|vulnerable to command|injection success|confirmed(?: command)? injection)",
+                    ln,
+                    re.IGNORECASE,
+                )
+                and not re.search(
+                    r"(?:warning|no parameter|exploitation tool|disclaimer|how do you want)",
+                    ln,
+                    re.IGNORECASE,
+                )
+            ]
+            if vuln_lines:
+                evidence = vuln_lines[0].strip()[:240]
+                candidate_findings.append(
+                    {
+                        "verifier_type": "command_injection_detected",
+                        "cve_cwe": "CWE-78",
+                        "title": f"commix confirmed command injection on {target}",
+                        "severity": "HIGH",
+                        "affected_asset": target,
+                        "proof_summary": f"commix reported injectable parameter/command evidence: {evidence}.",
+                    }
+                )
+        for u in list(urls):
+            for m in re.finditer(r"[?&]([A-Za-z0-9_\-]{1,40})=", u):
+                params.append(m.group(1))
+        endpoints = sorted(set(urls))[:200]
+        discovered_params = sorted(set(p for p in params if p))[:60]
         return StructuredToolResult(
             tool_name=self.name,
             target=target,
@@ -215,8 +333,10 @@ class GenericCliAdapter(ToolAdapter):
             duration_s=duration_s,
             raw_stdout=stdout,
             raw_stderr=stderr,
+            discovered_endpoints=endpoints,
+            discovered_params=discovered_params,
             candidate_findings=candidate_findings,
-            signals={"line_count": len(lines), "cves": cves},
+            signals={"line_count": len(lines), "cves": cves, "endpoints": len(endpoints), "params": len(discovered_params)},
             error_kind=err_kind,
-            summary_text=f"{self.name} completed in {duration_s:.1f}s (rc={exit_code}, lines={len(lines)}, cves={len(cves)})",
+            summary_text=f"{self.name} completed in {duration_s:.1f}s (rc={exit_code}, lines={len(lines)}, cves={len(cves)}, endpoints={len(endpoints)}, params={len(discovered_params)})",
         )

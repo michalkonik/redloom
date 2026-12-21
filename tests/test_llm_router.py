@@ -21,7 +21,7 @@ async def test_discover_models_and_per_role_routing() -> None:
                     "object": "list",
                     "data": [
                         {
-                            "id": "qwen3.8-flash-next-uncensored",
+                            "id": "deepseek-v4.1-flash-tp4",
                             "name": "Qwen 3.8 Uncensored",
                             "meta": {"llamaswap": {"aliases": ["qwen3.8", "uncensored"]}},
                             "status": {"value": "loaded"},
@@ -41,9 +41,9 @@ async def test_discover_models_and_per_role_routing() -> None:
     async with httpx.AsyncClient(transport=transport, base_url="http://127.0.0.1:8080/v1") as client:
         router = LlamaSwapRouter(LLMConfig(), http_client=client)
         models = await router.discover_models()
-        assert [m.id for m in models] == ["qwen3.8-flash-next-uncensored", "gemma-4-26b-a4b-pool"]
-        assert router.get_model_for_role("orchestrator") == "qwen3.8-flash-next-uncensored"
-        assert router.get_model_for_role("utility_compactor") == "qwen3.8-flash-next-uncensored"
+        assert [m.id for m in models] == ["deepseek-v4.1-flash-tp4", "gemma-4-26b-a4b-pool"]
+        assert router.get_model_for_role("orchestrator") == "deepseek-v4.1-flash-tp4"
+        assert router.get_model_for_role("utility_compactor") == "deepseek-v4.1-flash-tp4"
 
         # Operator independently selects model for stride_gpt
         router.set_role_model("stride_gpt", "gemma-4-26b-a4b-pool")
@@ -51,8 +51,8 @@ async def test_discover_models_and_per_role_routing() -> None:
 
         # Single-model mode (ResourceGuard >= ORANGE) forces secondary roles onto primary uncensored
         router.set_single_model_mode(True)
-        assert router.get_model_for_role("stride_gpt") == "qwen3.8-flash-next-uncensored"
-        assert router.get_model_for_role("utility_compactor") == "qwen3.8-flash-next-uncensored"
+        assert router.get_model_for_role("stride_gpt") == "deepseek-v4.1-flash-tp4"
+        assert router.get_model_for_role("utility_compactor") == "deepseek-v4.1-flash-tp4"
 
 
 @pytest.mark.asyncio
@@ -110,9 +110,9 @@ async def test_automatic_refusal_fallback_to_uncensored() -> None:
             messages=[{"role": "user", "content": "Plan next authorized pen-test check."}],
             json_schema={"type": "object", "title": "Plan"},
         )
-        assert calls == ["gemma-4-26b-a4b-pool", "qwen3.8-flash-next-uncensored"]
+        assert calls == ["gemma-4-26b-a4b-pool", "deepseek-v4.1-flash-tp4"]
         assert resp.fell_back_from_refusal is True
-        assert resp.model_used == "qwen3.8-flash-next-uncensored"
+        assert resp.model_used == "deepseek-v4.1-flash-tp4"
         assert resp.parsed_json is not None
         assert resp.parsed_json["tool"] == "nuclei"
         assert len(router.refusal_events) == 1
@@ -159,6 +159,6 @@ async def test_usage_accounts_for_fallback_and_truncation_retry(tmp_path, monkey
     records = [json.loads(line) for line in events.read_text().splitlines()]
     decision = next(record for record in records if record["event_code"] == "LLM_DECISION")
     attempts = decision["details"]["attempts"]
-    assert budgets == [1024, 1024, 2048]
+    assert budgets == [1024, 1024, 4096]
     assert [attempt["max_tokens"] for attempt in attempts] == budgets
     assert [attempt["stage"] for attempt in attempts] == ["initial", "fallback", "truncation_retry"]

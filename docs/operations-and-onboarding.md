@@ -42,7 +42,7 @@
 |---|---|---|
 | `server.host` / `server.port` | `127.0.0.1` / `8787` | Loopback-only UI & API bind (non-loopback refused in code). |
 | `llm.base_url` | `http://127.0.0.1:8080/v1` | Local OpenAI-compatible `llama-swap` endpoint (cloud URLs refused). |
-| `llm.roles.*` | `qwen3.8-flash-next-uncensored` (`utility_compactor`: `gemma-4-26b-a4b-pool`) | Per-component model routing (`orchestrator`, `strix`, `shannon`, `stride_gpt`, `vulnhuntr`, `utility_compactor`), overridable live in the UI. |
+| `llm.roles.*` | `deepseek-v4.1-flash-tp4` (`utility_compactor`: `gemma-4-26b-a4b-pool`) | Per-component model routing (`orchestrator`, `strix`, `shannon`, `stride_gpt`, `vulnhuntr`, `utility_compactor`), overridable live in the UI. |
 | `mission.min_iterations` / `max_iterations` | `50` / `60` | Bounded deep-assessment loop floor (before stagnation exit) and hard ceiling. |
 | `mission.max_stagnation_escalations` | `3` | Livelock cap: wave escalations on global stagnation before the mission reports instead of spinning. |
 | `mission.min_tries_per_area` / `max_technique_tiers` | `3` / `4` | Per-area breadth-first coverage depth and escalating `TECHNIQUE_TIERS` cap. |
@@ -62,7 +62,7 @@
   - `BH_AUTH_LOGIN_URL`, `BH_AUTH_REGISTER_URL`, `BH_AUTH_EMAIL_DOMAIN`, `BH_AUTH_STATE_DIR` (default `/tmp/bh-auth-state`, `0600` files).
 - **Strix Sub-Harness (`harness/tools/strixctl.py`):**
   - `BH_STRIX_BIN` (default `~/.venvs/strix/bin/strix`), `BH_STRIX_STATE_DIR` (default `/tmp/bh-strix-state`), `BH_STRIX_REQUIRE_DOCKER` (`1` by default).
-  - `LLM_API_BASE` (default `http://127.0.0.1:8080/v1`), `STRIX_LLM` (default `openai/qwen3.8-flash-next-uncensored`), `LLM_API_KEY` (default `dummy`).
+  - `LLM_API_BASE` (default `http://127.0.0.1:8080/v1`), `STRIX_LLM` (default `openai/deepseek-v4.1-flash-tp4`), `LLM_API_KEY` (default `dummy`).
 
 ---
 

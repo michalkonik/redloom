@@ -14,7 +14,7 @@ When assigning a task (e.g., *"Execute `TASK-04` from `docs/plans/DEVELOPMENT_TA
 2. **Strict Chronological Order:** Do not start a task until every ID in its **Depends On** field is merged on `main`.
 3. **Permanent Git Author Policy:** Ensure `git config user.name "Michal Konik"` and `git config user.email "64347630+michalkonik@users.noreply.github.com"`. Never include AI attribution in commit messages or PR descriptions.
 4. **Safety & Local-Only Invariants:**
-   - All LLM routing stays strictly on local `llama-swap` (`http://127.0.0.1:8080/v1`, prioritizing `qwen3.8-flash-next-uncensored` and `qwen3.8-flash-next-uncensored-2`).
+   - All LLM routing stays strictly on local `llama-swap` (`http://127.0.0.1:8080/v1`, prioritizing `deepseek-v4.1-flash-tp4` and `deepseek-v4.1-flash-tp4`).
    - Web server binds strictly to loopback (`127.0.0.1`).
    - All network/tool execution passes through `ScopeGuard` and per-program rate limits.
    - Never bypass CAPTCHAs or anti-bot gates; use operator-assisted login flows.
@@ -154,12 +154,12 @@ When assigning a task (e.g., *"Execute `TASK-04` from `docs/plans/DEVELOPMENT_TA
 ### `TASK-04` — Repair `Strix` Installation & Local `qwen3.8-2` Docker Sandbox Bridge
 - **Phase:** Phase 1
 - **Depends On:** `TASK-03`
-- **Goal:** Make `Strix` (`usestrix/strix`) genuinely installed, runnable, and orchestrated as our primary black-box multi-agent Docker sandbox sub-harness routed to local `qwen3.8-flash-next-uncensored-2`.
+- **Goal:** Make `Strix` (`usestrix/strix`) genuinely installed, runnable, and orchestrated as our primary black-box multi-agent Docker sandbox sub-harness routed to local `deepseek-v4.1-flash-tp4`.
 - **Files to Create / Modify:**
   - `harness/tools/strixctl.py`
   - `harness/adapters/strix.py`
   - `harness/core/onboarding.py` (update Strix install command so fresh machines install it properly)
-  - `config.yaml` (verify `strix` role routes to `qwen3.8-flash-next-uncensored-2`)
+  - `config.yaml` (verify `strix` role routes to `deepseek-v4.1-flash-tp4`)
   - `tests/test_strix_orchestration.py`
 - **Implementation Specifications:**
   1. Install `strix` cleanly into `~/.tools/venvs/strix` and verify `~/.tools/venvs/strix/bin/strix --help` exits 0 and its Docker sandbox image is available locally.
@@ -182,7 +182,7 @@ When assigning a task (e.g., *"Execute `TASK-04` from `docs/plans/DEVELOPMENT_TA
   - `harness/core/attack_catalog.py` (update Shannon metadata & specialization description)
   - `tests/test_shannon_orchestration.py`
 - **Implementation Specifications:**
-  1. Complete runtime dependency setup in `~/.tools/src/shannon` (Node/pnpm/Docker/Temporal or CLI mode) and verify OpenAI-compatible routing to local `llama-swap` (`qwen3.8-flash-next-uncensored-2`).
+  1. Complete runtime dependency setup in `~/.tools/src/shannon` (Node/pnpm/Docker/Temporal or CLI mode) and verify OpenAI-compatible routing to local `llama-swap` (`deepseek-v4.1-flash-tp4`).
   2. Implement `shannonctl.py` with `start`, `status`, `collect`, and `stop` commands mirroring `strixctl.py`:
      - Accepts `--repo-path <dir>` (cloned OSS repo or reconstructed frontend sourcemap tree), `--target-url <url>`, `--auth-config <path>`, and `--mission-dir <dir>`.
      - Runs non-blocking with clean timeout and teardown of child processes/containers.
@@ -634,7 +634,7 @@ When assigning a task (e.g., *"Execute `TASK-04` from `docs/plans/DEVELOPMENT_TA
   - `tests/test_dag_scheduler.py`
 - **Implementation Specifications:**
   1. Lanes per roadmap Phase 5: L1 recon/crawler/JS-RE (`qwen3.8` #1 slot 1), L2 auth/BOLA/BFLA/logic/race (#1 slot 2), L3 schema fuzz/OAST/repeater (`-2` slot 1), L4 sub-harnesses + chain synthesis (`-2` slot 2). Each worker: fresh context seeded **only** with its blueprint stage + graph query results, hard cap 5–15 turns.
-  2. DAG from blueprint stage dependencies (input bindings via `TASK-23` contracts); asyncio execution; llama-swap lane pinning to `qwen3.8-flash-next-uncensored` / `qwen3.8-flash-next-uncensored-2`; ResourceGuard pre-flight (no spawn that would break the llama-swap RAM budget); heartbeat, clock caps, zombie reap; **Chaining Pass** (`TASK-25`) scheduled after every wave completion.
+  2. DAG from blueprint stage dependencies (input bindings via `TASK-23` contracts); asyncio execution; llama-swap lane pinning to `deepseek-v4.1-flash-tp4` / `deepseek-v4.1-flash-tp4`; ResourceGuard pre-flight (no spawn that would break the llama-swap RAM budget); heartbeat, clock caps, zombie reap; **Chaining Pass** (`TASK-25`) scheduled after every wave completion.
   3. Deterministic resume: stage states persisted; `kill -9` restart resumes mid-wave; all worker output flows exclusively through graph/registry writes — workers never talk to each other (Coordinator owns dot-connecting).
   4. Sub-harness lanes wrap CLI sub-harnesses as stages with the same caps and the `TASK-28` bucket.
 - **Verification & Acceptance Criteria:**

@@ -34,7 +34,7 @@ from harness.models import RiskLevel
 
 DEFAULT_LOCAL_API_BASE = "http://127.0.0.1:8080/v1"
 DEFAULT_LOCAL_API_KEY = "local-llama-swap"
-DEFAULT_VULNHUNTR_MODEL = "qwen3.8-flash-next-uncensored-2"
+DEFAULT_VULNHUNTR_MODEL = "deepseek-v4.1-flash-tp4"
 
 _SEVERITY_RANK = {"CRITICAL": 4, "HIGH": 3, "MEDIUM": 2, "LOW": 1, "INFO": 0}
 

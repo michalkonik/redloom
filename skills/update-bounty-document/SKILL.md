@@ -5,7 +5,7 @@ description: Update, enrich, or revise an existing bug bounty program brief (`bo
 # /update-bounty-document
 
 ## Purpose
-Intelligently merge new operator-provided details into an existing bug bounty program brief (`bounties/BP-XXXX-<slug>.md` and its `.meta.json` in `bounties-hunter-vault`) while preserving all unrelated existing facts, scope items, credentials, and guardrails.
+Intelligently merge new operator-provided details into an existing bug bounty program brief (`bounties/BP-XXXX-<slug>.md` and its `.meta.json` in `redloom-vault`) while preserving all unrelated existing facts, scope items, credentials, and guardrails.
 
 ## When to Use
 - Explicitly via slash command:

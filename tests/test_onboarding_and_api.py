@@ -46,7 +46,7 @@ async def test_ai_orchestrated_first_run_onboarding_and_failure_recovery(tmp_pat
 
     def llm_handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/models"):
-            return httpx.Response(200, json={"data": [{"id": "qwen3.8-flash-next-uncensored"}]})
+            return httpx.Response(200, json={"data": [{"id": "deepseek-v4.1-flash-tp4"}]})
         body = json.loads(request.content.decode("utf-8"))
         # Plan request vs troubleshooting request
         if "response_format" in body:
@@ -99,7 +99,7 @@ async def test_ai_orchestrated_first_run_onboarding_and_failure_recovery(tmp_pat
         assert onb.is_first_run() is True
         plan = await onb.build_setup_plan(
             llm_base_url="http://127.0.0.1:8080/v1",
-            primary_model="qwen3.8-flash-next-uncensored",
+            primary_model="deepseek-v4.1-flash-tp4",
             utility_model="gemma-4-26b-a4b-pool",
             router=router,
         )
@@ -110,7 +110,7 @@ async def test_ai_orchestrated_first_run_onboarding_and_failure_recovery(tmp_pat
         s_cfg = await onb.execute_step(plan, "apply-host-config", router=router)
         assert s_cfg.status == "DONE"
         reloaded = load_config(cfg_file)
-        assert reloaded.llm.roles.orchestrator == "qwen3.8-flash-next-uncensored"
+        assert reloaded.llm.roles.orchestrator == "deepseek-v4.1-flash-tp4"
 
         # Execute failing go step -> verifies AI recovery advice is populated!
         if any(s.id == "install-go-tools" for s in plan.steps):
@@ -119,7 +119,7 @@ async def test_ai_orchestrated_first_run_onboarding_and_failure_recovery(tmp_pat
             assert "Go 1.22+" in s_go.ai_recovery_advice
 
         diag = onb.doctor.diagnose(extra_llm_endpoints=[])
-        onb.mark_setup_complete(diag, "http://127.0.0.1:8080/v1", "qwen3.8-flash-next-uncensored", "gemma-4-26b-a4b-pool")
+        onb.mark_setup_complete(diag, "http://127.0.0.1:8080/v1", "deepseek-v4.1-flash-tp4", "gemma-4-26b-a4b-pool")
         assert onb.is_first_run() is False
 
 
@@ -143,7 +143,7 @@ async def test_fastapi_endpoints_diagnostics_models_onboarding_and_missions(tmp_
                 200,
                 json={
                     "data": [
-                        {"id": "qwen3.8-flash-next-uncensored", "status": {"value": "loaded"}},
+                        {"id": "deepseek-v4.1-flash-tp4", "status": {"value": "loaded"}},
                         {"id": "gemma-4-26b-a4b-pool", "status": {"value": "unloaded"}},
                     ]
                 },

@@ -325,6 +325,12 @@ async def test_router_disables_thinking_for_utility_compactor_and_retries_trunca
     async def fake_raw_chat(**kwargs: Any) -> dict[str, Any]:
         calls.append(kwargs)
         if kwargs.get("json_schema") is not None:
+            if len(calls) == 2:
+                # Retry keeps the schema and succeeds with valid JSON
+                return {
+                    "choices": [{"finish_reason": "stop", "message": {"content": '{"tool": "http_probe", "args": ["--stealth"]}'}}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 20},
+                }
             # First structured call truncated mid-JSON (non-empty content + finish_reason=length)
             return {
                 "choices": [{"finish_reason": "length", "message": {"content": '{"tool": "http_probe", "args": ["--mo'}}],

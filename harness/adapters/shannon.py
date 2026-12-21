@@ -8,7 +8,7 @@ ingests verified exploits (`shannon_exploit_verified`) alongside rich analysis l
 
 Architectural notes:
 - Uses `role_key = "shannon"` so Runner resolves `config.yaml`'s `llm.roles.shannon`
-  (`qwen3.8-flash-next-uncensored-2` on local `llama-swap`) and routes Shannon strictly locally.
+  (`deepseek-v4.1-flash-tp4` on local `llama-swap`) and routes Shannon strictly locally.
 - Overrides `build_command()` cleanly instead of inheriting `BuiltinProbeAdapter._sanitize_builtin_args()`
   so subcommands (`start` / `status` / `collect` / `stop`) and Shannon control flags are preserved.
 - Uses active executable verification via `HostDoctor.probe_executable()` so an unbuilt clone

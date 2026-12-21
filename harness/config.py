@@ -34,8 +34,8 @@ class PathsConfig(BaseModel):
     tools_root: str = "~/.tools"
     missions_dir: str = "~/.tools/missions"
     playbook_memory_db: str = "~/.tools/playbook_memory.db"
-    profiles_repo_dir: str = "~/.tools/bounties-hunter-vault"
-    profiles_repo_url: str = "git@github.com:michalkonik/bounties-hunter-vault.git"
+    profiles_repo_dir: str = "~/.tools/redloom-vault"
+    profiles_repo_url: str = "git@github.com:michalkonik/redloom-vault.git"
     profiles_auto_sync: bool = True
     program_md: str = "program.md"
     kali_image: str = "cybersec-kali"
@@ -60,27 +60,26 @@ class PathsConfig(BaseModel):
 
 
 class LLMRolesConfig(BaseModel):
-    orchestrator: str = "qwen3.8-flash-next-uncensored"
-    strix: str = "qwen3.8-flash-next-uncensored-2"
-    shannon: str = "qwen3.8-flash-next-uncensored-2"
-    stride_gpt: str = "qwen3.8-flash-next-uncensored-2"
-    vulnhuntr: str = "qwen3.8-flash-next-uncensored-2"
-    utility_compactor: str = "qwen3.8-flash-next-uncensored"
+    orchestrator: str = "deepseek-v4.1-flash-tp4"
+    strix: str = "deepseek-v4.1-flash-tp4"
+    shannon: str = "deepseek-v4.1-flash-tp4"
+    stride_gpt: str = "deepseek-v4.1-flash-tp4"
+    vulnhuntr: str = "deepseek-v4.1-flash-tp4"
+    utility_compactor: str = "deepseek-v4.1-flash-tp4"
 
 
 class LLMConfig(BaseModel):
     base_url: str = "http://127.0.0.1:8080/v1"
     api_key: str = "local-llama-swap"
-    timeout_s: float = 120.0
-    fallback_uncensored_model: str = "qwen3.8-flash-next-uncensored"
+    timeout_s: float = 300.0
+    fallback_uncensored_model: str = "deepseek-v4.1-flash-tp4"
     parallel_models: list[str] = Field(
         default_factory=lambda: [
-            "qwen3.8-flash-next-uncensored",
-            "qwen3.8-flash-next-uncensored-2",
+            "deepseek-v4.1-flash-tp4",
         ]
     )
-    max_parallel_llm_instances: int = 2
-    max_parallel_agents: int = 4
+    max_parallel_llm_instances: int = 1
+    max_parallel_agents: int = 2
     slots_per_llm: int = 2
     roles: LLMRolesConfig = Field(default_factory=LLMRolesConfig)
     context_window_tokens: int = 65536
@@ -109,7 +108,12 @@ class MissionConfig(BaseModel):
     default_max_hours: float | None = None
     compaction_interval_tries: int = 8
     reflection_interval_tries: int = 6
-    max_hypothesis_attempts: int = 5
+    # Deterministic-first planning runs each curated layer genealogy to completion so every
+    # relevant READY tool/harness (katana, ffuf, arjun, sqlmap, dalfox, commix, subfinder,
+    # nuclei, strix, hexstrike, schemathesis, ...) is actually exercised instead of the LLM
+    # looping curl/http_probe. 11 attempts covers every curated table row (up to 11 entries)
+    # so each relevant READY tool/harness is actually exercised per seeded area.
+    max_hypothesis_attempts: int = 11
     max_synthesis_rounds: int = 15
     global_stagnation_tries: int = 25
     # Livelock guard: cap on global-stagnation wave escalations. The escalate->

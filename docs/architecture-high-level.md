@@ -34,7 +34,7 @@ flowchart TB
 
     subgraph LLMPlane["Local LLM Plane (llama-swap on 127.0.0.1:8080 — Zero Cloud)"]
         Router["LlamaSwapRouter (/v1/models Discovery + Refusal Fallback)"]
-        Primary["Primary Uncensored Lane<br/>qwen3.8-flash-next-uncensored<br/>(orchestrator, strix, shannon, stride_gpt, vulnhuntr)"]
+        Primary["Primary Uncensored Lane<br/>deepseek-v4.1-flash-tp4<br/>(orchestrator, strix, shannon, stride_gpt, vulnhuntr)"]
         Utility["Parallel Utility / Compaction Lane<br/>gemma-4-26b-a4b-pool<br/>(Lesson Distillation, Compaction, Benign Parsing)"]
     end
 
@@ -179,12 +179,12 @@ Selected in the UI or `config.yaml` (`offensive.default_mode`):
 
 ## 5. Hardware, Local LLM Lanes & Host RAM Protection
 
-On RAM-constrained multi-GPU workstations running `llama-swap` (e.g., 60 GB host RAM with `qwen3.8-flash-next-uncensored` + `gemma-4-26b-a4b-pool`), `ResourceGuard` polls `/proc/meminfo` every 5 s using calibrated watermarks (`config.yaml`), recovery hysteresis (`2.0 GB`), and cooldown (`120 s`):
+On RAM-constrained multi-GPU workstations running `llama-swap` (e.g., 60 GB host RAM with `deepseek-v4.1-flash-tp4` + `gemma-4-26b-a4b-pool`), `ResourceGuard` polls `/proc/meminfo` every 5 s using calibrated watermarks (`config.yaml`), recovery hysteresis (`2.0 GB`), and cooldown (`120 s`):
 
 ```mermaid
 flowchart LR
     subgraph HostRAM["Host System RAM Budget (Polled Every 5s by ResourceGuard)"]
-        LlamaSwap["llama-swap (:8080)\nPrimary: qwen3.8-flash-next-uncensored\nUtility: gemma-4-26b-a4b-pool"]
+        LlamaSwap["llama-swap (:8080)\nPrimary: deepseek-v4.1-flash-tp4\nUtility: gemma-4-26b-a4b-pool"]
         HarnessProc["redloom Process (:8787)\nFastAPI + SQLite WAL + Context RAM"]
         Containers["Tool Containers (cgroup capped)\ncybersec-kali: --memory 4g --pids-limit 256\nHeavy / Sub-Harnesses: --memory 6g"]
     end

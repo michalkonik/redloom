@@ -245,7 +245,7 @@ SECTION_7_TOOLS: tuple[ToolSpec, ...] = (
     ToolSpec("sqlmap", "web_sqli", "venv", "sqlmap", "sqlmap"),
     ToolSpec("arjun", "web_recon", "venv", "arjun", "arjun", probe_args=("--help",)),
     ToolSpec("wafw00f", "web_recon", "venv", "wafw00f", "wafw00f"),
-    ToolSpec("commix", "web_exploit", "venv", "commix", "commix", probe_args=("--version", "-h")),
+    ToolSpec("commix", "web_exploit", "git", "commix.py", "https://github.com/commixproject/commix.git", probe_args=("--version", "-h"), src_entry="commix.py"),
     ToolSpec("schemathesis", "web_api", "venv", "schemathesis", "schemathesis"),
     ToolSpec("mitmproxy", "http_proxy", "venv", "mitmdump", "mitmproxy"),
     ToolSpec("semgrep", "sast", "venv", "semgrep", "semgrep"),
@@ -663,8 +663,8 @@ class HostDoctor:
             heavy_mem = "2g"
 
         base_url = "http://127.0.0.1:8080/v1"
-        primary_model = "qwen3.8-flash-next-uncensored"
-        utility_model = "gemma-4-26b-a4b-pool"
+        primary_model = "deepseek-v4.1-flash-tp4"
+        utility_model = primary_model
         if detected_llms:
             base_url = detected_llms[0]["base_url"]
             models = detected_llms[0]["models"]
@@ -673,9 +673,13 @@ class HostDoctor:
                 for d in (detected_llms[0].get("model_details") or [])
             }
             if models:
-                # Prefer uncensored / flagship model if present, else first discovered model
-                uncensored = [m for m in models if "uncensored" in m.lower() or "qwen3.8" in m.lower()]
-                primary_model = uncensored[0] if uncensored else models[0]
+                # Prefer the configured DeepSeek V4.1 Flash TP4 route when present, then any
+                # DeepSeek route; otherwise fall back to the first discovered model.
+                if "deepseek-v4.1-flash-tp4" in models:
+                    primary_model = "deepseek-v4.1-flash-tp4"
+                else:
+                    deepseek = [m for m in models if "deepseek" in m.lower()]
+                    primary_model = deepseek[0] if deepseek else models[0]
 
                 # CRITICAL: Never pick an exclusive model ("unloads everything else") as utility_model,
                 # because alternating with primary_model causes 30 GB RAM model-swap thrashing!
@@ -683,15 +687,19 @@ class HostDoctor:
                     desc = details_by_id.get(mid, "")
                     return "unloads everything else" in desc or "unloads all" in desc
 
+                # DeepSeek V4.1 Flash TP4 is exclusive: it unloads every other route on load.
+                # Keep all roles on the same primary route unless a non-exclusive co-grouped
+                # utility pool of that exact family exists; otherwise alternating models
+                # causes RAM model-swap thrashing.
                 co_grouped = [
                     m
                     for m in models
                     if m != primary_model
                     and not _is_exclusive(m)
                     and ("pool" in m.lower() or "group" in details_by_id.get(m, ""))
-                    and "gemma" in m.lower()
+                    and "deepseek" in m.lower()
                 ]
-                if co_grouped and ram_total_gb >= 48.0:
+                if co_grouped and ram_total_gb >= 48.0 and "unloads everything else" not in details_by_id.get(primary_model, ""):
                     utility_model = co_grouped[0]
                 else:
                     # Safe default: single-model mode on primary_model (zero eviction thrashing)

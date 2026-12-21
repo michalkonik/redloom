@@ -274,7 +274,7 @@ async def test_api_doctor_refresh_and_architecture_surface_broken_state(
 
     def mock_llm(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/models"):
-            return httpx.Response(200, json={"data": [{"id": "qwen3.8-flash-next-uncensored"}]})
+            return httpx.Response(200, json={"data": [{"id": "deepseek-v4.1-flash-tp4"}]})
         return httpx.Response(200, json={"choices": [{"message": {"content": "ok"}}]})
 
     mock_client = httpx.AsyncClient(transport=httpx.MockTransport(mock_llm), base_url="http://127.0.0.1:8080/v1")

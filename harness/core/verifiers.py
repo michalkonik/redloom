@@ -158,6 +158,8 @@ class DeterministicVerifier:
             "tls_crypto_weakness",
             "secret_or_sast_match",
             "account_posture_exposure",
+            "xss_poc_detected",
+            "command_injection_detected",
         }
     )
 
@@ -184,6 +186,8 @@ class DeterministicVerifier:
             "tls_crypto_weakness",
             "secret_or_sast_match",
             "account_posture_exposure",
+            "xss_poc_detected",
+            "command_injection_detected",
         }
     )
 
@@ -649,7 +653,14 @@ class DeterministicVerifier:
                 try_id=try_id,
             )
 
-        if vtype in ("exposed_port_or_service", "tls_crypto_weakness", "secret_or_sast_match", "account_posture_exposure"):
+        if vtype in (
+            "exposed_port_or_service",
+            "tls_crypto_weakness",
+            "secret_or_sast_match",
+            "account_posture_exposure",
+            "xss_poc_detected",
+            "command_injection_detected",
+        ):
             sev_obj = _parse_severity(candidate.get("severity", "HIGH"))
             if not proof or sev_obj == Severity.INFO:
                 return None
@@ -663,7 +674,14 @@ class DeterministicVerifier:
                 proof_summary=proof,
                 evidence_paths=evidence_paths,
                 evidence_sha256=evidence_sha256,
-                root_cause=str(candidate.get("root_cause", "Verified security misconfiguration or exposed attack surface.")),
+                root_cause=str(
+                    candidate.get(
+                        "root_cause",
+                        "Verified injection/XSS evidence from deterministic scanner output."
+                        if vtype in ("xss_poc_detected", "command_injection_detected")
+                        else "Verified security misconfiguration or exposed attack surface.",
+                    )
+                ),
                 recommended_action=str(candidate.get("recommended_action", "Restrict exposure and harden configuration according to vendor baseline.")),
                 hypothesis_id=hypothesis_id,
                 try_id=try_id,

@@ -212,12 +212,12 @@ def test_shannonctl_full_lifecycle_and_report_parsing(tmp_path: Path) -> None:
         ],
         env={
             "OPENAI_API_BASE": "http://127.0.0.1:8080/v1",
-            "SHANNON_AI_MODEL": "qwen3.8-flash-next-uncensored-2",
+            "SHANNON_AI_MODEL": "deepseek-v4.1-flash-tp4",
         },
     )
     sig = started["signals"]
     assert sig["shannon_started"] is True
-    assert sig["shannon_model"] == "llama-swap:qwen3.8-flash-next-uncensored-2"
+    assert sig["shannon_model"] == "llama-swap:deepseek-v4.1-flash-tp4"
     assert sig["container_target_url"] == "http://host.docker.internal:18082"
     # Auth secret must never leak into stdout JSON
     assert "SuperSecretPassword123!" not in json.dumps(started)
@@ -239,7 +239,7 @@ def test_shannonctl_full_lifecycle_and_report_parsing(tmp_path: Path) -> None:
     assert prov["baseUrl"] == "http://host.docker.internal:8080/v1"
     assert prov["api"] == "openai-completions"
     assert prov["compat"]["supportsDeveloperRole"] is False
-    assert prov["models"][0]["id"] == "qwen3.8-flash-next-uncensored-2"
+    assert prov["models"][0]["id"] == "deepseek-v4.1-flash-tp4"
 
     cfg_path = run_dir / "shannon_config.yaml"
     assert cfg_path.exists()
@@ -381,7 +381,7 @@ def test_shannon_adapter_registry_and_command_building(tmp_path: Path) -> None:
         "http://127.0.0.1:18082",
         ["start", "--repo-path", str(tmp_path), "--bogus-flag", "xyz", "--pipeline-testing"],
         env_overrides={
-            "HARNESS_LLM_MODEL": "qwen3.8-flash-next-uncensored-2",
+            "HARNESS_LLM_MODEL": "deepseek-v4.1-flash-tp4",
             "OPENAI_API_BASE": "http://127.0.0.1:8080/v1",
             "OPENAI_API_KEY": "local-key",
         },
@@ -390,7 +390,7 @@ def test_shannon_adapter_registry_and_command_building(tmp_path: Path) -> None:
     assert "--repo-path" in cmd
     assert "--pipeline-testing" in cmd
     assert "--bogus-flag" not in cmd
-    assert env["SHANNON_AI_MODEL"] == "llama-swap:qwen3.8-flash-next-uncensored-2"
+    assert env["SHANNON_AI_MODEL"] == "llama-swap:deepseek-v4.1-flash-tp4"
     assert env["SHANNON_AI_BASE_URL"] == "http://127.0.0.1:8080/v1"
     assert env["SHANNON_AI_API_KEY"] == "local-key"
 
