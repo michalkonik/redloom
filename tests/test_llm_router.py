@@ -159,6 +159,6 @@ async def test_usage_accounts_for_fallback_and_truncation_retry(tmp_path, monkey
     records = [json.loads(line) for line in events.read_text().splitlines()]
     decision = next(record for record in records if record["event_code"] == "LLM_DECISION")
     attempts = decision["details"]["attempts"]
-    assert budgets == [1024, 1024, 2048]
+    assert budgets == [1024, 1024, 4096]
     assert [attempt["max_tokens"] for attempt in attempts] == budgets
     assert [attempt["stage"] for attempt in attempts] == ["initial", "fallback", "truncation_retry"]
